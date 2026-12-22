@@ -1,0 +1,123 @@
+# Roadmap
+
+One checkbox is one day of work. Take the first unchecked box, top to bottom.
+A box is ticked only when the code, tests and docs for it are pushed and
+`./scripts/check.sh` passes.
+
+## 01 passaudit (Easy)
+
+Teaches: input handling for secrets, k-anonymity, failing closed.
+
+- [x] Strength estimator, breach check, CLI, tests, README
+
+## 02 filewatch (Easy)
+
+File integrity monitor, like a small Tripwire. Python, standard library only.
+Teaches: hashing, HMAC, why a baseline must be tamper-evident.
+
+- [ ] Scan a folder into a baseline: SHA-256, size, mode and owner per file. Do not follow symlinks. Read in chunks.
+- [ ] Sign the baseline with HMAC-SHA256, key from an environment variable or a 0600 file. Refuse a baseline whose signature is wrong.
+- [ ] `check` command: added, removed, modified and permission-changed files, exit codes, JSON output, ignore patterns.
+- [ ] `watch` command that rescans at an interval and logs JSON lines. Finish README with a threat model and a demo.
+
+## 03 loghunter (Easy)
+
+SSH log detection. Python, standard library only.
+Teaches: log parsing, detection logic, false positives, MITRE ATT&CK.
+
+- [ ] Parser for OpenSSH `auth.log` and journald lines into typed events. Handle bad lines and year rollover. Synthetic fixtures using documentation IP ranges only.
+- [ ] Detections with sliding windows: brute force (T1110.001), password spraying (T1110.003), and a success after many failures.
+- [ ] Allowlist, tunable thresholds in TOML, severity, and grouped alerts so one attack gives one alert.
+- [ ] Reports as text, JSON and self-contained HTML. Escape every log value, since usernames are attacker-controlled. Finish README.
+
+## 04 secretsniff (Medium)
+
+Secret scanner for Git repositories. Python.
+Teaches: DevSecOps, entropy, precision against recall.
+
+- [ ] Rule engine: rules in TOML with regex, keyword prefilter and entropy threshold. Start with 10 common secret types. Build fake test secrets at run time so that none are committed.
+- [ ] Scan working tree with binary, size and ignore handling. Findings always redact the secret.
+- [ ] Scan full Git history, reporting the commit that introduced each secret, once per secret.
+- [ ] Baseline file, inline allow comment, SARIF output, exit codes.
+- [ ] Pre-commit hook, a workflow that scans this repo, precision and recall measured on a labelled sample. Finish README.
+
+## 05 vaultlite (Medium)
+
+Encrypted password vault for the terminal. Python with `cryptography` and `argon2-cffi`.
+Teaches: key derivation, authenticated encryption, nonce handling. Never invent a cipher.
+
+- [ ] File format and crypto core: Argon2id key, AES-256-GCM, header as associated data, versioned parameters. Tests for tampering, wrong password and nonce reuse.
+- [ ] Vault operations: create, add, get, list, delete. Atomic writes, 0600 permissions, file lock.
+- [ ] CLI with hidden prompts and a password generator using `secrets`.
+- [ ] Change master password, upgrade KDF parameters, encrypted backup and restore.
+- [ ] Reuse passaudit to flag weak entries. Threat model in the README that says what it does not protect against.
+
+## 06 netsentry (Medium)
+
+Offline intrusion detection for packet captures. Python with `dpkt`.
+Teaches: TCP/IP in practice, protocol abuse, detection tuning.
+
+- [ ] Read pcap and pcapng into flow records. Generate test captures in code. Survive malformed packets.
+- [ ] Detect SYN, FIN, NULL and Xmas scans, both vertical and horizontal.
+- [ ] Detect ARP spoofing and rogue gateway changes.
+- [ ] Detect DNS tunnelling from label length, entropy and query volume per domain.
+- [ ] Detect beaconing from regular connection timing, and cleartext credentials (redacted) in HTTP and FTP.
+- [ ] Alerts as JSON and HTML with a timeline, measured false-positive rate on benign synthetic traffic, README.
+
+## 07 honeytrap (Hard)
+
+Low-interaction honeypot. Python asyncio, Docker.
+Teaches: attacker behaviour, isolation, treating all input as hostile. Listens on localhost unless told otherwise.
+
+- [ ] Async server core with connection limits, timeouts, size caps and JSON-lines event log.
+- [ ] HTTP trap: fake login and common probe paths. Never executes or reflects input.
+- [ ] SSH trap with `asyncssh`: records credentials and commands and gives canned replies. No real shell exists.
+- [ ] Store events in SQLite and group them into sessions with tags for common tools.
+- [ ] Read-only dashboard with escaping and a strict Content-Security-Policy.
+- [ ] Hardened container: non-root, read-only filesystem, no capabilities, no outbound network. Deployment and legal notes in README.
+
+## 08 peek (Hard)
+
+Static malware triage. Python with `pefile`, `pyelftools` and `yara-python`. Never runs a sample.
+Teaches: executable formats, packing, indicators. Tests use harmless generated files only, never real malware.
+
+- [ ] File identification, hashes, size limits and entropy for any file.
+- [ ] PE analysis: headers, sections, imports, compile time, imphash, overlay, signature present or not.
+- [ ] ELF analysis: segments, symbols, linked libraries, and hardening flags (PIE, NX, RELRO, canary).
+- [ ] ASCII and UTF-16 strings with extraction and defanging of URLs, IPs, paths and registry keys.
+- [ ] YARA rules and capability hints from imports, mapped to ATT&CK, each with its evidence.
+- [ ] Explainable risk score, JSON and HTML reports, parsing in a resource-limited subprocess, README.
+
+## 09 minisiem (Hard)
+
+Small SIEM. Python, FastAPI, SQLite.
+Teaches: detection engineering, normalisation, correlation, API security.
+
+- [ ] Event schema (a subset of Elastic Common Schema), SQLite storage with full-text search, retention.
+- [ ] Collectors for syslog, JSON lines and files, with back-pressure and per-source health.
+- [ ] Ingest API with hashed API keys, rate limits, size limits and strict validation.
+- [ ] Sigma rule loader and matcher for a documented subset. Unsupported rules give an error, never a silent skip.
+- [ ] Rules as code: every rule has a matching and a non-matching test event, enforced by CI.
+- [ ] Correlation over time windows, alert deduplication, alert states.
+- [ ] Dashboard with login (Argon2id), CSRF protection, roles and audit log.
+- [ ] Feed it from loghunter, netsentry and honeytrap, with a docker-compose demo and README.
+
+## 10 zerogate (Advanced)
+
+Identity-aware reverse proxy. Go. The first task also adds a pinned `actions/setup-go` to CI.
+Teaches: zero trust, token validation, policy engines, secure Go.
+
+- [ ] Reverse proxy core with strict timeouts, header limits, hop-by-hop handling and removal of spoofed identity headers.
+- [ ] JWT validation against JWKS: algorithm allowlist, issuer, audience, expiry, key rotation. Tests for `alg: none` and key confusion.
+- [ ] OIDC login with PKCE, state and nonce, and encrypted session cookies. Tested against a local fake provider.
+- [ ] Policy engine: default deny, rules on user, group, path, method, time and network. A `test-policy` command.
+- [ ] mTLS to upstreams and optional client certificates, with certificate reload.
+- [ ] Per-identity rate limiting and a circuit breaker.
+- [ ] Tamper-evident audit log (hash chain) with a verify command, plus metrics.
+- [ ] Fuzz tests, `govulncheck`, SBOM, distroless container, STRIDE threat model, README.
+
+## After project 10
+
+When every box is ticked, add a new project here first: number, name, level, what it
+teaches, and 4 to 8 one-day tasks. It must not overlap an existing project, and it
+must be defensive. Add its row to the README table, then start on it the next day.

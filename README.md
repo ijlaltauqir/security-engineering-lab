@@ -1,2 +1,40 @@
 # security-engineering-lab
-10 security tools, easy to advanced: password auditing, file integrity, log detection, secret scanning, vault, IDS, honeypot, malware triage, SIEM, zero-trust gateway.
+
+[![ci](https://github.com/ijlaltauqir/security-engineering-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/ijlaltauqir/security-engineering-lab/actions/workflows/ci.yml)
+
+Ten security tools, built from easy to advanced. All of them are defensive, tested,
+and small enough to read in one sitting.
+
+| # | Project | What it does | Level | Status |
+|---|---|---|---|---|
+| 01 | [passaudit](projects/01-passaudit) | Audits password strength and checks breaches privately | Easy | Done |
+| 02 | filewatch | Detects changed files with a signed baseline | Easy | Next |
+| 03 | loghunter | Finds brute-force attacks in SSH logs, mapped to MITRE ATT&CK | Easy | Planned |
+| 04 | secretsniff | Finds leaked secrets in Git history, with SARIF output | Medium | Planned |
+| 05 | vaultlite | Encrypted password vault using Argon2id and AES-GCM | Medium | Planned |
+| 06 | netsentry | Detects scans, ARP spoofing and DNS tunnelling in packet captures | Medium | Planned |
+| 07 | honeytrap | SSH and HTTP honeypot with an attack dashboard | Hard | Planned |
+| 08 | peek | Static malware triage for PE and ELF files | Hard | Planned |
+| 09 | minisiem | Collects logs, runs Sigma rules and correlates alerts | Hard | Planned |
+| 10 | zerogate | Zero-trust reverse proxy in Go | Advanced | Planned |
+
+- [ROADMAP.md](ROADMAP.md) splits each project into small tasks.
+- [JOURNAL.md](JOURNAL.md) explains what each task added and the idea behind it.
+
+## Run the checks
+
+```bash
+./scripts/check.sh                # every project
+./scripts/check.sh 01-passaudit   # one project
+```
+
+This runs the linter (including security rules) and the tests. CI runs the same script.
+
+## Use
+
+These tools are for learning and for systems you own or have permission to test.
+
+Code here is written with Claude as a coding partner. Those commits carry a
+`Co-Authored-By` line.
+
+[MIT License](LICENSE)
