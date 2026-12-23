@@ -15,7 +15,7 @@ Teaches: input handling for secrets, k-anonymity, failing closed.
 File integrity monitor, like a small Tripwire. Python, standard library only.
 Teaches: hashing, HMAC, why a baseline must be tamper-evident.
 
-- [ ] Scan a folder into a baseline: SHA-256, size, mode and owner per file. Do not follow symlinks. Read in chunks.
+- [x] Scan a folder into a baseline: SHA-256, size, mode and owner per file. Do not follow symlinks. Read in chunks.
 - [ ] Sign the baseline with HMAC-SHA256, key from an environment variable or a 0600 file. Refuse a baseline whose signature is wrong.
 - [ ] `check` command: added, removed, modified and permission-changed files, exit codes, JSON output, ignore patterns.
 - [ ] `watch` command that rescans at an interval and logs JSON lines. Finish README with a threat model and a demo.

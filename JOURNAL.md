@@ -3,6 +3,34 @@
 What each day added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-23: 02 filewatch, scan a folder into a baseline
+
+**Built:** `filewatch baseline FOLDER -o FILE`, with 41 tests. It records the SHA-256,
+size, mode and owner of every file. It cannot compare or sign anything yet.
+
+**Main idea:** you cannot see that a file changed unless you know what it looked like
+before. The baseline is that memory. Size and date are not enough, because both can be
+faked. A SHA-256 hash changes when even one byte changes (`_read_file` in `scan.py`).
+
+**Security point:** checking a file and then opening it are two steps. An attacker can
+swap the file for a symlink between them. This is called a TOCTOU race (time of check to
+time of use). The scanner opens files with `O_NOFOLLOW` and takes the size, mode and owner
+from the open file. The tests do the swap on purpose. I also removed each of ten defences
+one at a time, and every time the tests failed or got stuck.
+
+**A bug found in review:** the first version compared the modification time (mtime) before
+and after reading, to notice a file that changed in between. But any program can set mtime
+back with `utime`. A new test showed that such a change was missed. The code now compares
+ctime, which only the kernel sets.
+
+**Can you explain it?**
+1. Why does the scanner store where a symlink points, instead of hashing the file behind it?
+2. What would happen with a named pipe if `O_NONBLOCK` was missing?
+3. Why is it safer to write no baseline than a baseline with one file missing?
+
+**Try it yourself:** record folders too, with their mode and owner, and add a test. Why
+does a folder that everyone can write to matter?
+
 ## 2026-12-22: 01 passaudit
 
 **Built:** the complete tool, with 51 tests.

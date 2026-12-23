@@ -8,7 +8,7 @@ and small enough to read in one sitting.
 | # | Project | What it does | Level | Status |
 |---|---|---|---|---|
 | 01 | [passaudit](projects/01-passaudit) | Audits password strength and checks breaches privately | Easy | Done |
-| 02 | filewatch | Detects changed files with a signed baseline | Easy | Next |
+| 02 | [filewatch](projects/02-filewatch) | Detects changed files with a signed baseline | Easy | In progress |
 | 03 | loghunter | Finds brute-force attacks in SSH logs, mapped to MITRE ATT&CK | Easy | Planned |
 | 04 | secretsniff | Finds leaked secrets in Git history, with SARIF output | Medium | Planned |
 | 05 | vaultlite | Encrypted password vault using Argon2id and AES-GCM | Medium | Planned |
