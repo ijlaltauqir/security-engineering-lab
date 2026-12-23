@@ -3,6 +3,35 @@
 What each day added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-24: 02 filewatch, sign the baseline
+
+**Built:** every baseline is now signed with HMAC-SHA256, and `filewatch verify FILE`
+refuses one with a wrong signature. The project has 82 tests now. It still cannot compare
+a folder with its baseline.
+
+**Main idea:** a baseline is useless if the attacker can edit it too. They would change a
+file, then write its new hash into the baseline. A plain hash of the baseline does not
+help, because anyone can compute a new one. An HMAC needs a secret key (`seal` and
+`unseal` in `signing.py`).
+
+**Security point:** verify first, parse second. `load` in `baseline.py` checks the
+signature on the raw bytes before the JSON parser sees them. The format name is fixed, so
+a file cannot say "I use no signature". I did the attack for real: I changed a script, put
+its new hash in the baseline, and `verify` refused it with exit code 4. OpenSSL also
+computed the same signature as the tool.
+
+**A bug found in review:** reading a baseline has a size limit, but writing did not. A very
+large folder would have given a baseline that could never be read back. Now it is refused
+when it is written, and there is a test.
+
+**Can you explain it?**
+1. Why does a SHA-256 of the baseline not protect it, when an HMAC does?
+2. Why must the key be 32 random bytes, and not a password you can remember?
+3. An attacker puts back last month's baseline, with its valid signature. What happens?
+
+**Try it yourself:** add `--max-age DAYS` to `verify`, so that it refuses a baseline that is
+too old. Write the test first.
+
 ## 2026-12-23: 02 filewatch, scan a folder into a baseline
 
 **Built:** `filewatch baseline FOLDER -o FILE`, with 41 tests. It records the SHA-256,
