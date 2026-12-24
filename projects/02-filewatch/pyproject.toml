@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "filewatch"
-version = "0.2.0"
-description = "File integrity monitor: records what a folder looks like so that later changes can be found"
+version = "0.3.0"
+description = "File integrity monitor: records what a folder looks like and finds what changed later"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

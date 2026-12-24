@@ -176,7 +176,7 @@ def test_file_names_cannot_control_the_terminal(run, folder, output, monkeypatch
 
 def test_long_problem_lists_are_cut_but_counted():
     problems = [cli.Problem(f"f{n}", "Permission denied") for n in range(50)]
-    text = cli.describe_problems(problems)
+    text = cli.describe_problems(problems, "no baseline was written")
     assert text.startswith("50 item(s)")
     assert "and 30 more" in text
 

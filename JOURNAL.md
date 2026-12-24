@@ -1,7 +1,38 @@
 # Journal
 
-What each day added, newest first. Read the entry, open the files it names, then try
+What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
+
+## 2026-12-25: 02 filewatch, the check command
+
+**Built:** `filewatch check FILE` compares a folder with its signed baseline. It shows
+added, removed and modified items, and changed permissions. It has exit codes, `--json` and
+`--ignore`. The project has 140 tests now. It still cannot watch a folder by itself.
+
+**Main idea:** put both lists in a dictionary with the path as the key. A path only in the
+new list was added. A path only in the old list was removed. If it is in both, compare the
+facts (`compare` in `compare.py`). Content and permissions are two separate results,
+because "modified" alone could hide a new setuid bit.
+
+**Security point:** "I did not see it" is not the same as "it is gone" or "it is fine". A
+file that cannot be read is reported as a problem, and the exit code is 3, not 0 or 1. An
+ignore pattern is a blind spot, so patterns cover little, and the tool always counts what
+they hid. `is_ignored` in `ignore.py` never lets a pattern hide the watched folder itself.
+I did the attack for real as a normal user: I changed a script, made it setuid and added a
+web shell. All of it was found, and a forged baseline was refused with exit code 4.
+
+**A bug found in review:** none in the code this time, but there was a gap in the tests. I
+broke the code in 17 ways, one at a time, to see if the tests notice. They missed one:
+nothing tested that a file replaced by a symlink is shown as a changed kind. Now there is
+a test, and all 17 are caught.
+
+**Can you explain it?**
+1. An attacker edits a file, keeps its size and sets the old date back. Why is it still found?
+2. Why does exit code 3 win over exit code 1 when there are both changes and unreadable files?
+3. Why does `*.log` not cover `logs/app.log`, and why is that the safer choice?
+
+**Try it yourself:** a renamed file is shown as one removed and one added. Show it as
+"renamed" when the hash is the same. What should happen if two files have the same hash?
 
 ## 2026-12-24: 02 filewatch, sign the baseline
 
