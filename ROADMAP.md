@@ -35,7 +35,7 @@ Teaches: log parsing, detection logic, false positives, MITRE ATT&CK.
 Secret scanner for Git repositories. Python.
 Teaches: DevSecOps, entropy, precision against recall.
 
-- [ ] Rule engine: rules in TOML with regex, keyword prefilter and entropy threshold. Start with 10 common secret types. Build fake test secrets at run time so that none are committed.
+- [x] Rule engine: rules in TOML with regex, keyword prefilter and entropy threshold. Start with 10 common secret types. Build fake test secrets at run time so that none are committed.
 - [ ] Scan working tree with binary, size and ignore handling. Findings always redact the secret.
 - [ ] Scan full Git history, reporting the commit that introduced each secret, once per secret.
 - [ ] Baseline file, inline allow comment, SARIF output, exit codes.

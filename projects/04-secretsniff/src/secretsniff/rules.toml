@@ -1,0 +1,114 @@
+# The rules of secretsniff. To use your own, copy this file and give it to --rules.
+#
+# keywords     At least one must be in the text, or the regex is not tried at all. Upper and
+#              lower case are the same. Every possible match of the regex must contain one,
+#              or the rule is blind for the rest.
+# regex        Python syntax. The group (?P<secret>...) is the secret, the rest is context.
+#              Give every repeat a maximum, such as {20,300}, so that no text can keep it busy.
+# min_entropy  How random the secret must look, in bits per character. This removes
+#              placeholders such as xxxxxxxx.
+#
+# If two rules find the same secret, the first one wins. So the general rule is the last one.
+
+[[rules]]
+id = "aws-access-key-id"
+description = "AWS access key ID"
+keywords = ["AKIA", "ASIA"]
+regex = '(?P<secret>(?:AKIA|ASIA)[A-Z0-9]{16})(?![A-Za-z0-9])'
+min_entropy = 2.5
+
+# This key has no prefix of its own. Only the name in front of it shows what it is.
+[[rules]]
+id = "aws-secret-access-key"
+description = "AWS secret access key"
+keywords = ["secret"]
+regex = '''(?x)
+(?i: aws[\w.-]{0,20}secret[\w.-]{0,20} | secret[_-]?access[_-]?key )
+[\s"'`:=>]{1,10}
+(?P<secret>[A-Za-z0-9/+]{40}) (?![A-Za-z0-9/+=])'''
+min_entropy = 4.1
+
+# Classic tokens, app tokens since 2026 (a number and a JWT), fine-grained tokens.
+[[rules]]
+id = "github-token"
+description = "GitHub token"
+keywords = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"]
+regex = '''(?x)
+(?P<secret> gh[pousr]_[A-Za-z0-9]{36,255}
+          | ghs_[0-9]{1,20}_[\w-]{1,500}+\.[\w-]{1,1500}+\.[\w-]{1,1000}
+          | github_pat_[A-Za-z0-9_]{82} )'''
+min_entropy = 3.0
+
+[[rules]]
+id = "gitlab-token"
+description = "GitLab token"
+keywords = ["glpat-", "gldt-", "glrt-", "glcbt-", "glptt-", "glagent-", "gloas-", "glsoat-"]
+regex = '''(?x)
+(?P<secret> gl(?:pat|dt|rt|cbt|ptt|agent|oas|soat)-[\w-]{20,300} (?:\.[0-9a-z]{2,9}){0,2} )'''
+min_entropy = 3.0
+
+[[rules]]
+id = "slack-token"
+description = "Slack token"
+keywords = ["xox", "xapp-"]
+regex = '(?P<secret>(?:xox[a-z]|xapp)-[0-9][A-Za-z0-9-]{20,250})'
+min_entropy = 3.0
+
+# Only live keys. Test keys (sk_test_) cannot move money, and the Stripe documentation is
+# full of them.
+[[rules]]
+id = "stripe-live-key"
+description = "Stripe live key"
+keywords = ["sk_live_", "rk_live_"]
+regex = '(?P<secret>[sr]k_live_[A-Za-z0-9]{24,250})'
+min_entropy = 3.0
+
+# AQ. is the start of the keys that Google AI Studio gives out since 2026.
+[[rules]]
+id = "google-api-key"
+description = "Google API key"
+keywords = ["AIza", "AQ.Ab"]
+regex = '(?P<secret>AIza[\w-]{35}|AQ\.Ab[\w-]{48})(?![\w-])'
+min_entropy = 3.0
+
+# The first line of the key itself must be there. "BEGIN PRIVATE KEY" alone is in many
+# programs that read keys. Between the two can be \n as text, or the lines Proc-Type and
+# DEK-Info of an encrypted key.
+[[rules]]
+id = "private-key"
+description = "Private key"
+keywords = ["PRIVATE KEY"]
+regex = '''(?x)
+-----BEGIN[ ][A-Z ]{0,20}PRIVATE[ ]KEY(?:[ ]BLOCK)?-----
+(?s:.){0,200}?
+(?P<secret>[A-Za-z0-9+/]{40,100})'''
+min_entropy = 3.0
+
+[[rules]]
+id = "url-password"
+description = "Password in a URL"
+keywords = ["://"]
+regex = '''(?x)
+:// [^\s:/@"'`<>]{0,100} :
+(?![${\[*]|%\() (?P<secret>[^\s/@"'`<>]{3,200}) @'''
+min_entropy = 2.8
+
+# The value must have a digit. On the files of a normal Linux computer, this removed more
+# than 9 of 10 false alarms, because names such as config.default_token have none. A higher
+# min_entropy cannot do that: such names have 3 to 4 bits, the same as a random key in hex.
+# The + after {12,200} is on purpose: never give a character back. Otherwise the call
+# get_password2() would be reported as "get_password".
+[[rules]]
+id = "generic-secret"
+description = "Password, token or key with a random value"
+keywords = [
+  "passw", "pwd", "passphrase", "secret", "token",
+  "apikey", "api_key", "api-key", "accesskey", "access_key", "access-key",
+]
+regex = '''(?x)
+(?i: passw(?:or)?d | pwd | passphrase | secret | token | api[_-]?key | access[_-]?key )
+s? (?:[A-Z0-9_.-][\w.-]{0,30})?
+[ \t"'`]{0,5} [:=] [ \t"'`:=>]{0,5}
+(?![$%/.]) (?=[^\s"'`(){}\[\]<>:;,]{0,199}[0-9])
+(?P<secret>[^\s"'`(){}\[\]<>:;,]{12,200}+) (?![(\[{:])'''
+min_entropy = 3.0

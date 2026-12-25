@@ -3,6 +3,41 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-26: 04 secretsniff, a rule engine for leaked secrets
+
+**Built:** `secretsniff scan FILE` finds passwords, tokens and private keys in one text, and prints
+only the place and the kind. There are ten rules in a TOML file, and `--rules` takes own ones. The
+project has 309 tests. It cannot scan a folder or the Git history yet, those are the next steps.
+
+**Main idea:** three questions, from cheap to strict: is a keyword there, does the regex match, does
+the value look random? For the third one I wanted to use entropy with a limit of 3.5. Then I
+measured it. Hex has only 16 symbols, so it has never more than 4 bits, and the limit missed 19 of
+100 random hex keys. Names such as `config.default_token` have as many bits as these keys. The
+question "is there a digit?" was much better: 46 false alarms in 72,342 files in place of 754
+(`generic-secret` in `rules.toml`).
+
+**Security point:** a scanner that prints the secret leaks it a second time, because its output
+ends in the log of a build server. So `Finding` in `engine.py` does not even hold the secret. And a
+rule with a mistake finds nothing, which looks like good news. So `rules.py` refuses everything that
+it does not understand, and a UTF-16 file gives exit code 3 and not "no secret".
+
+**A bug found in review:** my first general rule wanted a space or a quote after at most 200
+characters. A longer token, such as a JWT, was not found at all. It is found now. One of my checks
+was wrong too: a PGP key gave "no secret", but the file was empty, because gpg had failed. With a
+real key the rule worked. I also broke the code in 130 ways, and the tests missed 12. One was the
+missing `flush` again, as in the two projects before. After the fixes I tried 141 ways. The only one
+that is still missed is a keyword without its last character, and that changes nothing.
+
+**Can you explain it?**
+1. `abcdefghijklmnop` has more entropy than most random hex keys. Why, and what does entropy really
+   measure?
+2. A keyword that does not fit its regex is dangerous. What happens, and why does nobody see it?
+3. In `password: secret_key = "..."`, why must the search go on at `secret_key`, not behind it?
+
+**Try it yourself:** PyPI tokens start with `pypi-`. Add a rule for them. First run the tests with
+only the rule: which test asks you for a fake secret? What happens if your rule stands behind
+`generic-secret`?
+
 ## 2026-12-25: 03 loghunter, reports as text, JSON and HTML
 
 **Built:** `loghunter detect` prints a report that a person can read. With `--format json` or
