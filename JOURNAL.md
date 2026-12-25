@@ -3,6 +3,38 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-25: 03 loghunter, read SSH logs
+
+**Built:** `loghunter events FILE` reads the log of an SSH server and prints every login event
+as JSON. It understands classic `auth.log`, syslog with ISO times, and journald JSON. The
+project has 172 tests. It cannot detect an attack yet, it only prepares clean events.
+
+**Main idea:** a classic log line has no year. The simple way is to count: when January comes
+after December, add one year. But then one false line moves all lines after it. So `resolve`
+in `timestamps.py` looks at every line alone, and takes the newest year that does not put the
+line in the future.
+
+**Security point:** the attacker writes a part of the log, because a user name can be
+`root from 198.51.100.7 port 22 ssh2`. A parser that takes the first address blames the wrong
+computer. The usual answer is to take the last address. I tested this with a real OpenSSH
+server on a closed test network, and it is not enough: the name of a certificate comes after
+the real address, and the attacker chooses that name too. `_refuse_two_origins` in `sshd.py`
+refuses such a line, because a guess could block somebody innocent. Also, any local user can
+write a false login with `logger -t sshd`. Only journald shows who really wrote it.
+
+**A bug found in review:** one long message, made on purpose, kept the patterns busy for 2
+seconds. A thousand of them would stop the tool for half an hour. This is called ReDoS
+(regular expression denial of service). Now a message has a maximum length. I also broke the
+code in 55 ways, and the tests missed four that matter. They are caught now.
+
+**Can you explain it?**
+1. For a wrong password, why is the last address on the line always the real one?
+2. Why is a login line that does not fit the pattern an error, and not just skipped?
+3. `auth.log` and journald can hold the same false line. Why can loghunter refuse only one?
+
+**Try it yourself:** sshd logs `Connection closed by authenticating user root ... [preauth]`
+when somebody leaves without a login. Add this as a new kind of event. Write the test first.
+
 ## 2026-12-25: 02 filewatch, the watch command
 
 **Built:** `filewatch watch FILE` checks the folder again and again, and logs what is new as

@@ -1,0 +1,12 @@
+Dec 31 23:57:01 web1 CRON[2101]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+Dec 31 23:58:10 web1 sshd[2110]: Accepted publickey for alice from 198.51.100.20 port 50122 ssh2: ED25519 SHA256:ExampleExampleExampleExampleExampleExampleE
+Dec 31 23:58:10 web1 sshd[2110]: pam_unix(sshd:session): session opened for user alice(uid=1000) by alice(uid=0)
+Dec 31 23:59:50 web1 sshd[2140]: Invalid user admin from 203.0.113.7 port 40112
+Dec 31 23:59:50 web1 sshd[2140]: pam_unix(sshd:auth): check pass; user unknown
+Dec 31 23:59:52 web1 sshd[2140]: Failed password for invalid user admin from 203.0.113.7 port 40112 ssh2
+Dec 31 23:59:53 web1 sshd[2140]: Connection closed by invalid user admin 203.0.113.7 port 40112 [preauth]
+Jan  1 00:00:02 web1 sshd[2144]: Failed password for root from 203.0.113.7 port 40120 ssh2
+Jan  1 00:00:09 web1 sshd[2144]: message repeated 2 times: [ Failed password for root from 203.0.113.7 port 40120 ssh2]
+Jan  1 00:00:10 web1 sshd[2144]: Connection closed by authenticating user root 203.0.113.7 port 40120 [preauth]
+Jan  1 00:00:31 web1 sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update
+Jan  1 00:01:15 web1 sshd[2150]: Accepted password for root from 203.0.113.7 port 40188 ssh2
