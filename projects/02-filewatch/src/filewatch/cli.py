@@ -9,18 +9,23 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
+import time
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from filewatch import __version__, baseline
-from filewatch.compare import CONTENT_FIELDS, PERMISSION_FIELDS, Change, compare, differences
-from filewatch.ignore import BadPattern, is_ignored, parse_pattern
+from filewatch.check import check
+from filewatch.compare import CONTENT_FIELDS, PERMISSION_FIELDS, Change, differences
+from filewatch.ignore import BadPattern, parse_pattern
 from filewatch.scan import Entry, Problem, ScanResult, scan
 from filewatch.signing import KEY_VARIABLE, BadKey, UntrustedBaseline, load_key
+from filewatch.watch import Watcher
 
 EXIT_OK = 0
 # Python also exits with 1 when it crashes, so a crash looks like an alarm, never like a pass.
@@ -29,7 +34,11 @@ EXIT_USAGE = 2
 EXIT_INCOMPLETE = 3
 EXIT_UNTRUSTED = 4
 
+EXIT_CODES = {"unchanged": EXIT_OK, "changed": EXIT_CHANGED, "incomplete": EXIT_INCOMPLETE}
+
 MAX_PROBLEMS_SHOWN = 20
+DEFAULT_INTERVAL = 60
+MAX_INTERVAL = 24 * 60 * 60
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,22 +76,49 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument("baseline", type=Path)
 
-    check = commands.add_parser(
-        "check",
-        parents=[keyed],
-        help="compare a folder with its baseline",
-        allow_abbrev=False,
-    )
-    check.add_argument("baseline", type=Path)
-    check.add_argument(
+    ignoring = argparse.ArgumentParser(add_help=False)
+    ignoring.add_argument(
         "--ignore",
         action="append",
         default=[],
         metavar="PATTERN",
         help="do not report changes here, such as logs or '**/*.log'. Can be repeated.",
     )
-    check.add_argument("--json", action="store_true", help="print the result as JSON")
+
+    check_once = commands.add_parser(
+        "check",
+        parents=[keyed, ignoring],
+        help="compare a folder with its baseline",
+        allow_abbrev=False,
+    )
+    check_once.add_argument("baseline", type=Path)
+    check_once.add_argument("--json", action="store_true", help="print the result as JSON")
+
+    watch = commands.add_parser(
+        "watch",
+        parents=[keyed, ignoring],
+        help="check again and again, and log what is new as JSON lines",
+        allow_abbrev=False,
+    )
+    watch.add_argument("baseline", type=Path)
+    watch.add_argument(
+        "--interval",
+        type=parse_interval,
+        default=DEFAULT_INTERVAL,
+        metavar="SECONDS",
+        help="pause between two scans (default: %(default)s)",
+    )
     return parser
+
+
+def parse_interval(text: str) -> int:
+    try:
+        seconds = int(text)
+    except ValueError:
+        seconds = 0
+    if not 1 <= seconds <= MAX_INTERVAL:
+        raise argparse.ArgumentTypeError(f"must be a whole number from 1 to {MAX_INTERVAL}")
+    return seconds
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -98,7 +134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "baseline":
         return create_baseline(args.folder, args.output, args.force, key)
 
-    # Both other commands start from a baseline, and neither may use one that is not trusted.
+    # All other commands start from a baseline, and none may use one that is not trusted.
     try:
         document = baseline.load(args.baseline, key)
     except OSError as error:
@@ -107,7 +143,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return fail(f"refused {str(args.baseline)!r}: {error}", EXIT_UNTRUSTED)
     if args.command == "verify":
         return describe_baseline(document)
-    return check_folder(document, args.ignore, args.json)
+
+    try:
+        patterns = [parse_pattern(text) for text in args.ignore]
+    except BadPattern as error:
+        return fail(str(error), EXIT_USAGE)
+    if args.command == "watch":
+        return watch_folder(document, patterns, args.interval)
+    return check_folder(document, patterns, args.json)
 
 
 def describe_baseline(document: dict[str, Any]) -> int:
@@ -117,53 +160,83 @@ def describe_baseline(document: dict[str, Any]) -> int:
     return EXIT_OK
 
 
-def check_folder(document: dict[str, Any], ignore: list[str], as_json: bool) -> int:
+def check_folder(document: dict[str, Any], patterns: list[list[str]], as_json: bool) -> int:
     root = document["root"]  # from the signed file, so an attacker cannot point it elsewhere
     try:
-        patterns = [parse_pattern(text) for text in ignore]
-    except BadPattern as error:
-        return fail(str(error), EXIT_USAGE)
-    try:
-        result = scan(root)
+        report = check(root, entries_of(document), patterns)
     except OSError as error:
         return fail(f"cannot scan {root!r}: {error.strerror}", EXIT_INCOMPLETE)
 
-    old = [Entry(**item) for item in document["entries"]]
-    found = compare(old, result.entries, result.problems)
-    changes = [change for change in found if not is_ignored(change.path, patterns)]
-    problems = [problem for problem in result.problems if not is_ignored(problem.path, patterns)]
-    ignored = len(found) - len(changes) + len(result.problems) - len(problems)
-
-    if problems:
-        # Incomplete wins over changed: whatever was found, there may be more.
-        status, code = "incomplete", EXIT_INCOMPLETE
-    elif changes:
-        status, code = "changed", EXIT_CHANGED
-    else:
-        status, code = "unchanged", EXIT_OK
-
     if as_json:
-        report = {
-            "status": status,
+        output = {
+            "status": report.status,
             "root": root,
             "baseline_created": document["created"],
-            "changes": [asdict(change) for change in changes],
-            "problems": [asdict(problem) for problem in problems],
-            "ignored": ignored,
+            "changes": [asdict(change) for change in report.changes],
+            "problems": [asdict(problem) for problem in report.problems],
+            "ignored": report.ignored,
         }
         # Non-ASCII and control characters are escaped, so names cannot break the output.
-        print(json.dumps(report, indent=2))
+        print(json.dumps(output, indent=2))
     else:
         print(f"Checked {root!r} against the baseline of {document['created']}")
-        for change in changes:
+        for change in report.changes:
             print(describe_change(change))
-        print(f"{len(changes):,} change(s) found")
+        print(f"{len(report.changes):,} change(s) found")
         if patterns:
             # Said every time, so that a pattern that hides too much gets noticed.
-            print(f"{ignored:,} result(s) hidden by --ignore")
-    if problems:
-        fail(describe_problems(problems, "the check is incomplete"), code)
+            print(f"{report.ignored:,} result(s) hidden by --ignore")
+    if report.problems:
+        fail(describe_problems(report.problems, "the check is incomplete"), EXIT_INCOMPLETE)
+    return EXIT_CODES[report.status]
+
+
+def watch_folder(document: dict[str, Any], patterns: list[list[str]], interval: int) -> int:
+    """Scan until stopped. Returns the exit code of the last scan that finished."""
+    # The baseline stays in memory. Replacing the file cannot change what a running
+    # watcher believes.
+    watcher = Watcher(document["root"], entries_of(document), patterns)
+    # kill and systemd stop a program with SIGTERM. Handled like Ctrl+C, so that a normal
+    # stop is logged and a log without a "stopped" line means a crash or a kill -9.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+    code = EXIT_INCOMPLETE  # until one scan has finished, nothing is known
+    try:
+        log_event(
+            {
+                "event": "started",
+                "root": document["root"],
+                "baseline_created": document["created"],
+                "interval": interval,
+                "ignore": ["/".join(pattern) for pattern in patterns],
+            }
+        )
+        try:
+            while True:
+                status, events = watcher.scan()
+                code = EXIT_CODES[status]
+                for event in events:
+                    log_event(event)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            log_event({"event": "stopped"})
+    except OSError as error:
+        # Watching without a log is useless, so end loudly. Python writes what is left in
+        # the buffer when it exits. That would fail again, so it goes to /dev/null.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return fail(f"stopped, cannot write the log: {error.strerror}", EXIT_INCOMPLETE)
     return code
+
+
+def log_event(event: dict[str, Any]) -> None:
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    # One event is always one line, because JSON escapes a newline in a file name. Flushed
+    # at once, because a line in a buffer is lost when somebody kills the program.
+    print(json.dumps({"time": now, **event}), flush=True)
+
+
+def entries_of(document: dict[str, Any]) -> list[Entry]:
+    return [Entry(**item) for item in document["entries"]]
 
 
 def describe_change(change: Change) -> str:

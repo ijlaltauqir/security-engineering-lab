@@ -18,7 +18,7 @@ Teaches: hashing, HMAC, why a baseline must be tamper-evident.
 - [x] Scan a folder into a baseline: SHA-256, size, mode and owner per file. Do not follow symlinks. Read in chunks.
 - [x] Sign the baseline with HMAC-SHA256, key from an environment variable or a 0600 file. Refuse a baseline whose signature is wrong.
 - [x] `check` command: added, removed, modified and permission-changed files, exit codes, JSON output, ignore patterns.
-- [ ] `watch` command that rescans at an interval and logs JSON lines. Finish README with a threat model and a demo.
+- [x] `watch` command that rescans at an interval and logs JSON lines. Finish README with a threat model and a demo.
 
 ## 03 loghunter (Easy)
 

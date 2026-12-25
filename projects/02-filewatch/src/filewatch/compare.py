@@ -30,7 +30,7 @@ def compare(
     """
     before = {entry.path: entry for entry in old}
     after = {entry.path: entry for entry in new}
-    unreadable = {problem.path.rstrip("/") for problem in problems}
+    unreadable = unreadable_paths(problems)
 
     changes = []
     for path in sorted(before.keys() | after.keys()):
@@ -39,7 +39,7 @@ def compare(
             changes.append(Change("added", path, was, now))
         elif now is None:
             # An item that could not be read is not gone. It is reported as a problem.
-            if not _is_inside(path, unreadable):
+            if not is_inside(path, unreadable):
                 changes.append(Change("removed", path, was, now))
         else:
             if differences(was, now, CONTENT_FIELDS):
@@ -55,6 +55,11 @@ def differences(was: Entry, now: Entry, names: Iterable[str]) -> list[tuple[str,
     return [(name, old, new) for name, old, new in pairs if old != new]
 
 
-def _is_inside(path: str, folders: set[str]) -> bool:
+def unreadable_paths(problems: Iterable[Problem]) -> set[str]:
+    return {problem.path.rstrip("/") for problem in problems}
+
+
+def is_inside(path: str, folders: set[str]) -> bool:
+    """Say whether a path is one of these folders or files, or lies below one of them."""
     # The parents of "a/b" are "a" and ".", and "." is how a scan names the folder itself.
     return path in folders or any(str(parent) in folders for parent in PurePosixPath(path).parents)

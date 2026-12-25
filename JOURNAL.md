@@ -3,6 +3,37 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-25: 02 filewatch, the watch command
+
+**Built:** `filewatch watch FILE` checks the folder again and again, and logs what is new as
+JSON lines. The README has a threat model now, and `demo.sh` plays a full attack. The project
+has 172 tests and is done.
+
+**Main idea:** a check only sees the present. In the demo the attacker changes a script and
+then puts it back, so a later `check` finds nothing. The watcher saw both steps. It keeps a
+set of open changes, and logs only the difference from the last scan (`Watcher.scan` in
+`watch.py`). Otherwise one new change would be lost between a hundred old ones.
+
+**Security point:** "I do not see the change any more" is not the same as "it was put back".
+I did this attack for real as a normal user: I changed a file, then ran `chmod 000` on its
+folder. The watcher reported a problem and kept the alarm open. It also logs a line after
+every scan, because silence would look the same as a watcher that somebody killed. I also
+found attacks that it does not see: a change that is undone between two scans, and a parent
+folder swapped for a clean copy. They are in the threat model.
+
+**A bug found in review:** I broke the code in 27 ways, and the tests missed two. One was a
+missing `flush`. Without it, the last log lines are lost when the watcher is killed. The tests
+missed it because this computer sets `PYTHONUNBUFFERED`, so Python never kept lines in a
+buffer. The tests now remove that variable, and all 27 are caught.
+
+**Can you explain it?**
+1. An attacker changes a file and then makes it unreadable. Why must the log not say `restored`?
+2. Why does the watcher log a line when nothing changed?
+3. The attacker replaces the baseline file while the watcher runs. Why does that not help them?
+
+**Try it yourself:** add the time a scan took, in seconds, to every `scan` line. Write the test
+first. Why is it useful to know this when you choose the interval?
+
 ## 2026-12-25: 02 filewatch, the check command
 
 **Built:** `filewatch check FILE` compares a folder with its signed baseline. It shows
