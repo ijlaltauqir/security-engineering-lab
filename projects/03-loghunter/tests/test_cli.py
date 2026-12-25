@@ -11,6 +11,7 @@ from loghunter import cli
 
 LOG = Path(__file__).parent / "fixtures" / "auth.log"
 ATTACKS = LOG.with_name("attacks.log")
+EXAMPLE = LOG.parents[2] / "loghunter.example.toml"
 OPTIONS = ["--ends", "2026-01-02", "--timezone", "Asia/Karachi"]
 
 
@@ -106,6 +107,7 @@ def test_log_content_reaches_the_terminal_only_escaped(run):
         ["--timezone", ""],
         ["--timezone", "America"],
         ["--time", "UTC"],
+        ["--config", str(EXAMPLE)],  # events does not judge, so it has no limits
     ],
 )
 def test_wrong_options_are_usage_errors(run, options):
@@ -120,32 +122,90 @@ def test_extreme_dates_do_not_crash(run, day):
     assert code in (cli.EXIT_OK, cli.EXIT_INCOMPLETE)
 
 
-def test_detect_finds_the_four_attacks_in_the_example_log(run):
+def test_detect_gives_one_alert_for_each_attack_in_the_example_log(run):
     code, out, err = run(ATTACKS, *OPTIONS, command="detect")
     assert code == cli.EXIT_ATTACK
     alerts = [json.loads(line) for line in out.splitlines()]
     # Not in the list: alice, who mistyped twice, and bob, whose client offered five keys.
-    assert [(alert["rule"], alert["technique"], alert["source"]) for alert in alerts] == [
-        ("brute_force", "T1110.001", "203.0.113.7"),
-        ("login_after_failures", "T1078", "203.0.113.7"),
-        ("password_spraying", "T1110.003", "192.0.2.50"),
-        ("brute_force", "T1110.001", "2001:db8:bad:1::/64"),
+    assert [(alert["severity"], alert["source"], alert["rules"]) for alert in alerts] == [
+        ("critical", "203.0.113.7", {"brute_force": "T1110.001", "login_after_failures": "T1078"}),
+        ("medium", "192.0.2.50", {"password_spraying": "T1110.003"}),
+        ("medium", "2001:db8:bad:1::/64", {"brute_force": "T1110.001"}),
+        ("medium", "198.51.100.30", {"brute_force": "T1110.001"}),
     ]
-    assert alerts[1] == {
-        "rule": "login_after_failures",
-        "technique": "T1078",
+    assert alerts[0] == {
+        "severity": "critical",
         "source": "203.0.113.7",
+        "rules": {"brute_force": "T1110.001", "login_after_failures": "T1078"},
         "first": "2026-01-02T05:00:01+00:00",
         "last": "2026-01-02T05:00:20+00:00",
         "first_line": 4,
         "last_line": 8,
-        "last_kind": "accepted",
         "failures": 8,
         "accounts": 1,
         "users": ["root"],
+        "logins": [
+            {"user": "root", "kind": "accepted", "time": "2026-01-02T05:00:20+00:00", "line": 8}
+        ],
         "hosts": ["web1"],
     }
-    assert "alerts 4" in err
+    assert "alerts 4 (critical 1, medium 3), hidden by the allowlist 0" in err
+
+
+def test_the_allowlist_hides_an_attack_but_says_so(run):
+    code, out, err = run(ATTACKS, *OPTIONS, "--config", str(EXAMPLE), command="detect")
+    assert code == cli.EXIT_ATTACK
+    assert "198.51.100.30" not in out
+    assert "alerts 3 (critical 1, medium 2), hidden by the allowlist 1" in err
+
+
+def test_an_allowed_attack_alone_is_no_alert(run):
+    backup = b"".join(ATTACKS.read_bytes().splitlines(keepends=True)[-6:])
+    config = ["--config", str(EXAMPLE)]
+    code, out, err = run("-", *OPTIONS, *config, command="detect", stdin=backup)
+    assert (code, out) == (cli.EXIT_OK, "")
+    assert "alerts 0, hidden by the allowlist 1" in err
+    # The allowlist never turns an incomplete result into a pass.
+    code, _, _ = run("-", *OPTIONS, *config, command="detect", stdin=backup + b"garbage\n")
+    assert code == cli.EXIT_INCOMPLETE
+
+
+def test_limits_from_the_config_are_used(run, tmp_path):
+    config = tmp_path / "loghunter.toml"
+    config.write_text("[limits]\nfailures = 2")
+    _, out, _ = run(ATTACKS, *OPTIONS, "--config", str(config), command="detect")
+    assert "198.51.100.20" in out  # alice mistyped twice
+
+
+@pytest.mark.parametrize("content", [None, "[limits]\nfailurs = 3"])
+def test_a_config_that_cannot_be_used_stops_everything(run, tmp_path, capsys, content):
+    config = tmp_path / "100%s.toml"  # argparse must not take this for a format
+    if content:
+        config.write_text(content)
+    with pytest.raises(SystemExit) as error:
+        run(ATTACKS, *OPTIONS, "--config", str(config), command="detect")
+    assert error.value.code == cli.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot read" in captured.err or "unknown setting 'failurs'" in captured.err
+
+
+def test_a_config_is_never_read_without_the_option(run, tmp_path, monkeypatch):
+    # Otherwise an attacker could leave a file in a folder where an admin runs loghunter.
+    for name in ("loghunter.toml", "loghunter.example.toml", ".loghunter.toml"):
+        (tmp_path / name).write_text('[allowlist]\nsources = ["203.0.113.7"]')
+    monkeypatch.chdir(tmp_path)
+    _, out, err = run(ATTACKS, *OPTIONS, command="detect")
+    assert "203.0.113.7" in out
+    assert "hidden by the allowlist 0" in err
+
+
+def test_a_password_without_the_second_factor_is_shown_as_partial(run):
+    line = "Jan  2 10:00:02 web1 sshd[7]: {} password for root from 192.0.2.10 port 4 ssh2\n"
+    log = (line.format("Failed") * 5 + line.format("Partial")).encode()
+    _, out, _ = run("-", *OPTIONS, command="detect", stdin=log)
+    alert = json.loads(out)
+    assert (alert["severity"], alert["logins"][0]["kind"]) == ("high", "partial")
 
 
 def test_nothing_above_the_limits(run):

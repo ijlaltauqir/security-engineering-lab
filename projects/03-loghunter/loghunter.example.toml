@@ -1,0 +1,15 @@
+# Settings for: loghunter detect FILE --config loghunter.toml
+# Every setting is optional. The limits below are the defaults.
+
+[limits]
+window_minutes = 10  # how long a wrong password counts
+failures = 5         # wrong passwords for one account, or for any account before a login
+accounts = 5         # different accounts with a wrong password
+quiet_minutes = 60   # after this time without a wrong password, the attack is over
+
+[allowlist]
+# Attacks from here are counted, but not shown. Keep the list short, and write down why.
+sources = [
+  "198.51.100.30",       # backup server, still has an old password
+  "2001:db8:aaaa::/48",  # our own security scanner
+]

@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from datetime import date
@@ -17,7 +18,8 @@ from typing import BinaryIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from loghunter import __version__
-from loghunter.detect import TECHNIQUES, Alert, detect
+from loghunter.config import Config, ConfigError, load_config
+from loghunter.detect import TECHNIQUES, Alert, Limits, Rule, Severity, detect
 from loghunter.reader import Summary, read_events
 from loghunter.sshd import Event
 from loghunter.timestamps import LogClock
@@ -43,12 +45,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    commands.add_parser(
+    detector = commands.add_parser(
         "detect",
         parents=[log_options()],
         help="print every attack as one line of JSON",
         description="Finds brute force, password spraying, and logins after many failures.",
         allow_abbrev=False,
+    )
+    detector.add_argument(
+        "--config",
+        type=parse_config,
+        default=Config(Limits(), allowlist=()),
+        metavar="FILE",
+        help="TOML file with limits and an allowlist. Never read without this option",
     )
     commands.add_parser(
         "events",
@@ -98,11 +107,19 @@ def parse_zone(text: str) -> ZoneInfo:
         raise argparse.ArgumentTypeError("unknown time zone") from None
 
 
+def parse_config(path: str) -> Config:
+    try:
+        return load_config(path)
+    except ConfigError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     clock = LogClock.ending(args.ends, args.timezone)
     summary = Summary()
     alerts: list[Alert] = []
+    hidden = 0
     try:
         log = open_log(args.log)
     except OSError as error:
@@ -111,7 +128,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         with log as stream:
             events = read_events(stream, clock, summary)
             if args.command == "detect":
-                alerts = detect(events)
+                found = detect(events, args.config.limits, args.config.allowlist)
+                alerts = [alert for alert in found if not alert.allowed]
+                hidden = len(found) - len(alerts)
                 print_lines(alert_as_dict(alert) for alert in alerts)
             else:
                 print_lines(event_as_dict(event) for event in events)
@@ -122,7 +141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return fail(f"stopped after {summary.lines:,} lines: {error.strerror}", EXIT_INCOMPLETE)
     code = report(summary)
     if args.command == "detect":
-        print(f"loghunter: alerts {len(alerts):,}", file=sys.stderr)
+        print(describe(alerts, hidden), file=sys.stderr)
     return EXIT_ATTACK if alerts and code == EXIT_OK else code
 
 
@@ -143,20 +162,36 @@ def event_as_dict(event: Event) -> dict[str, object]:
 
 def alert_as_dict(alert: Alert) -> dict[str, object]:
     return {
-        "rule": alert.rule,
-        "technique": TECHNIQUES[alert.rule],
+        "severity": alert.severity,
         "source": str(alert.source),
+        "rules": {rule: TECHNIQUES[rule] for rule in Rule if rule in alert.rules},
         "first": alert.first.time.isoformat(),
         "last": alert.last.time.isoformat(),
-        # Where to find the evidence, and how it ended: failed, partial or accepted.
-        "first_line": alert.first.line,
+        "first_line": alert.first.line,  # where to find the evidence
         "last_line": alert.last.line,
-        "last_kind": alert.last.kind,
         "failures": alert.failures,
         "accounts": len(alert.users),
         "users": [user for user, _ in alert.users.most_common(MAX_USERS_SHOWN)],
+        # Never shortened. These are the accounts that need help now.
+        "logins": [
+            {
+                "user": login.user,
+                "kind": login.kind,
+                "time": login.time.isoformat(),
+                "line": login.line,
+            }
+            for login in alert.logins.values()
+        ],
         "hosts": sorted(alert.hosts),
     }
+
+
+def describe(alerts: list[Alert], hidden: int) -> str:
+    """Such as: alerts 3 (critical 1, medium 2), hidden by the allowlist 1."""
+    counts = Counter(alert.severity for alert in alerts)
+    parts = [f"{severity} {counts[severity]:,}" for severity in Severity if counts[severity]]
+    levels = f" ({', '.join(parts)})" if parts else ""
+    return f"loghunter: alerts {len(alerts):,}{levels}, hidden by the allowlist {hidden:,}"
 
 
 def report(summary: Summary) -> int:

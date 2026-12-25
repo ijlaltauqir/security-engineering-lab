@@ -3,6 +3,37 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-25: 03 loghunter, one alert for one attack
+
+**Built:** one attack is one alert now, also when it breaks several rules. Every alert has a
+severity from low to critical. `--config FILE` reads the limits and an allowlist from a TOML
+file. The project has 344 tests. The output is still only JSON, readable reports are next.
+
+**Main idea:** two different times. The window (10 minutes) decides if something is an attack.
+The quiet time (60 minutes) decides when it is over. The first broken rule opens an alert, and
+all later events from this source go into it (`find_attacks` in `detect.py`). With the window
+alone, a break of 10 minutes between two guesses would already make a second alert.
+
+**Security point:** the attacker can slow down before the last guess. The old code counted the
+wrong passwords in the window, so after a break of 10 minutes it did not see the login. Now
+every login during an attack is reported. I tried this on a real OpenSSH server with a window
+of 1 minute and a break of 70 seconds: the old code missed the login, the new code gave a
+critical alert. The severity also does not use the number of guesses, because the attacker
+chooses that number. And the allowlist never hides in silence, the summary always counts.
+
+**A bug found in review:** a test for strange allowlist entries found one in my first version.
+`fe80::1%eth0` means "this address on this network card", but Python ignores the card when it
+compares. The entry allowed more than it said. It is refused now. I also broke the code in 66
+ways, and the tests missed three. All 66 are caught now.
+
+**Can you explain it?**
+1. Why does a login not keep an attack open, but a wrong password does?
+2. A million guesses for unknown names are `low`, and six guesses can be `critical`. Why?
+3. Why does loghunter not look for a `loghunter.toml` in the current folder by itself?
+
+**Try it yourself:** on a public server, `low` alerts come all day. Add a setting `min_severity`
+that hides them. Write the test first. How do you make sure that nothing is hidden in silence?
+
 ## 2026-12-25: 03 loghunter, find password attacks
 
 **Built:** `loghunter detect FILE` finds three things: many wrong passwords for one account

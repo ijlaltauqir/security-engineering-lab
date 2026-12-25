@@ -30,3 +30,9 @@ Jan  2 13:00:01 web1 sshd[3219]: Failed publickey for bob from 198.51.100.21 por
 Jan  2 13:00:01 web1 sshd[3219]: Failed publickey for bob from 198.51.100.21 port 50300 ssh2: ED25519 SHA256:Example3Example3Example3Example3Example3Exa
 Jan  2 13:00:01 web1 sshd[3219]: Failed publickey for bob from 198.51.100.21 port 50300 ssh2: ED25519 SHA256:Example4Example4Example4Example4Example4Exa
 Jan  2 13:00:08 web1 sshd[3219]: Accepted password for bob from 198.51.100.21 port 50300 ssh2
+Jan  2 14:00:00 web1 sshd[3226]: Failed password for backup from 198.51.100.30 port 44000 ssh2
+Jan  2 14:01:00 web1 sshd[3233]: Failed password for backup from 198.51.100.30 port 44008 ssh2
+Jan  2 14:02:00 web1 sshd[3240]: Failed password for backup from 198.51.100.30 port 44016 ssh2
+Jan  2 14:03:00 web1 sshd[3247]: Failed password for backup from 198.51.100.30 port 44024 ssh2
+Jan  2 14:04:00 web1 sshd[3254]: Failed password for backup from 198.51.100.30 port 44032 ssh2
+Jan  2 14:05:00 web1 sshd[3261]: Failed password for backup from 198.51.100.30 port 44040 ssh2
