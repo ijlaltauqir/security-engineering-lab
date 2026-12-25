@@ -58,9 +58,10 @@ def test_every_line_is_counted_and_events_know_their_line():
 
 
 def test_fixtures_use_only_example_addresses():
-    allowed = [ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")]
+    networks = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")
+    allowed = [ip_network(network) for network in networks]
     for path in FIXTURES.iterdir():
-        found = re.findall(r"\d+\.\d+\.\d+\.\d+", path.read_text())
+        found = re.findall(r"\d+\.\d+\.\d+\.\d+|[\da-f:]+::[\da-f:]+", path.read_text())
         assert found
         assert all(any(ip_address(text) in network for network in allowed) for text in found)
 

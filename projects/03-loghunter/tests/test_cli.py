@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -9,14 +10,15 @@ import pytest
 from loghunter import cli
 
 LOG = Path(__file__).parent / "fixtures" / "auth.log"
-OPTIONS = ["--ends", "2026-01-01", "--timezone", "Asia/Karachi"]
+ATTACKS = LOG.with_name("attacks.log")
+OPTIONS = ["--ends", "2026-01-02", "--timezone", "Asia/Karachi"]
 
 
 @pytest.fixture
 def run(monkeypatch, capsys):
-    def _run(log, *options, stdin=b""):
+    def _run(log, *options, command="events", stdin=b""):
         monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(stdin)))
-        code = cli.main(["events", str(log), *options])
+        code = cli.main([command, str(log), *options])
         captured = capsys.readouterr()
         return code, captured.out, captured.err
 
@@ -118,10 +120,75 @@ def test_extreme_dates_do_not_crash(run, day):
     assert code in (cli.EXIT_OK, cli.EXIT_INCOMPLETE)
 
 
-def start(log, stdout):
-    command = [sys.executable, "-m", "loghunter", "events", str(log), *OPTIONS]
+def test_detect_finds_the_four_attacks_in_the_example_log(run):
+    code, out, err = run(ATTACKS, *OPTIONS, command="detect")
+    assert code == cli.EXIT_ATTACK
+    alerts = [json.loads(line) for line in out.splitlines()]
+    # Not in the list: alice, who mistyped twice, and bob, whose client offered five keys.
+    assert [(alert["rule"], alert["technique"], alert["source"]) for alert in alerts] == [
+        ("brute_force", "T1110.001", "203.0.113.7"),
+        ("login_after_failures", "T1078", "203.0.113.7"),
+        ("password_spraying", "T1110.003", "192.0.2.50"),
+        ("brute_force", "T1110.001", "2001:db8:bad:1::/64"),
+    ]
+    assert alerts[1] == {
+        "rule": "login_after_failures",
+        "technique": "T1078",
+        "source": "203.0.113.7",
+        "first": "2026-01-02T05:00:01+00:00",
+        "last": "2026-01-02T05:00:20+00:00",
+        "first_line": 4,
+        "last_line": 8,
+        "last_kind": "accepted",
+        "failures": 8,
+        "accounts": 1,
+        "users": ["root"],
+        "hosts": ["web1"],
+    }
+    assert "alerts 4" in err
+
+
+def test_nothing_above_the_limits(run):
+    # Four wrong passwords and then a login. It looks the same as a person who mistyped.
+    code, out, err = run(LOG, *OPTIONS, command="detect")
+    assert (code, out) == (cli.EXIT_OK, "")
+    assert "alerts 0" in err
+
+
+def test_events_never_says_that_there_is_an_attack(run):
+    code, _, err = run(ATTACKS, *OPTIONS)
+    assert code == cli.EXIT_OK
+    assert "alerts" not in err
+
+
+def test_an_incomplete_log_is_not_a_pass_and_its_alerts_are_still_shown(run):
+    attack = ATTACKS.read_bytes()
+    code, out, _ = run("-", *OPTIONS, command="detect", stdin=attack + b"garbage\n")
+    assert code == cli.EXIT_INCOMPLETE
+    assert len(out.splitlines()) == 4
+    code, out, _ = run("-", *OPTIONS, command="detect", stdin=b"")
+    assert (code, out) == (cli.EXIT_INCOMPLETE, "")
+
+
+def test_an_alert_shows_the_names_tried_most_and_counts_all(run):
+    line = "Jan  2 10:00:02 web1 sshd[7]: Failed password for {} from 192.0.2.10 port 4 ssh2\n"
+    names = [f"user{i}\x1b[2J" for i in range(1000)] + ["root"] * 2
+    log = "".join(line.format(name) for name in names).encode()
+    code, out, _ = run("-", *OPTIONS, command="detect", stdin=log)
+    assert code == cli.EXIT_ATTACK
+    assert "\x1b" not in out
+    alert = json.loads(out)
+    assert (alert["accounts"], alert["failures"]) == (1001, 1002)
+    assert len(alert["users"]) == cli.MAX_USERS_SHOWN
+    assert alert["users"][:2] == ["root", "user0\x1b[2J"]
+
+
+def start(log, stdout, command="events"):
+    command = [sys.executable, "-m", "loghunter", command, str(log), *OPTIONS]
+    # With this variable Python never keeps output back, and a missing flush stays unseen.
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}
     return subprocess.Popen(  # noqa: S603  the command is fixed
-        command, stdout=stdout, stderr=subprocess.PIPE, text=True
+        command, stdout=stdout, stderr=subprocess.PIPE, text=True, env=env
     )
 
 
@@ -138,9 +205,10 @@ def test_a_closed_pipe_is_not_a_success(tmp_path):
 
 
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
-def test_a_full_disk_is_not_a_success():
+@pytest.mark.parametrize("command", ["events", "detect"])
+def test_a_full_disk_is_not_a_success(command):
     with open("/dev/full", "wb") as full:
-        process = start(LOG, full)
+        process = start(ATTACKS, full, command)
         _, errors = process.communicate(timeout=20)
     assert process.returncode == cli.EXIT_INCOMPLETE
     assert "No space left" in errors

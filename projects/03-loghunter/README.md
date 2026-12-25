@@ -2,22 +2,55 @@
 
 Reads the log of an SSH server and finds attacks in it.
 
-**In progress.** Today it turns log lines into clean events, and it refuses lines that it
-cannot trust. Finding brute force and password spraying in these events is the next step in
-the [roadmap](../../ROADMAP.md).
+**In progress.** It finds brute force, password spraying, and logins after many failures.
+Next in the [roadmap](../../ROADMAP.md) are an allowlist, limits in a config file, one alert
+for one attack, and readable reports.
 
 ```console
 $ cd tests/fixtures
-$ loghunter events auth.log --ends 2026-01-01 --timezone Asia/Karachi
-...
-{"line": 8, "time": "2025-12-31T19:00:02+00:00", "host": "web1", "pid": 2144, "kind": "failed", "user": "root", "valid_user": true, "address": "203.0.113.7", "port": 40120, "method": "password", "count": 1}
-{"line": 9, "time": "2025-12-31T19:00:09+00:00", "host": "web1", "pid": 2144, "kind": "failed", "user": "root", "valid_user": true, "address": "203.0.113.7", "port": 40120, "method": "password", "count": 2}
-{"line": 12, "time": "2025-12-31T19:01:15+00:00", "host": "web1", "pid": 2150, "kind": "accepted", "user": "root", "valid_user": true, "address": "203.0.113.7", "port": 40188, "method": "password", "count": 1}
-loghunter: lines 12, login events 6, other from sshd 4, other programs 2, bad 0
+$ loghunter detect attacks.log --ends 2026-01-02 --timezone Asia/Karachi | jq -c '[.rule, .source, .failures, .users]'
+loghunter: lines 32, login events 32, other from sshd 0, other programs 0, bad 0
+loghunter: alerts 4
+["brute_force","203.0.113.7",8,["root"]]
+["login_after_failures","203.0.113.7",8,["root"]]
+["password_spraying","192.0.2.50",6,["admin","test","oracle","alice","bob","root"]]
+["brute_force","2001:db8:bad:1::/64",6,["root"]]
 ```
 
-Three wrong passwords for `root`, and then the right one. That is what the next step will
-look for.
+The second line is the important one: the eighth guess was wrong, but the ninth was right.
+Two normal users are also in this log and give no alert. One mistyped twice, and the client
+of the other offered five wrong keys first.
+
+`jq` only makes the output shorter here. A full alert also has the MITRE ATT&CK number, the
+times, and the line numbers where the evidence is:
+
+```json
+{"rule": "login_after_failures", "technique": "T1078", "source": "203.0.113.7", "first": "2026-01-02T05:00:01+00:00", "last": "2026-01-02T05:00:20+00:00", "first_line": 4, "last_line": 8, "last_kind": "accepted", "failures": 8, "accounts": 1, "users": ["root"], "hosts": ["web1"]}
+```
+
+## What it finds
+
+sshd never logs the password, so the rules can only count wrong passwords from one source.
+The window is 10 minutes long and slides over the log.
+
+| Rule | ATT&CK | Alert when, inside one window |
+|---|---|---|
+| `brute_force` | [T1110.001](https://attack.mitre.org/techniques/T1110/001/) Password Guessing | 5 wrong passwords for one account |
+| `password_spraying` | [T1110.003](https://attack.mitre.org/techniques/T1110/003/) Password Spraying | Wrong passwords for 5 different accounts |
+| `login_after_failures` | [T1078](https://attack.mitre.org/techniques/T1078/) Valid Accounts | A right password after 5 wrong ones, for any account |
+
+10 minutes and 5 failures are also the defaults of fail2ban. An attack goes on until its source
+is quiet for 10 minutes. Until then it stays one alert, and the alert counts all failures.
+
+What is a wrong password, and what is not:
+
+| In the log | Counts | Reason |
+|---|---|---|
+| `Failed password`, `error: PAM: ... for` | Yes | Somebody tried a password |
+| `Failed publickey` | No | A key cannot be guessed. A client offers all its keys, and most of them fail |
+| `Failed none` | No | Only the question which methods the server allows. Many clients ask it first, so one guess would count twice |
+| `Accepted none` | As a login | The account has an empty password |
+| `Partial password` | As a login | The password is known now, and only the second factor stops the attacker |
 
 ## Logs that lie
 
@@ -33,6 +66,8 @@ loghunter: the result is incomplete, because of bad lines:
   line 2: two possible source addresses, one of them may be fake
   line 3: login result written by uid 1000, not by sshd
 ```
+
+`events` shows what loghunter understands of a log, without judging it.
 
 | Line | Trick | Result |
 |---|---|---|
@@ -51,9 +86,9 @@ cd projects/03-loghunter
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 
-journalctl -t sshd -t sshd-session -o json | loghunter events -    # best, see Limits
-loghunter events /var/log/auth.log                                 # /var/log/secure on Red Hat
-zcat /var/log/auth.log.2.gz | loghunter events -                   # an old, packed log
+journalctl -t sshd -t sshd-session -o json | loghunter detect -    # best, see Limits
+loghunter detect /var/log/auth.log                                 # /var/log/secure on Red Hat
+zcat /var/log/auth.log.2.gz | loghunter detect -                   # an old, packed log
 ```
 
 Reading these logs usually needs root or the `adm` group. Every line may have its own format:
@@ -67,6 +102,8 @@ Reading these logs usually needs root or the `adm` group. Every line may have it
 For classic lines, `--ends YYYY-MM-DD` says on which day the log ends (default: today), and
 `--timezone NAME` says where the server is (default: the zone of this computer).
 
+Every event has a kind:
+
 | Kind | Meaning |
 |---|---|
 | `accepted` | A login |
@@ -74,29 +111,35 @@ For classic lines, `--ends YYYY-MM-DD` says on which day the log ends (default: 
 | `failed` | A wrong attempt. `count` is more than 1 if syslog folded equal lines into one |
 | `invalid_user` | The name is unknown or not allowed. Logged once per connection, before the first attempt |
 
-Events go to standard output and the summary to standard error.
+Events and alerts go to standard output, and the summary to standard error.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | The whole log was understood |
+| 0 | The whole log was understood. With `detect`: and no attack is above the limits |
+| 1 | `detect` found an attack |
 | 2 | Usage error |
 | 3 | A part could not be read or trusted, or there was nothing from sshd |
 
-Code 1 is kept for "attack found".
+Code 3 wins over code 1, because then the list of attacks may be too short. The attacks that
+were found are still printed.
 
 ## How it works
 
-1. **Read** (`reader.py`). One line at a time, as bytes. A log with a million lines (103 MB)
-   took 13 seconds and 17 MB of memory.
+1. **Read** (`reader.py`). One line at a time, as bytes.
 2. **Split** (`records.py`). Each line becomes time, host, process and message. Lines from
    other programs are counted and skipped.
 3. **Find the year** (`timestamps.py`). A classic line gets the newest year that does not
    put it in the future.
 4. **Understand** (`sshd.py`). Patterns turn the message into a typed `Event`.
 5. **Count.** Every line is an event, a skipped line or a bad line. Nothing disappears.
+6. **Detect** (`detect.py`). Events are sorted by time and split by source. A `Window` moves
+   over each list and keeps running totals, so an event costs the same in a quiet hour and in
+   a flood.
 
-As a check, I sent 24 wrong passwords and 2 good logins to a real server. loghunter found
-exactly these in the journal, with the right addresses.
+As a check, I attacked a real OpenSSH 9.6 server with rsyslog on a closed test network. It found
+a brute force, a spraying attack, a login after seven wrong guesses, a correct password that
+was stopped by the second factor, and a login without a password. A user who mistyped twice
+gave no alert.
 
 ## Security decisions
 
@@ -109,6 +152,11 @@ exactly these in the journal, with the right addresses.
 | A message that starts like a login result but does not fit is an error | A new log format must not look like a quiet day |
 | A log without any line from sshd gives exit code 3 | It is most likely the wrong file |
 | The year is found for each line alone | If December after January meant "next year", one false line would move all lines after it |
+| A login does not reset the count | An attacker with an own account could log in after every fourth guess and never be seen. I tried this on the real server |
+| An IPv6 source is a /64 network, not an address | One customer gets 2^64 addresses, enough for a new one for every guess |
+| IPv4 addresses written as IPv6 are changed back first | `::ffff:0:0/96` is inside one /64, so the whole IPv4 internet would be one source |
+| Events are sorted by time | A tool that only looks forward would empty its window at every line with a false time |
+| All servers in a log are counted together | One guess on each of many servers is still an attack |
 | Folded lines keep their `count` | `message repeated 5 times` hides five attempts |
 | Messages over 2,048 characters are refused | sshd cannot write them, and one made on purpose kept the patterns busy for 2 seconds |
 | Only a newline ends a line | Python's `splitlines()` also splits at characters that can be inside a message |
@@ -116,7 +164,20 @@ exactly these in the journal, with the right addresses.
 
 ## Limits
 
-- **It does not detect attacks yet.** It only prepares the events.
+- **An alert is a reason to look, not a proof.** A person who forgot a password and a backup
+  script with an old one look the same as an attacker. Many people behind one address are one
+  source. Do not block addresses automatically because of these alerts.
+- **A slow attacker is not seen.** 4 guesses for each of 4 accounts in 10 minutes stay below the
+  limits. That is up to 16 guesses. Only if one is right, the login is an alert, and only after
+  5 failures.
+- **An attack from many addresses is not seen** if each address stays below the limits. The same
+  is true for an attacker with many IPv6 networks.
+- `password_spraying` means many accounts. The log cannot show if it was the same password.
+- One attack can give several alerts, such as spraying, brute force and a login. Grouping them
+  is the next step.
+- `detect` keeps all login events in memory to sort them. A log with a million failed logins
+  (109 MB) took 18 seconds and 750 MB of memory. `events` needs only 17 MB for the same log.
+- On a server that does not allow passwords there are no wrong passwords, so there are no alerts.
 - **A text log can be forged.** In `auth.log`, a false line from `logger` looks the same as a
   real one. Only journald JSON shows who wrote it. Against root, neither helps.
 - A normal sshd does not log everything. Wrong keys for an existing user are mostly missing,
@@ -139,4 +200,6 @@ pytest
 
 The logs in `tests/fixtures` are made up and use example addresses only. The same attack is
 there in all three formats, and must give the same events. Other tests damage these lines in
-3,000 random ways, and none may crash the reader.
+3,000 random ways, and none may crash the reader. The detection is also tested against tricks:
+new addresses, logins between the guesses, false times, lines in a random order, and a flood of
+100,000 wrong passwords in one minute.

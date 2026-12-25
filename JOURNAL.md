@@ -3,6 +3,38 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-25: 03 loghunter, find password attacks
+
+**Built:** `loghunter detect FILE` finds three things: many wrong passwords for one account
+(brute force), wrong passwords for many accounts (password spraying), and a right password
+after many wrong ones. Every alert has its MITRE ATT&CK number and the lines with the evidence.
+The project has 229 tests. One attack can still give several alerts.
+
+**Main idea:** a sliding window. It holds the wrong passwords of the last 10 minutes from one
+source. For every event, old failures leave the window on one side and the new one enters on
+the other (`Window` in `detect.py`). Fixed blocks of 10 minutes would be simpler, but three
+failures before the border and three after it would never be five.
+
+**Security point:** the attacker knows how such tools count. If a login sets the count back to
+zero, an attacker with an own account logs in after every fourth guess and is never seen. With
+IPv6 they can use a new address for every guess, so `source_of` counts a whole /64 network as
+one source. I tried the first trick on a real OpenSSH server on a closed test network, and
+loghunter still counted all 8 wrong passwords. The IPv6 trick is only in the tests, because
+the test computer has no IPv6.
+
+**A bug found in review:** none in the code, but gaps in the tests. I broke the code in 48
+ways, and the tests missed four. One was the missing `flush` again, the same as in filewatch,
+because I did not copy that fix to this project. All 48 are caught now.
+
+**Can you explain it?**
+1. The log says `Failed publickey` five times and then `Accepted password`. Why is this no alert?
+2. `Partial password` is not a login yet. Why is it an alert after many failures?
+3. Why does `detect` sort the events by time first, and what does that cost?
+
+**Try it yourself:** many computers can attack one account together, with two guesses each. Add
+a rule that counts the sources of one account. Write the test first. Why would `root` on a
+public server give this alert every day?
+
 ## 2026-12-25: 03 loghunter, read SSH logs
 
 **Built:** `loghunter events FILE` reads the log of an SSH server and prints every login event
