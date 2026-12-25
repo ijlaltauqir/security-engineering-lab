@@ -1,44 +1,17 @@
-"""An event is built in one line here, so each test shows only what matters for it."""
-
 import random
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from ipaddress import ip_address, ip_network
 
 import pytest
+from events import ATTACKER, OTHER, START, accepted, event, failed
 
 from loghunter.detect import Limits, Rule, Severity, detect
-from loghunter.sshd import Event, Kind
-
-START = datetime(2026, 1, 2, 10, 0, 0, tzinfo=UTC)
-ATTACKER = "203.0.113.7"
-OTHER = "198.51.100.20"
+from loghunter.sshd import Kind
 
 BRUTE_FORCE = {Rule.BRUTE_FORCE}
 SPRAYING = {Rule.PASSWORD_SPRAYING}
 LOGIN = Rule.LOGIN_AFTER_FAILURES
-
-
-def event(kind, minute, user="root", source=ATTACKER, method="password", **more):
-    return Event(
-        line=1,
-        time=START + timedelta(minutes=minute),
-        pid=77,
-        kind=kind,
-        user=user,
-        address=ip_address(source),
-        port=4242,
-        method=method,
-        **{"host": "web1", "valid_user": True, "count": 1, **more},
-    )
-
-
-def failed(minute, user="root", source=ATTACKER, **more):
-    return event(Kind.FAILED, minute, user, source, **more)
-
-
-def accepted(minute, user="root", source=ATTACKER, **more):
-    return event(Kind.ACCEPTED, minute, user, source, **more)
 
 
 def rules(events, limits=None):

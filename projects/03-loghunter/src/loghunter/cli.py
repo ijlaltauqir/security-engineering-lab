@@ -1,7 +1,7 @@
 """Command line interface.
 
-Events and alerts are printed as JSON. JSON escapes control characters, so a user name with
-terminal codes in it cannot hide or fake output.
+Text from the log is never printed as it is. In JSON and in the reports a user name with
+terminal codes or HTML in it is escaped, so it cannot hide or fake output.
 """
 
 from __future__ import annotations
@@ -10,27 +10,27 @@ import argparse
 import json
 import os
 import sys
-from collections import Counter
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import BinaryIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from loghunter import __version__
 from loghunter.config import Config, ConfigError, load_config
-from loghunter.detect import TECHNIQUES, Alert, Limits, Rule, Severity, detect
+from loghunter.detect import Limits, detect
 from loghunter.reader import Summary, read_events
+from loghunter.report import as_json, as_text, describe, make_report, text_summary
 from loghunter.sshd import Event
 from loghunter.timestamps import LogClock
+from loghunter.webpage import as_html
 
 EXIT_OK = 0
 EXIT_ATTACK = 1  # Python also exits with 1 when it crashes, so a crash is never a pass
 EXIT_USAGE = 2
 EXIT_INCOMPLETE = 3
 
-# An attacker can try a million names. An alert shows the ones tried most, and counts all.
-MAX_USERS_SHOWN = 10
+FORMATS = {"text": as_text, "json": as_json, "html": as_html}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -48,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     detector = commands.add_parser(
         "detect",
         parents=[log_options()],
-        help="print every attack as one line of JSON",
+        help="report every attack in the log",
         description="Finds brute force, password spraying, and logins after many failures.",
         allow_abbrev=False,
     )
@@ -58,6 +58,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=Config(Limits(), allowlist=()),
         metavar="FILE",
         help="TOML file with limits and an allowlist. Never read without this option",
+    )
+    detector.add_argument(
+        "--format",
+        choices=FORMATS,
+        default="text",
+        help="of the report (default: text). HTML is one page without scripts or other files",
     )
     commands.add_parser(
         "events",
@@ -118,8 +124,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     clock = LogClock.ending(args.ends, args.timezone)
     summary = Summary()
-    alerts: list[Alert] = []
-    hidden = 0
     try:
         log = open_log(args.log)
     except OSError as error:
@@ -128,21 +132,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         with log as stream:
             events = read_events(stream, clock, summary)
             if args.command == "detect":
-                found = detect(events, args.config.limits, args.config.allowlist)
-                alerts = [alert for alert in found if not alert.allowed]
-                hidden = len(found) - len(alerts)
-                print_lines(alert_as_dict(alert) for alert in alerts)
-            else:
-                print_lines(event_as_dict(event) for event in events)
+                return print_report(args, events, summary)
+            return print_events(events, summary)
     except OSError as error:
         # Python writes what is left in its buffer when it exits. If the output is the
         # problem, that would fail again, so the rest goes to /dev/null.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return fail(f"stopped after {summary.lines:,} lines: {error.strerror}", EXIT_INCOMPLETE)
-    code = report(summary)
-    if args.command == "detect":
-        print(describe(alerts, hidden), file=sys.stderr)
-    return EXIT_ATTACK if alerts and code == EXIT_OK else code
 
 
 def open_log(name: str) -> AbstractContextManager[BinaryIO]:
@@ -150,67 +146,34 @@ def open_log(name: str) -> AbstractContextManager[BinaryIO]:
     return nullcontext(sys.stdin.buffer) if name == "-" else open(name, "rb")
 
 
-def print_lines(rows: Iterable[dict[str, object]]) -> None:
-    for row in rows:
-        print(json.dumps(row))
+def print_events(events: Iterable[Event], summary: Summary) -> int:
+    for event in events:
+        print(json.dumps(event_as_dict(event)))
     sys.stdout.flush()  # now, while an error can still be reported
+    # On stderr, so that the output stays pure JSON.
+    for line in describe(summary):
+        print(f"loghunter: {line}", file=sys.stderr)
+    return EXIT_OK if summary.complete else EXIT_INCOMPLETE
 
 
 def event_as_dict(event: Event) -> dict[str, object]:
     return {**vars(event), "time": event.time.isoformat(), "address": str(event.address)}
 
 
-def alert_as_dict(alert: Alert) -> dict[str, object]:
-    return {
-        "severity": alert.severity,
-        "source": str(alert.source),
-        "rules": {rule: TECHNIQUES[rule] for rule in Rule if rule in alert.rules},
-        "first": alert.first.time.isoformat(),
-        "last": alert.last.time.isoformat(),
-        "first_line": alert.first.line,  # where to find the evidence
-        "last_line": alert.last.line,
-        "failures": alert.failures,
-        "accounts": len(alert.users),
-        "users": [user for user, _ in alert.users.most_common(MAX_USERS_SHOWN)],
-        # Never shortened. These are the accounts that need help now.
-        "logins": [
-            {
-                "user": login.user,
-                "kind": login.kind,
-                "time": login.time.isoformat(),
-                "line": login.line,
-            }
-            for login in alert.logins.values()
-        ],
-        "hosts": sorted(alert.hosts),
-    }
-
-
-def describe(alerts: list[Alert], hidden: int) -> str:
-    """Such as: alerts 3 (critical 1, medium 2), hidden by the allowlist 1."""
-    counts = Counter(alert.severity for alert in alerts)
-    parts = [f"{severity} {counts[severity]:,}" for severity in Severity if counts[severity]]
-    levels = f" ({', '.join(parts)})" if parts else ""
-    return f"loghunter: alerts {len(alerts):,}{levels}, hidden by the allowlist {hidden:,}"
-
-
-def report(summary: Summary) -> int:
-    """Say what happened to all lines. On stderr, so that the output stays pure JSON."""
-    print(
-        f"loghunter: lines {summary.lines:,}, login events {summary.events:,}, "
-        f"other from sshd {summary.other_sshd:,}, other programs {summary.other:,}, "
-        f"bad {summary.bad:,}",
-        file=sys.stderr,
-    )
-    if summary.complete:
-        return EXIT_OK
-    if not summary.bad:
-        return fail("nothing from sshd. Is this the right log?", EXIT_INCOMPLETE)
-    lines = ["the result is incomplete, because of bad lines:"]
-    lines += [f"  line {number}: {reason}" for number, reason in summary.problems]
-    if summary.bad > len(summary.problems):
-        lines.append(f"  and {summary.bad - len(summary.problems):,} more")
-    return fail("\n".join(lines), EXIT_INCOMPLETE)
+def print_report(args: argparse.Namespace, events: Iterable[Event], summary: Summary) -> int:
+    limits, allowlist = args.config.limits, args.config.allowlist
+    # First of all, because the summary is complete only after the last event was read.
+    attacks = detect(events, limits, allowlist)
+    name = "standard input" if args.log == "-" else args.log
+    report = make_report(name, datetime.now(UTC), limits, summary, attacks)
+    print(FORMATS[args.format](report))
+    sys.stdout.flush()
+    if args.format != "text":
+        # This report goes to a file or a program. A person should still see the result.
+        print(text_summary(report), file=sys.stderr)
+    if not summary.complete:
+        return EXIT_INCOMPLETE
+    return EXIT_ATTACK if report.alerts else EXIT_OK
 
 
 def fail(message: str, code: int) -> int:

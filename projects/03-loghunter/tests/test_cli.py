@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ LOG = Path(__file__).parent / "fixtures" / "auth.log"
 ATTACKS = LOG.with_name("attacks.log")
 EXAMPLE = LOG.parents[2] / "loghunter.example.toml"
 OPTIONS = ["--ends", "2026-01-02", "--timezone", "Asia/Karachi"]
+JSON = ["--format", "json"]
 
 
 @pytest.fixture
@@ -108,6 +110,7 @@ def test_log_content_reaches_the_terminal_only_escaped(run):
         ["--timezone", "America"],
         ["--time", "UTC"],
         ["--config", str(EXAMPLE)],  # events does not judge, so it has no limits
+        ["--format", "html"],  # and no report
     ],
 )
 def test_wrong_options_are_usage_errors(run, options):
@@ -123,9 +126,9 @@ def test_extreme_dates_do_not_crash(run, day):
 
 
 def test_detect_gives_one_alert_for_each_attack_in_the_example_log(run):
-    code, out, err = run(ATTACKS, *OPTIONS, command="detect")
+    code, out, _ = run(ATTACKS, *OPTIONS, *JSON, command="detect")
     assert code == cli.EXIT_ATTACK
-    alerts = [json.loads(line) for line in out.splitlines()]
+    alerts = json.loads(out)["alerts"]
     # Not in the list: alice, who mistyped twice, and bob, whose client offered five keys.
     assert [(alert["severity"], alert["source"], alert["rules"]) for alert in alerts] == [
         ("critical", "203.0.113.7", {"brute_force": "T1110.001", "login_after_failures": "T1078"}),
@@ -149,22 +152,70 @@ def test_detect_gives_one_alert_for_each_attack_in_the_example_log(run):
         ],
         "hosts": ["web1"],
     }
-    assert "alerts 4 (critical 1, medium 3), hidden by the allowlist 0" in err
+
+
+def test_the_text_report_is_the_default_and_holds_everything(run):
+    code, out, err = run(ATTACKS, *OPTIONS, command="detect")
+    assert code == cli.EXIT_ATTACK
+    assert out.startswith("Attacks found: 4 (critical 1, medium 3)\n")
+    assert "attacks hidden 0" in out
+    assert out.count("MEDIUM  ") == 3
+    assert err == ""
+
+
+@pytest.mark.parametrize("name", ["json", "html"])
+def test_a_report_for_a_file_also_shows_the_result_to_a_person(run, name):
+    # Such as: loghunter detect auth.log --format html > report.html
+    log = ATTACKS.read_bytes() + b"garbage\n"
+    code, out, err = run("-", *OPTIONS, "--format", name, command="detect", stdin=log)
+    assert code == cli.EXIT_INCOMPLETE
+    for part in ("Attacks found: 4", "line 39: not a syslog", "standard input"):
+        assert part in err
+    assert "standard input" in out
+    assert "not a syslog" in out
+    assert "CRITICAL" not in err  # the attacks themselves are only in the report
+
+
+def test_a_report_knows_when_it_was_made(run):
+    _, out, _ = run(ATTACKS, *OPTIONS, *JSON, command="detect")
+    created = datetime.fromisoformat(json.loads(out)["created"])
+    assert abs(datetime.now(UTC) - created) < timedelta(minutes=1)
+
+
+def test_the_html_report(run):
+    code, out, _ = run(ATTACKS, *OPTIONS, "--format", "html", command="detect")
+    assert code == cli.EXIT_ATTACK
+    assert out.startswith("<!DOCTYPE html>")
+    assert out.endswith("</html>\n")
+    assert out.count("<article") == 4
+
+
+@pytest.mark.parametrize("name", ["text", "json", "html"])
+def test_a_hostile_user_name_is_harmless_in_every_format(run, name):
+    line = "Jan  2 10:00:02 web1 sshd[7]: Failed password for {} from 192.0.2.10 port 4 ssh2\n"
+    log = (line.format("\x1b[2J\u202e<script>alert(1)</script>") * 5).encode()
+    code, out, err = run("-", *OPTIONS, "--format", name, command="detect", stdin=log)
+    assert code == cli.EXIT_ATTACK
+    assert (out + err).isascii()
+    assert "\x1b" not in out + err
+    assert ("<script>" in out) == (name != "html")
 
 
 def test_the_allowlist_hides_an_attack_but_says_so(run):
-    code, out, err = run(ATTACKS, *OPTIONS, "--config", str(EXAMPLE), command="detect")
+    code, out, _ = run(ATTACKS, *OPTIONS, "--config", str(EXAMPLE), command="detect")
     assert code == cli.EXIT_ATTACK
     assert "198.51.100.30" not in out
-    assert "alerts 3 (critical 1, medium 2), hidden by the allowlist 1" in err
+    assert "Attacks found: 3 (critical 1, medium 2)" in out
+    assert "attacks hidden 1" in out
 
 
 def test_an_allowed_attack_alone_is_no_alert(run):
     backup = b"".join(ATTACKS.read_bytes().splitlines(keepends=True)[-6:])
     config = ["--config", str(EXAMPLE)]
-    code, out, err = run("-", *OPTIONS, *config, command="detect", stdin=backup)
-    assert (code, out) == (cli.EXIT_OK, "")
-    assert "alerts 0, hidden by the allowlist 1" in err
+    code, out, _ = run("-", *OPTIONS, *config, command="detect", stdin=backup)
+    assert code == cli.EXIT_OK
+    assert "No attack found" in out
+    assert "attacks hidden 1" in out
     # The allowlist never turns an incomplete result into a pass.
     code, _, _ = run("-", *OPTIONS, *config, command="detect", stdin=backup + b"garbage\n")
     assert code == cli.EXIT_INCOMPLETE
@@ -175,6 +226,7 @@ def test_limits_from_the_config_are_used(run, tmp_path):
     config.write_text("[limits]\nfailures = 2")
     _, out, _ = run(ATTACKS, *OPTIONS, "--config", str(config), command="detect")
     assert "198.51.100.20" in out  # alice mistyped twice
+    assert "failures 2," in out  # the reader can see that this is not the default
 
 
 @pytest.mark.parametrize("content", [None, "[limits]\nfailurs = 3"])
@@ -195,56 +247,44 @@ def test_a_config_is_never_read_without_the_option(run, tmp_path, monkeypatch):
     for name in ("loghunter.toml", "loghunter.example.toml", ".loghunter.toml"):
         (tmp_path / name).write_text('[allowlist]\nsources = ["203.0.113.7"]')
     monkeypatch.chdir(tmp_path)
-    _, out, err = run(ATTACKS, *OPTIONS, command="detect")
+    _, out, _ = run(ATTACKS, *OPTIONS, command="detect")
     assert "203.0.113.7" in out
-    assert "hidden by the allowlist 0" in err
+    assert "attacks hidden 0" in out
 
 
 def test_a_password_without_the_second_factor_is_shown_as_partial(run):
     line = "Jan  2 10:00:02 web1 sshd[7]: {} password for root from 192.0.2.10 port 4 ssh2\n"
     log = (line.format("Failed") * 5 + line.format("Partial")).encode()
-    _, out, _ = run("-", *OPTIONS, command="detect", stdin=log)
-    alert = json.loads(out)
+    _, out, _ = run("-", *OPTIONS, *JSON, command="detect", stdin=log)
+    [alert] = json.loads(out)["alerts"]
     assert (alert["severity"], alert["logins"][0]["kind"]) == ("high", "partial")
 
 
 def test_nothing_above_the_limits(run):
     # Four wrong passwords and then a login. It looks the same as a person who mistyped.
-    code, out, err = run(LOG, *OPTIONS, command="detect")
-    assert (code, out) == (cli.EXIT_OK, "")
-    assert "alerts 0" in err
+    code, out, _ = run(LOG, *OPTIONS, command="detect")
+    assert code == cli.EXIT_OK
+    assert out.startswith("No attack found\n")
 
 
 def test_events_never_says_that_there_is_an_attack(run):
     code, _, err = run(ATTACKS, *OPTIONS)
     assert code == cli.EXIT_OK
-    assert "alerts" not in err
+    assert "attack" not in err.lower()
 
 
 def test_an_incomplete_log_is_not_a_pass_and_its_alerts_are_still_shown(run):
     attack = ATTACKS.read_bytes()
     code, out, _ = run("-", *OPTIONS, command="detect", stdin=attack + b"garbage\n")
     assert code == cli.EXIT_INCOMPLETE
-    assert len(out.splitlines()) == 4
+    assert "Attacks found: 4 (critical 1, medium 3), maybe more" in out
     code, out, _ = run("-", *OPTIONS, command="detect", stdin=b"")
-    assert (code, out) == (cli.EXIT_INCOMPLETE, "")
+    assert code == cli.EXIT_INCOMPLETE
+    assert "An attack may be missing" in out
 
 
-def test_an_alert_shows_the_names_tried_most_and_counts_all(run):
-    line = "Jan  2 10:00:02 web1 sshd[7]: Failed password for {} from 192.0.2.10 port 4 ssh2\n"
-    names = [f"user{i}\x1b[2J" for i in range(1000)] + ["root"] * 2
-    log = "".join(line.format(name) for name in names).encode()
-    code, out, _ = run("-", *OPTIONS, command="detect", stdin=log)
-    assert code == cli.EXIT_ATTACK
-    assert "\x1b" not in out
-    alert = json.loads(out)
-    assert (alert["accounts"], alert["failures"]) == (1001, 1002)
-    assert len(alert["users"]) == cli.MAX_USERS_SHOWN
-    assert alert["users"][:2] == ["root", "user0\x1b[2J"]
-
-
-def start(log, stdout, command="events"):
-    command = [sys.executable, "-m", "loghunter", command, str(log), *OPTIONS]
+def start(log, stdout, *command):
+    command = [sys.executable, "-m", "loghunter", *(command or ["events"]), str(log), *OPTIONS]
     # With this variable Python never keeps output back, and a missing flush stays unseen.
     env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}
     return subprocess.Popen(  # noqa: S603  the command is fixed
@@ -265,10 +305,10 @@ def test_a_closed_pipe_is_not_a_success(tmp_path):
 
 
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
-@pytest.mark.parametrize("command", ["events", "detect"])
+@pytest.mark.parametrize("command", ["events", "detect", "detect --format html"])
 def test_a_full_disk_is_not_a_success(command):
     with open("/dev/full", "wb") as full:
-        process = start(ATTACKS, full, command)
+        process = start(ATTACKS, full, *command.split())
         _, errors = process.communicate(timeout=20)
     assert process.returncode == cli.EXIT_INCOMPLETE
     assert "No space left" in errors

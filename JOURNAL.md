@@ -3,6 +3,40 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-25: 03 loghunter, reports as text, JSON and HTML
+
+**Built:** `loghunter detect` prints a report that a person can read. With `--format json` or
+`--format html` the same report goes to a program or a browser. The worst attack comes first. The
+project has 464 tests and is done.
+
+**Main idea:** a report must also say what it does not know. Somebody may read it weeks later,
+without the terminal and the exit code. So every report says if the whole log was understood, and
+with which limits (`headline` in `report.py`). For a damaged log the first line starts with
+`INCOMPLETE`, and never says `No attack found`.
+
+**Security point:** the attacker writes a part of the page, because a user name can be HTML. This
+is called stored XSS. I tried it on a real OpenSSH server on a closed test network: sshd escapes
+terminal codes, but it wrote `<img src=x onerror=alert(1)>` to the log as it is. There are two
+walls against this. `tag` in `webpage.py` escapes all text that it did not build itself, so a
+forgotten step is ugly but not dangerous. And a Content-Security-Policy tells the browser to run
+no script. I took the walls away one after the other in Chromium. Without both, the script ran.
+With only the policy, the browser refused it.
+
+**A bug found in review:** my first browser test proved nothing. Also the page without any wall
+was quiet. The first name was `<script>alert(1)</script>`, but sshd cuts a name at `/`, so the
+script never ended and swallowed the rest of the page. Without this third page, I would have
+believed a test that cannot fail. I also broke the code in 82 ways, and the tests missed 13. One
+was a report with the default limits in place of the real ones. All 82 are caught now.
+
+**Can you explain it?**
+1. The page escapes everything already. Why does it still need a Content-Security-Policy?
+2. A user name is 60 spaces and then `CRITICAL  198.51.100.7`. What is the trick, and what stops it?
+3. Why is the JSON report one object, and not one line for each attack?
+
+**Try it yourself:** the report shows UTC, but the log of this server is in the time of Karachi.
+Show both times in the text report. Write the test first. Which time should stay in the JSON, and
+why?
+
 ## 2026-12-25: 03 loghunter, one alert for one attack
 
 **Built:** one attack is one alert now, also when it breaks several rules. Every alert has a

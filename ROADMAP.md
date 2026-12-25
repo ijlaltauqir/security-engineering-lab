@@ -28,7 +28,7 @@ Teaches: log parsing, detection logic, false positives, MITRE ATT&CK.
 - [x] Parser for OpenSSH `auth.log` and journald lines into typed events. Handle bad lines and year rollover. Synthetic fixtures using documentation IP ranges only.
 - [x] Detections with sliding windows: brute force (T1110.001), password spraying (T1110.003), and a success after many failures.
 - [x] Allowlist, tunable thresholds in TOML, severity, and grouped alerts so one attack gives one alert.
-- [ ] Reports as text, JSON and self-contained HTML. Escape every log value, since usernames are attacker-controlled. Finish README.
+- [x] Reports as text, JSON and self-contained HTML. Escape every log value, since usernames are attacker-controlled. Finish README.
 
 ## 04 secretsniff (Medium)
 

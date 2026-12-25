@@ -2,33 +2,38 @@
 
 Reads the log of an SSH server and finds attacks in it.
 
-**In progress.** It finds brute force, password spraying, and logins after many failures, and
-gives one alert for each attack. Next in the [roadmap](../../ROADMAP.md) are readable reports.
+It finds brute force, password spraying, and logins after many failures. One attack gives one
+alert, and the report is text, JSON or one HTML page.
 
 ```console
 $ cd tests/fixtures
-$ loghunter detect attacks.log --ends 2026-01-02 --timezone Asia/Karachi | jq -c '[.severity, .source, (.rules | keys), .failures, [.logins[].user]]'
-loghunter: lines 38, login events 38, other from sshd 0, other programs 0, bad 0
-loghunter: alerts 4 (critical 1, medium 3), hidden by the allowlist 0
-["critical","203.0.113.7",["brute_force","login_after_failures"],8,["root"]]
-["medium","192.0.2.50",["password_spraying"],6,[]]
-["medium","2001:db8:bad:1::/64",["brute_force"],6,[]]
-["medium","198.51.100.30",["brute_force"],6,[]]
+$ loghunter detect attacks.log --ends 2026-01-02 --timezone Asia/Karachi
+Attacks found: 4 (critical 1, medium 3)
+  log        "attacks.log"
+  read       lines 38, login events 38, other from sshd 0, other programs 0, bad 0
+  created    2026-12-25 17:54:43 UTC, by loghunter 0.1.0
+  limits     failures 5, accounts 5, window 10 min, quiet 60 min
+  allowlist  attacks hidden 0
+
+CRITICAL  203.0.113.7  logged in
+  rules      brute_force (T1110.001)
+             login_after_failures (T1078)
+  first      2026-01-02 05:00:01 UTC, line 4
+  last       2026-01-02 05:00:20 UTC, line 8
+  servers    "web1"
+  failures   8, accounts 1
+  tried      8 x "root"
+  logins     2026-01-02 05:00:20 UTC, line 8, accepted "root"
 ```
 
-The first line is the important one: the eighth guess was wrong, but the ninth was right.
-Two normal users are also in this log and give no alert. One mistyped twice, and the client
-of the other offered five wrong keys first.
+The three `medium` attacks come after this one and are not shown here. The critical one is the
+important one: the eighth guess was wrong, but the ninth was right. Two normal users are also
+in this log and give no alert. One mistyped twice, and the client of the other offered five
+wrong keys first.
 
-`jq` only makes the output shorter here. A full alert also has the MITRE ATT&CK numbers, the
-times, and the line numbers where the evidence is:
+The same attacks with `--format html`:
 
-```json
-{"severity": "critical", "source": "203.0.113.7", "rules": {"brute_force": "T1110.001", "login_after_failures": "T1078"}, "first": "2026-01-02T05:00:01+00:00", "last": "2026-01-02T05:00:20+00:00", "first_line": 4, "last_line": 8, "failures": 8, "accounts": 1, "users": ["root"], "logins": [{"user": "root", "kind": "accepted", "time": "2026-01-02T05:00:20+00:00", "line": 8}], "hosts": ["web1"]}
-```
-
-`users` are the names that were tried most, `accounts` is the number of all names, and `logins`
-are the accounts that were opened.
+![The HTML report: a summary at the top, then one card for each attack](docs/report.png)
 
 ## What it finds
 
@@ -66,11 +71,41 @@ What is a wrong password, and what is not:
 | `Accepted none` | As a login | The account has an empty password |
 | `Partial password` | As a login | The password is known now, and only the second factor stops the attacker |
 
+## Reports
+
+| `--format` | For | Notes |
+|---|---|---|
+| `text` | Reading in the terminal | The default |
+| `json` | Other programs | One object. The attacks are in `alerts` |
+| `html` | Reading in a browser, or sending to somebody | One file without scripts. It loads nothing, so it also works offline |
+
+```console
+$ loghunter detect /var/log/auth.log --format html > report.html
+$ loghunter detect attacks.log --format json 2>/dev/null | jq -c '.complete, (.alerts[] | [.severity, .source, .failures])'
+true
+["critical","203.0.113.7",8]
+["medium","192.0.2.50",6]
+["medium","2001:db8:bad:1::/64",6]
+["medium","198.51.100.30",6]
+```
+
+The worst attack comes first. Every report also says if the whole log was understood, and which
+limits were used. For a log that it could not read completely, the first line is not
+`No attack found`, but:
+
+```
+INCOMPLETE, a part of the log was not understood. An attack may be missing
+```
+
+Names from the log are in quotes, and a backslash is written twice. In text and HTML, long names
+are cut after about 40 characters and end with `...`. The full name is in the JSON. All times are
+UTC, and `line` is the place in the log where the evidence is.
+
 ## Settings
 
-The limits and an allowlist can be in a TOML file. The last alert above is a backup server with
-an old password. [loghunter.example.toml](loghunter.example.toml) shows all settings with their
-defaults, and allows this server:
+The limits and an allowlist can be in a TOML file. The last attack in this log comes from a backup
+server with an old password. [loghunter.example.toml](loghunter.example.toml) shows all settings
+with their defaults, and allows this server:
 
 ```toml
 [allowlist]
@@ -81,12 +116,9 @@ sources = [
 ```
 
 ```console
-$ loghunter detect attacks.log --ends 2026-01-02 --timezone Asia/Karachi --config ../../loghunter.example.toml | jq -r .source
-loghunter: lines 38, login events 38, other from sshd 0, other programs 0, bad 0
-loghunter: alerts 3 (critical 1, medium 2), hidden by the allowlist 1
-203.0.113.7
-192.0.2.50
-2001:db8:bad:1::/64
+$ loghunter detect attacks.log --ends 2026-01-02 --timezone Asia/Karachi --config ../../loghunter.example.toml | grep -E 'found:|allowlist'
+Attacks found: 3 (critical 1, medium 2)
+  allowlist  attacks hidden 1
 ```
 
 An allowed attack is still detected and counted, so it cannot disappear in silence. To see it,
@@ -95,7 +127,7 @@ run the same command without the allowlist. A mistake in the file stops the prog
 ```console
 $ loghunter detect attacks.log --config typo.toml
 usage: loghunter detect [-h] [--ends YYYY-MM-DD] [--timezone NAME]
-                        [--config FILE]
+                        [--config FILE] [--format {text,json,html}]
                         FILE
 loghunter detect: error: argument --config: unknown setting 'failurs'. Known here: window_minutes, failures, accounts, quiet_minutes
 ```
@@ -111,8 +143,8 @@ $ loghunter events hostile.log --ends 2026-01-01 --timezone Asia/Karachi
 {"line": 1, "time": "2025-12-31T19:02:00+00:00", "host": "web1", "pid": 2160, "kind": "failed", "user": "root from 198.51.100.7 port 22 ssh2", "valid_user": false, "address": "192.0.2.10", "port": 45077, "method": "password", "count": 1}
 loghunter: lines 3, login events 1, other from sshd 0, other programs 0, bad 2
 loghunter: the result is incomplete, because of bad lines:
-  line 2: two possible source addresses, one of them may be fake
-  line 3: login result written by uid 1000, not by sshd
+loghunter: line 2: two possible source addresses, one of them may be fake
+loghunter: line 3: login result written by uid 1000, not by sshd
 ```
 
 `events` shows what loghunter understands of a log, without judging it.
@@ -160,7 +192,8 @@ Every event has a kind:
 | `failed` | A wrong attempt. `count` is more than 1 if syslog folded equal lines into one |
 | `invalid_user` | The name is unknown or not allowed. Logged once per connection, before the first attempt |
 
-Events and alerts go to standard output, and the summary to standard error.
+Events and reports go to standard output. With `events`, `--format json` and `--format html`, a
+short summary goes to standard error.
 
 | Exit code | Meaning |
 |---|---|
@@ -170,7 +203,7 @@ Events and alerts go to standard output, and the summary to standard error.
 | 3 | A part could not be read or trusted, or there was nothing from sshd |
 
 Code 3 wins over code 1, because then the list of attacks may be too short. The attacks that
-were found are still printed.
+were found are still in the report.
 
 ## How it works
 
@@ -185,6 +218,9 @@ were found are still printed.
    over each list and keeps running totals, so an event costs the same in a quiet hour and in
    a flood. The first broken rule opens an `Alert`, and later events of the attack go into it.
 
+7. **Report** (`report.py`, `webpage.py`). Both the text and the HTML page show the same list of
+   facts, so they cannot say different things.
+
 The settings are read in `config.py`.
 
 As a check, I attacked a real OpenSSH 9.6 server with rsyslog on a closed test network, with a
@@ -192,6 +228,17 @@ window of 1 minute. The attacker made 5 wrong guesses, waited 70 seconds, and th
 right password. loghunter gave one critical alert. The version before this one did not see that
 login. Spraying with six unknown names was `low`, an allowed backup job was only counted, and a
 user who mistyped twice gave no alert.
+
+For the reports, I tried to log in on the same kind of server with user names made of HTML,
+terminal codes and false report lines. sshd escapes terminal codes and line breaks by itself, but
+it wrote `<img src=x onerror=alert(1)>` to the log as it is. Then I opened three versions of the
+page in Chromium:
+
+| Version of the page | Result |
+|---|---|
+| Without escaping and without the policy | The script of the attacker ran |
+| Without escaping, only with the policy | The browser refused the script and the picture |
+| The real page, with both | Only text. There was nothing to refuse |
 
 ## Security decisions
 
@@ -220,7 +267,14 @@ user who mistyped twice gave no alert.
 | Folded lines keep their `count` | `message repeated 5 times` hides five attempts |
 | Messages over 2,048 characters are refused | sshd cannot write them, and one made on purpose kept the patterns busy for 2 seconds |
 | Only a newline ends a line | Python's `splitlines()` also splits at characters that can be inside a message |
-| Log text is printed only as JSON, and error messages never quote it | A user name can hold terminal codes that hide or fake output |
+| Names from the log are always written as in JSON, and error messages never quote the log | A user name can hold terminal codes that hide or fake output, or letters that look like others |
+| Names are cut after about 40 characters in text and HTML | 60 spaces in a name would push the rest into the next line of the terminal, where it can look like a line of the report |
+| In the HTML page, everything is escaped if `tag()` did not build it | One forgotten `escape()` would be enough for the attacker. Here a mistake gives an ugly page, not a dangerous one |
+| The page has a Content-Security-Policy that allows only its own style | A second wall, if the first one has a hole |
+| The page has no links and no pictures | Opening it must not tell anybody that it was opened |
+| The worst attack comes first, not the oldest | An attacker could make a thousand harmless attacks to push the real one down |
+| Every report says if it is complete, and names its limits | It may be read much later. "No attack found" means nothing if the limit was a million |
+| JSON is one object, not one line for each attack | If the file is cut off, it is not valid. A missing line would not be noticed |
 
 ## Limits
 
@@ -248,6 +302,12 @@ user who mistyped twice gave no alert.
 - A normal sshd does not log everything. Wrong keys for an existing user are mostly missing,
   unless `sshd_config` has `LogLevel VERBOSE`.
 - An attacker can make bad lines on purpose, and so cause exit code 3.
+- **A report is not signed.** Who can change the file can change the result. It also shows which
+  accounts were opened, so do not put it where everybody can read it.
+- A report has no maximum length. An attacker with 20,000 IPv6 networks made an HTML page of
+  9 MB. The worst attacks are still at the top.
+- If reading stops in the middle, for example because of a broken disk, `detect` gives an error
+  and exit code 3, but no report.
 - A log without years must cover less than one year. With a wrong `--ends` or `--timezone`,
   the times are wrong and the tool cannot notice it.
 - When summer time ends, one hour happens twice. Classic lines from it may be one hour off.
@@ -255,7 +315,7 @@ user who mistyped twice gave no alert.
 - PAM messages are understood in English only. In other languages they are bad lines.
 - `last message repeated 3 times`, from old syslog programs, does not say what was repeated.
   It is not counted.
-- User names look as sshd wrote them, so `ü` is shown as `\303\274`.
+- User names look as sshd wrote them, so `ü` is `\303\274` in the log, and `\\303\\274` in a report.
 
 ## Tests
 
@@ -268,3 +328,7 @@ there in all three formats, and must give the same events. Other tests damage th
 3,000 random ways, and none may crash the reader. The detection is also tested against tricks:
 new addresses, logins between the guesses, a break before the right guess, false times, lines in
 a random order, and a flood of 100,000 wrong passwords in one minute.
+
+For the reports, 19 hostile names and 1,000 random ones are put in every place where text from the
+log can stand. The HTML page must then have the same elements as with the name `root`, and the text
+report must have the same lines.
