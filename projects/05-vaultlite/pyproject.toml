@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vaultlite"
+version = "0.1.0"
+description = "Encrypted password vault for the terminal, with Argon2id and AES-256-GCM"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+# Cryptography is the one thing that this repository never writes itself.
+dependencies = ["argon2-cffi>=25.1", "cryptography>=46"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+# The examples in the README are run too, so they always show what really happens.
+testpaths = ["tests", "README.md"]
+addopts = "--doctest-glob=README.md"
+
+[tool.ruff]
+extend = "../../ruff.toml"
+src = ["src"]

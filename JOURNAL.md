@@ -3,6 +3,49 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-26: 05 vaultlite, the file format and the encryption
+
+**Built:** the first part of a password vault. `seal` locks a text with a password, and `unseal`
+opens it again. Argon2id makes the key from the password, and AES-256-GCM encrypts. The project has
+56 tests. There is no command to type yet, and the vault has no entries. The operations are the next
+step, and the command line comes after it.
+
+**Main idea:** the dangerous part of GCM is the nonce. It is not secret, but if one key uses it
+twice, the encryption cancels out, and the difference between both texts is visible without the key.
+So `seal` in `container.py` has no argument for it. It makes a new nonce and also a new salt for
+every save, and a new salt means a new key. One of the two is already enough
+(`test_one_new_random_value_is_enough`). The price is one more Argon2id run for each save, about half
+a second.
+
+**Security point:** the tag of GCM does not prove that there is only one right password. Somebody who
+knows two passwords can build a file that opens with both and shows a different text each time. I
+made such a file, and it is in the tests. So the header has a check, the second half of the Argon2id
+output. And the header is read before anything proves who wrote it. It could ask for 4 TiB of memory,
+so `Cost` in `kdf.py` has a minimum and a maximum, also for reading.
+
+**A bug found in review:** two tests were weaker than they looked. One cut the file at every position
+and wanted an error, and it was always green. But when I broke the length check by one byte, nobody
+noticed: the file was still refused, only after the expensive work. Now a short file must be refused
+before Argon2id starts. The other test wanted a clean error when the memory is not there. On this
+computer the system stops the whole program first, so no error can be printed. The test now only
+simulates the failure, and the README says so.
+
+I also wrote a small program in Node.js, only from the table in the README. Both programs open the
+files of the other. And 1,999 files with random damage were all refused.
+
+**Can you explain it?**
+1. The nonce is in the file, and everybody can read it. Why is this fine, and what does an attacker
+   see if the same key and nonce are used for two versions of the vault?
+2. The file already has a tag. What does the check add? And why is it a part of the Argon2id output,
+   and not simply the SHA-256 of the password?
+3. Why does the cost have a maximum? Who would write a file with a very high cost, and what would
+   happen when you open it?
+
+**Try it yourself:** measure `derive` in `kdf.py` with 64 MiB, 256 MiB and 1 GiB. How long would a
+list of 14 million passwords take with each? Then think of a graphics card with 24 GB of memory. How
+many guesses fit in it at the same time? After that, make the check 16 bytes long in place of 32. Which
+tests fail, and why must `VERSION` change too?
+
 ## 2026-12-26: 04 secretsniff, a hook, a workflow, and how good it is
 
 **Built:** `secretsniff staged` scans the next commit, and `hooks/pre-commit` runs it and stops a
