@@ -3,6 +3,46 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-26: 04 secretsniff, known secrets, allowed secrets and SARIF
+
+**Built:** an old project always has some findings, such as example keys. Now
+`--write-baseline FILE` writes them to a list, and `--baseline FILE` reports only new ones. A comment
+`secretsniff:allow github-token` behind a secret allows this one. `--format sarif` prints the result
+for GitHub and editors. The project has 809 tests. A hook for Git and a workflow are the next step.
+
+**Main idea:** an exception must cover as little as possible. So an entry in the list is one secret,
+of one rule, in one file (`Entry` in `baseline.py`). The same password in another file is reported.
+The line is not in the list, because lines move. I made a list for Django 5.0 and scanned Django 5.2
+with it: all 12 findings were known. With file and line it would have been 6. And one comment allows
+one secret, only behind it and in the same line (`_is_allowed` in `engine.py`). Otherwise one
+comment in a JavaScript file with a single long line would allow the whole file.
+
+**Security point:** the list is in the repository, so it must not leak what it hides. The
+fingerprint from the last step has a new key in every run, so it cannot be used again. With a fixed
+key it is fast, and so it is easy to guess: my computer tried 779,000 passwords in a second. So the
+list has an scrypt hash, and there it was 6. SARIF was the other trap. The standard has a field for
+the line with the problem, and the validator even asks for it. In a secret scanner this line is the
+secret.
+
+**A bug found in review:** the validator of Microsoft refused my first SARIF file, because GitHub
+wants a text `fullDescription` for every rule. My own tests did not exist yet, but they would have
+been green, because I did not know this rule. I also broke the code in many ways. In the first round
+the exit codes could change and no test noticed: the tests compared them with the same constant that
+was broken. Now they compare with the numbers 0 to 3. In the second round, with 807 ways, two more
+gaps were real. One was the path in the list if `history` starts in a subfolder.
+
+**Can you explain it?**
+1. The baseline has a salt that everybody can read. What does the salt still protect against, and
+   what does it not protect against?
+2. `--write-baseline` gives exit code 1 if there are secrets, although it did its job. What would go
+   wrong in a build server with code 0?
+3. You scan the code of somebody else. Why do you need `--no-allow`, and why should you not use the
+   baseline in that repository?
+
+**Try it yourself:** measure how long one `hashlib.scrypt` with the settings in `SCRYPT` takes, and
+calculate the time for a list of ten million passwords. Then change `n` to `2**17` and `p` to 1. What
+does Python say, and what is it protecting you from? What must happen to `_VERSION`, and why?
+
 ## 2026-12-26: 04 secretsniff, scan the whole Git history
 
 **Built:** `secretsniff history .` finds secrets that were deleted long ago, in every branch, tag and

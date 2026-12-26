@@ -3,8 +3,8 @@
 Finds leaked passwords, tokens and private keys in a folder and in the whole Git history, and
 never prints them.
 
-**In progress.** A baseline file for known findings and SARIF output are the next step in the
-[roadmap](../../ROADMAP.md).
+**In progress.** A pre-commit hook and a workflow that scans this repository are the next step in
+the [roadmap](../../ROADMAP.md).
 
 Deleting a secret does not remove it from Git. This repository looks clean, but it is not:
 
@@ -56,6 +56,92 @@ $ git diff --cached | secretsniff scan -
 secretsniff: files 1, binary 0, lines 8, rules 10, secrets 1
 ```
 
+## Known and allowed secrets
+
+An old project has findings from the first day on: example keys, test passwords, tokens that were
+replaced long ago. If every scan fails because of them, soon nobody looks at the result. There are
+two ways to say "I have seen this one".
+
+**A comment** behind the secret, in the same line, with the name of the rule:
+
+```python
+KEY = "ghp_..."  # secretsniff:allow github-token, made up for this test
+```
+
+One comment allows one secret. It does nothing in front of the secret, in another line, or for
+another rule. So a comment in a file with only one long line does not allow the whole file.
+
+**A baseline**, a file with a list of all secrets that are there now. After that, only new ones are
+reported:
+
+```console
+$ secretsniff scan . --write-baseline .secretsniff.json
+./docs/example.env:1:13: Password, token or key with a random value (generic-secret), entropy 3.6
+secretsniff: wrote .secretsniff.json, known secrets: 1
+secretsniff: files 2, binary 0, lines 2, rules 10, secrets 1, allowed 1
+$ cat .secretsniff.json
+{
+  "version": 1,
+  "salt": "c5117b2d6483c973de7e6415a3334efc",
+  "known": [
+    {
+      "path": "docs/example.env",
+      "rule": "generic-secret",
+      "hash": "4a67a1b91ff739c89dc94c6593a2cc401d9bad3647ba3b1b25dc5a72ebbcd64a"
+    }
+  ]
+}
+$ secretsniff scan . --baseline .secretsniff.json
+secretsniff: files 3, binary 0, lines 13, rules 10, secrets 0, allowed 1, known 1
+$ echo "DB_PASSWORD=$(openssl rand -hex 16)" >> docs/example.env   # a new one, in the same file
+$ cp tests/test_bot.py bot.py && sed -i 's/ *#.*//' bot.py         # a copy without the comment
+$ secretsniff scan . --baseline .secretsniff.json
+./bot.py:1:8: GitHub token (github-token), entropy 4.1
+./docs/example.env:2:13: Password, token or key with a random value (generic-secret), entropy 3.4
+secretsniff: files 4, binary 0, lines 15, rules 10, secrets 2, allowed 1, known 1
+```
+
+An entry is one secret of one rule in one file. The line is not in the list, because it changes
+with every edit. I wrote a baseline for Django 5.0 and scanned Django 5.2 with it, 16 months later.
+All 12 findings were known. A list with file and line would have known only 6 of them.
+
+Run it at the top of the repository, then one file works for `scan .` and `history .`. The paths in
+it start at the scanned folder. `--write-baseline` for a file that exists already keeps its salt, so
+old entries stay the same and a reviewer sees only the new ones.
+
+**Put no real secret in the list before it is replaced.** The list makes the tool quiet, not the
+secret harmless.
+
+## SARIF for GitHub and editors
+
+`--format sarif` prints the result as [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html),
+the format of GitHub code scanning. The start of a result looks like this:
+
+```console
+$ secretsniff scan . --baseline .secretsniff.json --format sarif 2>/dev/null | grep -A 14 results
+      "results": [
+        {
+          "ruleId": "github-token",
+          "level": "error",
+          "message": {
+            "text": "GitHub token."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bot.py"
+                },
+                "region": {
+                  "startLine": 1,
+```
+
+The file says itself if something was not scanned (`executionSuccessful`), because who opens it
+later does not see the exit code. I checked it with the validator of Microsoft
+(`@microsoft/sarif-multitool` 5.10.0), with its rules for SARIF and for GitHub. It found one real
+error, a text that GitHub wants for every rule. Now there are only notes about style. Two of them
+ask for the code around each result, but here that is the secret.
+
 ## Install and run
 
 Needs Python 3.11 or newer, and `git` to scan a Git repository. There are no other runtime
@@ -77,6 +163,10 @@ git show HEAD~3:config.py | secretsniff scan -   # an old version of a file
 | `--ignore PATTERN` | Do not scan these files. `docs/*.html` starts at the scanned folder, or for `history` at the top of the repository. `**/*.svg` works at any depth, `docs` covers a whole folder. Can be repeated |
 | `--no-gitignore` | Only for `scan`: do not ask Git for the list of files, and also scan what `.gitignore` covers |
 | `--show-skipped` | Name every file that was not scanned, with the reason |
+| `--baseline JSON` | Do not report the known secrets in this file. Only for a folder or `history` |
+| `--write-baseline JSON` | Report every secret, and write them to this file as known. Not together with `--baseline` |
+| `--no-allow` | Also report secrets with a `secretsniff:allow` comment. Use it for code of somebody else |
+| `--format sarif` | Print the result as SARIF, not as text |
 | `--max-size MB` | The largest file, 10 MB if not set |
 | `--rules TOML` | Own rules in place of the built-in ones |
 
@@ -84,12 +174,13 @@ Secrets go to standard output, and the summary goes to standard error.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | No secret found |
-| 1 | At least one secret found |
-| 2 | Usage error, or a mistake in the rules |
-| 3 | A file was not read or was too large, Git had a problem, a part of the history is missing, there was no file to scan, or the result could not be written |
+| 0 | No secret found, or all of them are known or allowed |
+| 1 | At least one new secret found |
+| 2 | Usage error, or a mistake in the rules or in the baseline |
+| 3 | A file was not read or was too large, Git had a problem, a part of the history is missing, there was no file to scan, or the result or the baseline could not be written |
 
 Code 3 wins over code 1, because there can be more secrets than the ones on the list.
+`--write-baseline` does not change the code. If it did, a build with this option would always pass.
 
 ## Which files `scan` reads
 
@@ -151,13 +242,17 @@ Every rule asks three questions, from cheap to strict:
 | `rules.toml` | The ten rules |
 | `rules.py` | Reads rules, and refuses every mistake in them |
 | `entropy.py` | Measures how evenly a text uses its characters |
-| `engine.py` | Asks the three questions, and turns positions into lines and columns |
+| `engine.py` | Asks the three questions, looks for the comment, and turns positions into lines and columns |
+| `baseline.py` | Reads and writes the list of known secrets |
 | `tree.py` | Decides which files of a folder are scanned |
 | `history.py` | Lists every version of every file in a repository, and reads them |
 | `git.py` | Starts Git in a way that the repository cannot attack |
 | `ignore.py` | The patterns of `--ignore` |
 | `files.py` | Reads a file with a maximum size, and makes text out of any bytes |
-| `cli.py` | Prints the places, counts, sets the exit code |
+| `places.py` | Says where a secret is: in a file, in a file name, or in the message of a commit |
+| `report.py` | Decides if a finding is new, known or allowed, prints it, counts, and sets the exit code |
+| `sarif.py` | Writes the result as SARIF |
+| `cli.py` | The options, and the way from a folder or a repository to the report |
 
 ## Rules
 
@@ -197,8 +292,9 @@ A mistake stops the program, because a rule that finds nothing looks like good n
 
 ```console
 $ secretsniff scan leak.env --rules typo.toml
-usage: secretsniff scan [-h] [--rules TOML] [--max-size MB] [--ignore PATTERN]
-                        [--show-skipped] [--no-gitignore]
+usage: secretsniff scan [-h] [--rules TOML] [--max-size MB] [--no-allow]
+                        [--format {text,sarif}] [--ignore PATTERN] [--show-skipped]
+                        [--baseline JSON | --write-baseline JSON] [--no-gitignore]
                         PATH
 secretsniff scan: error: argument --rules: rule 1: unknown name 'regexp'. Known here: id, description, keywords, regex, min_entropy
 ```
@@ -248,6 +344,16 @@ the mark. It removes the zero bytes wherever four or more letters in a row have 
 | The output has the place and the kind of the secret, and no part of the secret | It often ends in the log of a build server, where many people can read it |
 | `Finding` does not hold the secret | What is not there cannot be printed by mistake, not even in a traceback |
 | To see that two secrets are the same, it holds an HMAC with a key that is new in every run | A plain hash of a weak password is no protection, because anybody can hash a list of passwords and compare |
+| The baseline has an scrypt hash, with a salt of its own | It is committed, so everybody can try to guess what is in it. On my test computer, one core tried 779,000 passwords in a second with the fast HMAC, and 6 with scrypt. For a list of a million passwords that is 1.3 seconds or 46 hours |
+| An entry in the baseline needs the same file, the same rule and the same secret | The password of a test is harmless in the test. The same password in the settings of a server is a new problem |
+| A baseline that is missing, damaged or has an unknown name in it is an error | An empty list would report too much, but a wrong one can hide something |
+| No baseline is written if a part was not scanned | Nobody would know that the list is not complete |
+| `--write-baseline` never overwrites a file that is no baseline | A wrong name would destroy the file |
+| A comment must name the rule, and allows only the secret in front of it | It should cover as little as possible. A comment for everything stays there when the line changes |
+| Known and allowed secrets are always counted in the summary | They are blind spots, and somebody should see when the number grows |
+| `--no-allow` ignores all comments | The comments belong to the scanned code. Somebody who hides a secret there can also write a comment |
+| SARIF output has no code, no end of the secret and no fingerprint | The file is uploaded and stored. The standard has fields for all three, but the first is the secret, the second says how long it is, and the third could be guessed |
+| Paths in SARIF are escaped as in a web address | A file with the name `javascript:alert(1)` must stay a file name |
 | A misspelled name, an unknown value or an empty list of rules is an error | The scan would find nothing and look clean |
 | Git makes the list of files, not a parser of our own for `.gitignore` | `.gitignore` does not work for a file that is already tracked. A parser would skip a tracked `.env`, and that is a real leak |
 | Git runs with `core.fsmonitor=false` and may not use any protocol | The settings of the scanned repository can name a program, and `git ls-files` starts it. Unpacking an archive of an attacker and scanning it would be enough |
@@ -286,6 +392,20 @@ the mark. It removes the zero bytes wherever four or more letters in a row have 
   would send the secret away. Example tokens in documentation look like real ones.
 - A leaked secret must be replaced at the service that gave it out. Deleting the line is not
   enough, and also a new history without it does not help if somebody already has a copy.
+- **The baseline can still be guessed, only slowly.** A password such as `summer2024` is on every
+  list, and 6 guesses in a second are enough for it. The file also says where to look. So first
+  replace the secret, then put it in the list.
+- Nobody signs the baseline. Who can change it can also change the code, so look at both in a
+  review. Do not use a baseline from a repository that you do not trust.
+- A renamed file is a new file for the baseline, and its secrets are reported again. That is
+  annoying, but never silent.
+- A private key with many lines has no place for a comment, and JSON has no comments at all. Use the
+  baseline or `--ignore` there.
+- A comment works only for the version of the file that has it. `history` still reports the older
+  versions without it. Use the baseline for those.
+- I checked the SARIF output with a validator, but did not upload it to GitHub yet. For `history` it
+  also names deleted files, and for a secret in a message the ID of the commit in place of a file. I
+  do not know how GitHub shows these two.
 - `history` names only the first place of a secret. There can be copies in later commits and in
   other files. After cleaning, run it again.
 - **Commits that no branch, tag or stash has any more are not read**, for example the old one after
@@ -331,7 +451,12 @@ program when Git reads it, and check that the trap works with plain Git and not 
 250 random repositories with 409 merges. Both found the same 632 secrets, and no commit before the
 reported one had the secret.
 
+The baseline was compared with a simple set of file and secret, on 300 random projects with 828 new
+secrets. `scan` reported exactly these, and a baseline from `history` also worked for `scan`. The
+tests use a cheap setting of scrypt, only one of them uses the real one.
+
 I also broke the code to see if the tests notice: the rules, the engine and the files for folders
 and output in 375 ways, and the changes for the history in 574 ways. The tests missed 6 and 53. Five
 of the 53 were real gaps, and are closed now. The others are help texts, type hints, or changes that
-do nothing to the result on Linux.
+do nothing to the result on Linux. For the baseline, the comments and SARIF it was 807 ways, and the
+tests missed 42. Two of them were real gaps, and are closed now.

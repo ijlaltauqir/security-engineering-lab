@@ -11,6 +11,7 @@ from fakes import BASE64, generic_value, pick, seeded
 from secretsniff import cli
 from secretsniff.git import GitError
 from secretsniff.history import list_history, read_object, start_reader
+from secretsniff.report import EXIT_FOUND, EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE
 
 VALUES = [generic_value(seeded(number)) for number in range(7)]
 LEAKS = [f'password = "{value}"\n' for value in VALUES]
@@ -49,10 +50,10 @@ def test_a_deleted_secret_is_found_with_its_commit(history, write, commit, tmp_p
     (tmp_path / "src/a").unlink()
     commit()
     code, out, err = history()
-    assert code == cli.EXIT_FOUND
+    assert code == EXIT_FOUND
     assert out == [place(guilty, "src/a", 3)]
     assert err == ["secretsniff: commits 3, files 2, binary 0, lines 4, rules 10, secrets 1"]
-    assert cli.main(["scan", "."]) == cli.EXIT_INCOMPLETE  # there is no file any more
+    assert cli.main(["scan", "."]) == EXIT_INCOMPLETE  # there is no file any more
 
 
 def test_the_first_commit_counts_too(history, write, commit):
@@ -88,8 +89,30 @@ def test_two_keys_with_the_same_first_line_are_both_reported(monkeypatch, capsys
         write(name, f"{head}\n{lines}\n{end}\n")
         commit()
     monkeypatch.chdir(write("x").parent)
-    assert cli.main(["history", "."]) == cli.EXIT_FOUND
+    assert cli.main(["history", "."]) == EXIT_FOUND
     assert len(capsys.readouterr().out.splitlines()) == 2
+
+
+def test_a_comment_allows_only_the_version_that_has_it(history, write, commit):
+    write("a", LEAK)
+    guilty = commit()
+    write("a", LEAK.replace("\n", "  # secretsniff:allow generic-secret\n"))
+    commit()
+    code, out, err = history()
+    assert (code, out) == (EXIT_FOUND, [place(guilty)])
+    assert err[-1].endswith("secrets 1, allowed 1")
+
+
+def test_an_allowed_secret_does_not_hide_a_later_one(history, write, commit):
+    write("a", LEAK.replace("\n", "  # secretsniff:allow generic-secret\n"))
+    commit()
+    assert history()[:2] == (EXIT_OK, [])
+    write("b", LEAK)
+    guilty = commit()
+    assert history()[:2] == (EXIT_FOUND, [place(guilty, "b")])
+    code, out, _ = history("--no-allow")
+    assert (code, len(out)) == (EXIT_FOUND, 1)
+    assert out != [place(guilty, "b")]
 
 
 def test_the_oldest_of_two_branches_counts(history, write, commit, git):
@@ -178,7 +201,7 @@ def test_the_message_of_a_commit(history, commit):
     guilty = commit(f"Fix login\n\nNow with\n{LEAK}\n")
     commit(f"Zoë {LEAKS[1]}")
     code, out, _ = history()
-    assert code == cli.EXIT_INCOMPLETE  # a repository without any file is strange
+    assert code == EXIT_INCOMPLETE  # a repository without any file is strange
     assert out[0] == f"{guilty[:12]}: in line 4 of the commit message"
     assert len(out) == 2
 
@@ -190,7 +213,7 @@ def test_the_name_of_a_file(history, write, commit, git, tmp_path):
     git("mv", "a", f"token={VALUES[0]}")
     guilty = commit()
     code, out, _ = history()
-    assert (code, out) == (cli.EXIT_FOUND, [f"{guilty[:12]}:token=[redacted]: in the file name"])
+    assert (code, out) == (EXIT_FOUND, [f"{guilty[:12]}:token=[redacted]: in the file name"])
 
 
 @pytest.mark.parametrize(
@@ -281,7 +304,7 @@ def test_ignored_files(history, write, commit, git, tmp_path):
     ]
     assert len(history("--ignore", "docs")[2]) == 2
     code, _, err = history("--ignore", "*")
-    assert code == cli.EXIT_INCOMPLETE
+    assert code == EXIT_INCOMPLETE
     assert "secretsniff: cannot scan .: there is no file to scan" in err
 
 
@@ -291,7 +314,7 @@ def test_a_submodule_is_counted(history, write, commit, git):
     git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
     git("commit", "--quiet", "--message=x")
     code, _, err = history()
-    assert code == cli.EXIT_OK
+    assert code == EXIT_OK
     assert err[0] == "secretsniff: not scanned: other Git repository 1"
 
 
@@ -302,7 +325,7 @@ def test_a_large_file_is_an_error_and_the_scan_goes_on(history, write, commit):
     write("d", LEAK)
     guilty = commit()
     code, out, err = history("--max-size", "1")
-    assert (code, out) == (cli.EXIT_INCOMPLETE, [place(guilty, "d")])
+    assert (code, out) == (EXIT_INCOMPLETE, [place(guilty, "d")])
     reason = "more than 1,000,000 bytes, see --max-size"
     assert err[:2] == [
         f"secretsniff: cannot scan {guilty[:12]}:{name}: {reason}" for name in ("a", "b")
@@ -313,6 +336,13 @@ def test_a_large_file_is_an_error_and_the_scan_goes_on(history, write, commit):
 # --- a history that is not complete is never a pass ---
 
 
+def test_a_large_commit_message_is_an_error(history, commit):
+    guilty = commit("x" * 1_000_001)
+    code, _, err = history("--max-size", "1")
+    assert code == EXIT_INCOMPLETE
+    assert err[0].startswith(f"secretsniff: cannot scan {guilty[:12]}: more than 1,000,000 bytes")
+
+
 def test_a_shallow_clone(history, write, commit, git, tmp_path):
     write("a", LEAK)
     commit()
@@ -320,7 +350,7 @@ def test_a_shallow_clone(history, write, commit, git, tmp_path):
     commit()
     git("clone", "--quiet", "--depth=1", f"file://{tmp_path}", "copy")
     code, out, err = history(folder="copy")
-    assert (code, out) == (cli.EXIT_INCOMPLETE, [])
+    assert (code, out) == (EXIT_INCOMPLETE, [])
     assert "this is a shallow clone, so older commits are missing" in err[0]
 
 
@@ -332,7 +362,7 @@ def test_a_partial_clone(history, write, commit, git, tmp_path):
     git("config", "uploadpack.allowFilter", "true")
     git("clone", "--quiet", "--filter=blob:none", f"file://{tmp_path}", "copy")
     code, out, err = history(folder="copy")
-    assert (code, out) == (cli.EXIT_INCOMPLETE, [])
+    assert (code, out) == (EXIT_INCOMPLETE, [])
     # What Git does here depends on its version: it stops, or it says that the object is missing.
     assert "it was never downloaded" in err[0] or "missing or damaged" in err[0]
 
@@ -352,7 +382,7 @@ def test_a_damaged_file(history, write, commit, git, tmp_path, damage):
     if damage != "missing":
         path.write_bytes(content[:20_000] if damage == "cut off" else b"nonsense")
     code, out, err = history()
-    assert code == cli.EXIT_INCOMPLETE
+    assert code == EXIT_INCOMPLETE
     if damage != "cut off":  # then Git stops, and nothing more can be read
         assert out == [place(guilty, "b")]
         assert err[0].startswith(f"secretsniff: cannot scan {guilty[:12]}:a: missing or damaged")
@@ -364,7 +394,7 @@ def test_a_missing_commit(history, write, commit, git, tmp_path):
     commit()
     object_file(tmp_path, old).unlink()
     code, out, err = history()
-    assert (code, out) == (cli.EXIT_INCOMPLETE, [])
+    assert (code, out) == (EXIT_INCOMPLETE, [])
     assert old in err[0]
 
 
@@ -373,7 +403,7 @@ def test_a_broken_branch(history, write, commit, git, tmp_path):
     commit()
     (tmp_path / ".git/refs/heads/broken").write_text("nonsense")
     code, _, err = history()
-    assert code == cli.EXIT_INCOMPLETE
+    assert code == EXIT_INCOMPLETE
     assert "refs/heads/broken" in err[0]
 
 
@@ -387,27 +417,27 @@ def test_a_warning_of_git_is_a_problem(history, write, commit, tmp_path, monkeyp
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}/bin:{os.environ['PATH']}")
     code, out, err = history()
-    assert (code, out) == (cli.EXIT_INCOMPLETE, [place(guilty)])
+    assert (code, out) == (EXIT_INCOMPLETE, [place(guilty)])
     assert err[0] == "secretsniff: cannot scan .: git: oh"
 
 
 def test_a_repository_without_commits(history, git):
     code, _, err = history()
-    assert code == cli.EXIT_INCOMPLETE
+    assert code == EXIT_INCOMPLETE
     assert err[0] == "secretsniff: cannot scan .: there is no file to scan"
 
 
 @pytest.mark.parametrize("folder", [".", "missing"])
 def test_no_repository(history, folder):
     code, out, err = history(folder=folder)
-    assert (code, out) == (cli.EXIT_INCOMPLETE, [])
+    assert (code, out) == (EXIT_INCOMPLETE, [])
     assert err[0].startswith(f"secretsniff: cannot scan {folder}: fatal: ")
 
 
 def test_git_is_not_installed(history, commit, monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))
     code, _, err = history()
-    assert code == cli.EXIT_INCOMPLETE
+    assert code == EXIT_INCOMPLETE
     assert "cannot run git: No such file or directory" in err[0]
 
 
@@ -440,7 +470,7 @@ def test_replaced_parents_do_not_hide_older_commits(
         (tmp_path / ".git/info/grafts").write_text(f"{top}\n")
     assert git("rev-list", "HEAD") == f"{top}\n"  # for plain Git, there is only one commit
     code, out, _ = history()
-    assert (code, out) == (cli.EXIT_FOUND, [place(guilty)])
+    assert (code, out) == (EXIT_FOUND, [place(guilty)])
 
 
 def test_the_repository_cannot_start_a_program(history, write, commit, git, tmp_path):
@@ -488,7 +518,7 @@ def test_a_shortened_option_is_an_error(history, capsys):
     # If --max were --max-size today, a new option with the same start would break old scripts.
     with pytest.raises(SystemExit) as stopped:
         history("--max", "1")
-    assert stopped.value.code == cli.EXIT_USAGE
+    assert stopped.value.code == EXIT_USAGE
     assert "unrecognized arguments: --max" in capsys.readouterr().err
 
 
@@ -557,7 +587,7 @@ def test_a_history_with_many_files(history, write, commit):
     write("z", LEAK)
     guilty = commit()
     code, out, err = history()
-    assert (code, out) == (cli.EXIT_FOUND, [place(guilty, "z")])
+    assert (code, out) == (EXIT_FOUND, [place(guilty, "z")])
     assert "commits 1, files 3,001," in err[0]
 
 
@@ -573,5 +603,5 @@ def test_the_result_cannot_be_written(write, commit, tmp_path):
             stderr=subprocess.PIPE,
             text=True,
         )
-    assert done.returncode == cli.EXIT_INCOMPLETE
+    assert done.returncode == EXIT_INCOMPLETE
     assert "cannot write the result: No space left on device" in done.stderr

@@ -111,7 +111,7 @@ def test_a_finding_does_not_hold_the_secret():
         assert rule.id == rule_id
         fingerprint = values.pop("fingerprint")
         assert len(fingerprint) == 32
-        assert set(values) == {"line", "column", "entropy"}
+        assert set(values) == {"line", "column", "entropy", "allowed"}
         assert all(isinstance(value, int | float) for value in values.values())
 
 
@@ -129,6 +129,15 @@ def test_the_fingerprint_belongs_to_the_secret(rule_id, number, fake):
     # Another line and another text around it change nothing, but another secret does.
     assert len(fingerprints(before + second + after, f"\n\n  {before}{second}{after}\nx")) == 1
     assert len(fingerprints(before + first + after, before + second + after)) == 2
+
+
+def test_another_key_gives_another_fingerprint():
+    before, secret, after = FAKES["github-token"][0](seeded(1))
+    results = {
+        find_secrets(before + secret + after, builtin_rules(), key)[0].fingerprint
+        for key in (b"one", b"two", b"two")
+    }
+    assert len(results) == 2
 
 
 def test_two_ssh_keys_with_the_same_first_lines_are_two_secrets():
@@ -174,6 +183,66 @@ def test_a_strange_character_in_the_secret():
     # A file name can have a half of a character that UTF-8 cannot write.
     demo = rules(("demo", "k", "(?P<secret>k.)", 0))
     assert len(fingerprints("k\udcff", "k\udcfe", found_by=demo)) == 2
+
+
+def allowed(text, found_by=None):
+    return [found.allowed for found in find_secrets(text, found_by or builtin_rules())]
+
+
+@pytest.mark.parametrize(("rule_id", "number", "fake"), CASES, ids=CASE_IDS)
+def test_a_comment_allows_a_secret_of_every_rule(rule_id, number, fake):
+    line = "".join(fake(seeded(number))).replace("\n", "\\n")  # a key on one line, as in JSON
+    assert allowed(f"{line} # secretsniff:allow {rule_id}") == [True]
+    assert allowed(f"{line} <!-- secretsniff:allow {rule_id}-->\r\n") == [True]
+    assert allowed(line) == [False]
+
+
+SECRET = f"password = '{generic_value(seeded(8))}'"
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# secretsniff:allow",  # which rule?
+        "# secretsniff:allow github-token",
+        "# secretsniff:allow generic",
+        "# secretsniff:allow generic-secret-2",
+        "# secretsniff:allow all",
+        "# secretsniff:allow *",
+        "# secretsniff: allow generic-secret",
+        "# secretsniff:allow\ngeneric-secret",
+        "# Secretsniff:Allow generic-secret",
+        "\n# secretsniff:allow generic-secret",
+        "\r\n# secretsniff:allow generic-secret",
+    ],
+)
+def test_a_comment_that_does_not_fit_allows_nothing(comment):
+    assert allowed(f"{SECRET} {comment}") == [False]
+
+
+def test_a_comment_in_front_of_the_secret_allows_nothing():
+    assert allowed(f"# secretsniff:allow generic-secret\n{SECRET}") == [False]
+    assert allowed(f"/* secretsniff:allow generic-secret */ {SECRET}") == [False]
+
+
+def test_one_comment_allows_one_secret():
+    # A file for a browser is often one long line. One comment must not allow all of it.
+    comment = "/* secretsniff:allow generic-secret */"
+    assert allowed(f"{SECRET}; {SECRET} {comment}; {SECRET}") == [False, True, False]
+    assert allowed(f"{SECRET} {comment}; {SECRET} {comment}") == [True, True]
+
+
+def test_two_comments_for_one_secret():
+    text = f"{SECRET} # secretsniff:allow github-token secretsniff:allow generic-secret"
+    assert allowed(text) == [True]
+
+
+def test_many_secrets_in_one_line():
+    # If every secret would read the line to its end, this would need minutes.
+    rng = seeded(9)
+    tokens = ["ghp_" + pick(rng, ALNUM, 36) for _ in range(20_000)]
+    line = " ".join(tokens) + " " * 5_000_000 + "# secretsniff:allow github-token"
+    assert allowed(line) == [False] * 19_999 + [True]
 
 
 def test_many_secrets_in_one_text():

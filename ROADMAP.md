@@ -38,7 +38,7 @@ Teaches: DevSecOps, entropy, precision against recall.
 - [x] Rule engine: rules in TOML with regex, keyword prefilter and entropy threshold. Start with 10 common secret types. Build fake test secrets at run time so that none are committed.
 - [x] Scan working tree with binary, size and ignore handling. Findings always redact the secret.
 - [x] Scan full Git history, reporting the commit that introduced each secret, once per secret.
-- [ ] Baseline file, inline allow comment, SARIF output, exit codes.
+- [x] Baseline file, inline allow comment, SARIF output, exit codes.
 - [ ] Pre-commit hook, a workflow that scans this repo, precision and recall measured on a labelled sample. Finish README.
 
 ## 05 vaultlite (Medium)

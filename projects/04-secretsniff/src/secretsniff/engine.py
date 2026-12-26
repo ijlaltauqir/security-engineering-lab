@@ -7,6 +7,7 @@ the regex match, and does the secret look random enough.
 from __future__ import annotations
 
 import hmac
+import re
 import secrets
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -16,7 +17,10 @@ from secretsniff.rules import Rule
 
 # A plain hash of a weak password is not safe, because anybody can hash a list of passwords and
 # compare. This key is new in every run and is never stored, so nobody else can do that.
-_KEY = secrets.token_bytes(32)
+RUN_KEY = secrets.token_bytes(32)
+
+# The comment names the rule, so it covers nothing that another rule finds.
+_ALLOW = re.compile(r"secretsniff:allow ([a-z0-9]+(?:-[a-z0-9]+)*)")
 
 
 @dataclass(frozen=True)
@@ -27,10 +31,11 @@ class Finding:
     line: int  # both count from 1, as in an editor
     column: int
     entropy: float
-    fingerprint: bytes  # the same for the same secret, but only in this run
+    fingerprint: bytes  # the same for the same secret and the same key
+    allowed: bool  # there is a comment for it, see _is_allowed
 
 
-def find_secrets(text: str, rules: Iterable[Rule]) -> list[Finding]:
+def find_secrets(text: str, rules: Iterable[Rule], key: bytes = RUN_KEY) -> list[Finding]:
     """Return one finding for each secret, in the order of the text.
 
     If two rules find the same secret, the earlier rule wins. So precise rules come first.
@@ -46,7 +51,7 @@ def find_secrets(text: str, rules: Iterable[Rule]) -> list[Finding]:
                 taken[start:end] = b"\x01" * (end - start)
                 found.append((start, end, match_end, rule))
     found.sort(key=lambda secret: secret[0])
-    return list(_locate(text, found))
+    return list(_locate(text, found, key))
 
 
 def _matches(text: str, rule: Rule) -> Iterator[tuple[int, int, int]]:
@@ -66,10 +71,11 @@ def _matches(text: str, rule: Rule) -> Iterator[tuple[int, int, int]]:
         position = max(position, match.start() + 1)
 
 
-def _locate(text: str, found: list[tuple[int, int, int, Rule]]) -> Iterator[Finding]:
+def _locate(text: str, found: list[tuple[int, int, int, Rule]], key: bytes) -> Iterator[Finding]:
     """Turn positions into lines and columns, in one pass over the text."""
     line, line_start, counted = 1, 0, 0
-    for start, end, match_end, rule in found:
+    for number, (start, end, match_end, rule) in enumerate(found, start=1):
+        next_start = found[number][0] if number < len(found) else len(text)
         line += text.count("\n", counted, start)
         line_start = max(line_start, text.rfind("\n", counted, start) + 1)
         counted = start
@@ -81,5 +87,16 @@ def _locate(text: str, found: list[tuple[int, int, int, Rule]]) -> Iterator[Find
             line,
             start - line_start + 1,
             entropy(text[start:end]),
-            hmac.digest(_KEY, whole, "sha256"),
+            hmac.digest(key, whole, "sha256"),
+            _is_allowed(text, end, next_start, rule),
         )
+
+
+def _is_allowed(text: str, end: int, next_start: int, rule: Rule) -> bool:
+    """Look for the comment behind the secret, in the same line, and before the next secret.
+
+    So one comment allows one secret. Otherwise a comment in a file with only one long line, such
+    as JavaScript for a browser, would allow everything in this file.
+    """
+    line_end = text.find("\n", end, next_start)
+    return rule.id in _ALLOW.findall(text, end, next_start if line_end == -1 else line_end)
