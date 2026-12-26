@@ -3,6 +3,43 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-26: 04 secretsniff, scan a whole folder
+
+**Built:** `secretsniff scan .` scans a folder. In a Git repository it leaves out what `.gitignore`
+covers. It also reads binary files and UTF-16, and `--ignore`, `--max-size` and `--show-skipped`
+are new. The project has 473 tests. It cannot scan the Git history yet, that is the next step.
+
+**Main idea:** Git makes the list of files, I do not read `.gitignore` myself (`tree.py`). The
+reason is a common accident: somebody commits `.env`, sees it, and adds it to `.gitignore`. But
+that only works for files that are not tracked, so Git still has the secret. My own parser would
+have skipped exactly this file. And binary files are scanned, not skipped. In 2024 a token of a
+PyPI administrator got out in a compiled `.pyc` file. On 4,475 binary files of public packages,
+only 2 files gave false alarms.
+
+**Security point:** the scanned folder can attack the scanner. A repository has its own settings
+in `.git/config`, and `core.fsmonitor` there names a program. I tried it: a plain `git ls-files`
+started my test program. A missing object did the same, because Git asks the "server" of the
+repository for it, and the address can also be a program. `_run_git` turns both off. File names
+are hostile too. A line break could fake a line of the report, and a token in a file name would be
+printed by the report itself. So names are escaped, and cut before a secret (`Report.name`).
+
+**A bug found in review:** the first real run showed two bugs that the tests had not seen. In a
+UTF-16 file the column in line 1 was wrong by two, because of the mark at the start. And one
+warning of Git came twice. I also broke the code in more than 200 ways, and the tests missed nine
+that matter. One was a list that loses items while a loop goes over it (`subfolders[:]` in `_walk`).
+Now they miss five, and none of these changes what a scan finds on Linux.
+
+**Can you explain it?**
+1. `git ls-files` ends with code 0, but one folder is missing in its list. How can that happen, and
+   how does secretsniff notice it?
+2. A UTF-16 file starts with a mark that says so. Why does `to_text` not trust it?
+3. `secretsniff scan build` finds no file, because `.gitignore` has `build/`. Why is this exit code
+   3 and not 0?
+
+**Try it yourself:** a `.zip` is only counted as `binary`, because its content is compressed. Look
+into it with `zipfile` from the standard library. Write the test first. What does a small `.zip`
+with 10 GB of zeros in it do to your code, and what stops it?
+
 ## 2026-12-26: 04 secretsniff, a rule engine for leaked secrets
 
 **Built:** `secretsniff scan FILE` finds passwords, tokens and private keys in one text, and prints
