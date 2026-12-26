@@ -3,6 +3,48 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-27: 05 vaultlite, the operations and a safe save
+
+**Built:** the vault has entries now. The five operations are `create`, `add`, `get`, `names` and
+`delete`. The file is private (mode 0600), a crash cannot damage it, and two programs cannot save at
+the same time. The project has 170 tests. There is still no command to type. The command line, with
+a hidden password prompt, is the next step.
+
+**Main idea:** never write into the only good copy. `write_file` in `storage.py` writes a new file
+next to the vault, waits until it is really on the disk (`fsync`), and then gives it the name of the
+vault (`os.replace`). The rename is one step, so at every moment there is the old vault or the new
+one. I killed the program 200 times at a random moment while it was saving. The vault opened every
+time, and every confirmed entry was there.
+
+**Security point:** a safe write is not enough. Two programs can read the same old vault, and then the
+second save deletes the entry of the first. I took the lock away to see it: four programs saved 20
+entries, 5 were left, and there was no error message. So `_changing` in `vault.py` takes the lock
+before it reads. The lock is not on the vault, but on the file `my.vault.lock`. Every save puts a new
+file in the place of the vault, and a lock on the vault would stay on the old one.
+
+**A bug found in review:** names must not have control characters, because they could hide a line in a
+list. My first version asked Python with `str.isprintable()`. But the answer is not the same in
+every version. Python 3.11 does not know the newest emoji. One such name, saved with Python 3.13,
+would have closed the whole vault on a computer with Python 3.11. Now the list is fixed
+(`UNSAFE_IN_A_LINE` in `entries.py`), and I opened such a vault with both versions.
+
+Two of my tests were also too weak. One started eight `create` at the same time, and it was green even
+without the lock, because the dangerous moment is too short. Now the test makes this moment longer.
+The other looked for a file that stays open, and the lock was hiding it.
+
+**Can you explain it?**
+1. What can happen if the program writes directly into `my.vault`? And why is there an `fsync` before
+   the rename, and one more after it?
+2. Why must the lock come before the read, and not only before the write? And why does `names` need
+   no lock?
+3. Why does `add` refuse to work with `sudo` on your vault, although root can read and write
+   everything?
+
+**Try it yourself:** add two entries, one with a password of 5 letters and one with 50, and look at
+the size of the file after each `add`. What does somebody learn who has both copies? Then change
+`encode` in `entries.py`, so that it adds spaces at the end until the length is a multiple of 1024. Why
+can the old `decode` still read it? Which information is still visible?
+
 ## 2026-12-26: 05 vaultlite, the file format and the encryption
 
 **Built:** the first part of a password vault. `seal` locks a text with a password, and `unseal`

@@ -12,4 +12,6 @@ build/
 *.pem
 *.key
 *.vault
+*.vault.lock
+.vaultlite-*
 *.sqlite3

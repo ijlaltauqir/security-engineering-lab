@@ -53,19 +53,8 @@ def seal(content: bytes, password: str, cost: Cost = DEFAULT_COST) -> bytes:
 
 def unseal(sealed: bytes, password: str) -> bytes:
     """Return the content, but only if the password is right and no bit was changed."""
-    if not sealed.startswith(MAGIC):
-        raise BadVault("this is not a vaultlite file")
-    if len(sealed) < HEADER.size + TAG_BYTES:
-        raise BadVault("the end of the file is missing")
-
+    cost, salt, check, nonce = _read_header(sealed)
     header, encrypted = sealed[: HEADER.size], sealed[HEADER.size :]
-    _, version, memory_kib, passes, lanes, salt, check, nonce = HEADER.unpack(header)
-    if version != VERSION:
-        raise BadVault(f"the format version is {version}, but this program knows only {VERSION}")
-    try:
-        cost = Cost(memory_kib, passes, lanes)
-    except ValueError as error:
-        raise BadVault(f"refused before any work was done: {error}") from None
 
     key, expected = derive(password, salt, cost)
     # GCM alone does not prove that there is only one right password: a file can be
@@ -76,3 +65,24 @@ def unseal(sealed: bytes, password: str) -> bytes:
         return AESGCM(key).decrypt(nonce, encrypted, header)
     except InvalidTag:
         raise BadVault("the password is right, but the file was changed or damaged") from None
+
+
+def cost_of(sealed: bytes) -> Cost:
+    """Return the cost that the file uses. Only ``unseal`` proves that it was not changed."""
+    return _read_header(sealed)[0]
+
+
+def _read_header(sealed: bytes) -> tuple[Cost, bytes, bytes, bytes]:
+    if not sealed.startswith(MAGIC):
+        raise BadVault("this is not a vaultlite file")
+    if len(sealed) < HEADER.size + TAG_BYTES:
+        raise BadVault("the end of the file is missing")
+
+    _, version, memory_kib, passes, lanes, salt, check, nonce = HEADER.unpack_from(sealed)
+    if version != VERSION:
+        raise BadVault(f"the format version is {version}, but this program knows only {VERSION}")
+    try:
+        cost = Cost(memory_kib, passes, lanes)
+    except ValueError as error:
+        raise BadVault(f"refused before any work was done: {error}") from None
+    return cost, salt, check, nonce

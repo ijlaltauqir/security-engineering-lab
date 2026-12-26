@@ -47,7 +47,7 @@ Encrypted password vault for the terminal. Python with `cryptography` and `argon
 Teaches: key derivation, authenticated encryption, nonce handling. Never invent a cipher.
 
 - [x] File format and crypto core: Argon2id key, AES-256-GCM, header as associated data, versioned parameters. Tests for tampering, wrong password and nonce reuse.
-- [ ] Vault operations: create, add, get, list, delete. Atomic writes, 0600 permissions, file lock.
+- [x] Vault operations: create, add, get, list, delete. Atomic writes, 0600 permissions, file lock.
 - [ ] CLI with hidden prompts and a password generator using `secrets`.
 - [ ] Change master password, upgrade KDF parameters, encrypted backup and restore.
 - [ ] Reuse passaudit to flag weak entries. Threat model in the README that says what it does not protect against.
