@@ -5,8 +5,9 @@ from pathlib import Path
 import pytest
 
 from secretsniff.files import read_listed
+from secretsniff.git import GitError
 from secretsniff.ignore import parse_pattern
-from secretsniff.tree import GitError, list_files
+from secretsniff.tree import list_files
 
 AS_ROOT = os.geteuid() == 0
 

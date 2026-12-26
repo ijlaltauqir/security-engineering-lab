@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "secretsniff"
 version = "0.1.0"
-description = "Find leaked passwords, tokens and keys in files without printing them"
+description = "Find leaked passwords, tokens and keys in files and Git history without printing them"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

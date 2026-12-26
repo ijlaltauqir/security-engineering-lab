@@ -1,5 +1,6 @@
 import subprocess
 from collections.abc import Callable
+from itertools import count
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,26 @@ def git(tmp_path) -> Callable[..., str]:
 
     _git("init", "--quiet")
     return _git
+
+
+@pytest.fixture
+def commit(git, monkeypatch) -> Callable[..., str]:
+    """Commit everything in tmp_path and return the ID. Every commit is a day after the last."""
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{who}_EMAIL", "test@example.com")
+    days = count(1)
+
+    def _commit(message: str = "x", day: int = 0, amend: bool = False) -> str:
+        date = f"{1_700_000_000 + (day or next(days)) * 86_400} +0000"
+        monkeypatch.setenv("GIT_AUTHOR_DATE", date)
+        monkeypatch.setenv("GIT_COMMITTER_DATE", date)
+        git("add", "--all")
+        extra = ["--amend"] if amend else []
+        git("commit", "--quiet", "--allow-empty", "--file=-", *extra, stdin=message)
+        return git("rev-parse", "HEAD").strip()
+
+    return _commit
 
 
 @pytest.fixture

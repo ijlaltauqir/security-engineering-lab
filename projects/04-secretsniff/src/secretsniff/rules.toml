@@ -5,6 +5,8 @@
 #              or the rule is blind for the rest.
 # regex        Python syntax. The group (?P<secret>...) is the secret, the rest is context.
 #              Give every repeat a maximum, such as {20,300}, so that no text can keep it busy.
+#              Two secrets are the same if everything from the group to the end of the match is
+#              the same. So if the group is only the start of a secret, match the rest behind it.
 # min_entropy  How random the secret must look, in bits per character. This removes
 #              placeholders such as xxxxxxxx.
 #
@@ -73,7 +75,9 @@ min_entropy = 3.0
 
 # The first line of the key itself must be there. "BEGIN PRIVATE KEY" alone is in many
 # programs that read keys. Between the two can be \n as text, or the lines Proc-Type and
-# DEK-Info of an encrypted key.
+# DEK-Info of an encrypted key. Behind the secret comes the rest of the key, up to the dashes
+# of the last line. SSH keys without a passphrase all have the same first line, so that is not
+# enough to see that two keys are different.
 [[rules]]
 id = "private-key"
 description = "Private key"
@@ -81,7 +85,7 @@ keywords = ["PRIVATE KEY"]
 regex = '''(?x)
 -----BEGIN[ ][A-Z ]{0,20}PRIVATE[ ]KEY(?:[ ]BLOCK)?-----
 (?s:.){0,200}?
-(?P<secret>[A-Za-z0-9+/]{40,100})'''
+(?P<secret>[A-Za-z0-9+/]{40,100}) [^-]{0,20000}'''
 min_entropy = 3.0
 
 [[rules]]
@@ -97,7 +101,8 @@ min_entropy = 2.8
 # than 9 of 10 false alarms, because names such as config.default_token have none. A higher
 # min_entropy cannot do that: such names have 3 to 4 bits, the same as a random key in hex.
 # The + after {12,200} is on purpose: never give a character back. Otherwise the call
-# get_password2() would be reported as "get_password".
+# get_password2() would be reported as "get_password". The last line is for values with more
+# than 200 characters, because two long tokens often have the same start.
 [[rules]]
 id = "generic-secret"
 description = "Password, token or key with a random value"
@@ -110,5 +115,6 @@ regex = '''(?x)
 s? (?:[A-Z0-9_.-][\w.-]{0,30})?
 [ \t"'`]{0,5} [:=] [ \t"'`:=>]{0,5}
 (?![$%/.]) (?=[^\s"'`(){}\[\]<>:;,]{0,199}[0-9])
-(?P<secret>[^\s"'`(){}\[\]<>:;,]{12,200}+) (?![(\[{:])'''
+(?P<secret>[^\s"'`(){}\[\]<>:;,]{12,200}+) (?![(\[{:])
+[^\s"'`(){}\[\]<>:;,]{0,1000}'''
 min_entropy = 3.0

@@ -1,14 +1,39 @@
 # secretsniff
 
-Finds leaked passwords, tokens and private keys in a folder, and never prints them.
+Finds leaked passwords, tokens and private keys in a folder and in the whole Git history, and
+never prints them.
 
-**In progress.** It scans a file, a folder, or the output of another program. Scanning the Git
-history is the next step in the [roadmap](../../ROADMAP.md).
+**In progress.** A baseline file for known findings and SARIF output are the next step in the
+[roadmap](../../ROADMAP.md).
 
-This makes a repository with three common mistakes, all with fresh secrets:
+Deleting a secret does not remove it from Git. This repository looks clean, but it is not:
 
 ```console
 $ git init -q shop && cd shop
+$ echo "DB_PASSWORD=$(openssl rand -hex 16)" > .env
+$ git add . && git commit -qm "first version"
+$ git rm -q .env && echo ".env" > .gitignore
+$ git add . && git commit -qm "remove .env"
+$ git switch -qc bot                                               # nobody merges this branch
+$ echo "TOKEN = 'ghp_$(openssl rand -hex 18)'" > bot.py
+$ git add . && git commit -qm "try a bot"
+$ git switch -q main
+$ secretsniff scan .
+secretsniff: files 1, binary 0, lines 1, rules 10, secrets 0
+$ secretsniff history .
+c2db161c6978:.env:1:13: Password, token or key with a random value (generic-secret), entropy 3.6
+505187682d98:bot.py:1:10: GitHub token (github-token), entropy 3.9
+secretsniff: commits 3, files 3, binary 0, lines 3, rules 10, secrets 2
+```
+
+Each line has the commit that brought the secret in, the file, the line and the column.
+`git show c2db161c6978` says who made this commit and when.
+
+`scan` looks at the files as they are now. This makes a repository with three common mistakes, all
+with fresh secrets:
+
+```console
+$ git init -q shop2 && cd shop2
 $ echo "DB_PASSWORD=$(openssl rand -hex 16)" > .env
 $ git add .env && echo ".env" > .gitignore                         # too late, Git already has .env
 $ echo "TOKEN = 'ghp_$(openssl rand -hex 18)'" > build.py
@@ -23,8 +48,7 @@ secretsniff: not scanned: link 1
 secretsniff: files 5, binary 1, lines 7, rules 10, secrets 3
 ```
 
-The two numbers behind the name are the line and the column. It also works on the changes that
-you are going to commit:
+It also works on the changes that you are going to commit:
 
 ```console
 $ git diff --cached | secretsniff scan -
@@ -42,6 +66,7 @@ cd projects/04-secretsniff
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 
+secretsniff history .                            # all commits of a Git repository
 secretsniff scan .                               # a folder and everything in it
 secretsniff scan config.py                       # one file
 git show HEAD~3:config.py | secretsniff scan -   # an old version of a file
@@ -49,8 +74,8 @@ git show HEAD~3:config.py | secretsniff scan -   # an old version of a file
 
 | Option | Meaning |
 |---|---|
-| `--ignore PATTERN` | Do not scan these files. `docs/*.html` starts at the scanned folder, `**/*.svg` works at any depth, `docs` covers a whole folder. Can be repeated |
-| `--no-gitignore` | Do not ask Git for the list of files, and also scan what `.gitignore` covers |
+| `--ignore PATTERN` | Do not scan these files. `docs/*.html` starts at the scanned folder, or for `history` at the top of the repository. `**/*.svg` works at any depth, `docs` covers a whole folder. Can be repeated |
+| `--no-gitignore` | Only for `scan`: do not ask Git for the list of files, and also scan what `.gitignore` covers |
 | `--show-skipped` | Name every file that was not scanned, with the reason |
 | `--max-size MB` | The largest file, 10 MB if not set |
 | `--rules TOML` | Own rules in place of the built-in ones |
@@ -62,11 +87,11 @@ Secrets go to standard output, and the summary goes to standard error.
 | 0 | No secret found |
 | 1 | At least one secret found |
 | 2 | Usage error, or a mistake in the rules |
-| 3 | A file was not read or was too large, Git had a problem, there was no file to scan, or the result could not be written |
+| 3 | A file was not read or was too large, Git had a problem, a part of the history is missing, there was no file to scan, or the result could not be written |
 
 Code 3 wins over code 1, because there can be more secrets than the ones on the list.
 
-## Which files are scanned
+## Which files `scan` reads
 
 | File | Scanned? |
 |---|---|
@@ -81,6 +106,34 @@ Code 3 wins over code 1, because there can be more secrets than the ones on the 
 | In another Git repository, such as a submodule | No, it needs a scan of its own |
 
 In a folder without Git, every file is scanned. Everything with a "No" is counted in the summary.
+
+## What `history` reads
+
+Git does not store changes. It stores the whole content of every version of a file. So this tool
+does not search in the output of `git log -p`, it reads every version like a normal file:
+
+1. `git rev-list` lists the commits of all branches, tags and stashes, the oldest first.
+2. `git diff-tree` says which files each commit added or changed. A content that was already at the
+   same path is not read again.
+3. One `git cat-file` gives the content of all of them, and the messages of the commits.
+
+A secret is reported once, at the first place. All later copies stay silent, in other files too.
+
+| Case | Found? |
+|---|---|
+| Deleted later, or only in a branch that nobody merged | Yes |
+| Added by hand while merging two branches | Yes. `git log -p` shows nothing for a merge |
+| In the message of a commit, or in the name of a file | Yes |
+| In a file that `.gitattributes` calls binary | Yes. `git log -p` prints only `Binary files differ` |
+| Hidden with `git replace` | Yes. That changes what you see, but a push sends the real content |
+| In a shallow clone, which has only the newest commits | The rest is missing, so this gives exit code 3. GitHub Actions makes such clones, and needs `fetch-depth: 0` |
+| In a commit that no branch or tag has any more | No, see [Limits](#limits) |
+
+I made Git repositories from the public releases of five Python packages, one commit for each
+release: `requests`, `cryptography`, `ansible-core`, `django` and `numpy`. These are 265 commits
+with 44,153 versions of files. They have 305 places that look like a secret, but only 79 different
+values, most of them in tests and documentation. Django needed the longest, 19 seconds and 169 MB
+of memory for 80 commits with 6.5 million lines.
 
 ## How it works
 
@@ -100,6 +153,8 @@ Every rule asks three questions, from cheap to strict:
 | `entropy.py` | Measures how evenly a text uses its characters |
 | `engine.py` | Asks the three questions, and turns positions into lines and columns |
 | `tree.py` | Decides which files of a folder are scanned |
+| `history.py` | Lists every version of every file in a repository, and reads them |
+| `git.py` | Starts Git in a way that the repository cannot attack |
 | `ignore.py` | The patterns of `--ignore` |
 | `files.py` | Reads a file with a maximum size, and makes text out of any bytes |
 | `cli.py` | Prints the places, counts, sets the exit code |
@@ -122,6 +177,11 @@ Every rule asks three questions, from cheap to strict:
 The shapes were compared with two other scanners, secretlint 13.1.0 and detect-secrets 1.5.0.
 The keys of OpenSSL, GnuPG and OpenSSH were made for real and scanned.
 
+Two secrets are the same if everything from the secret to the end of the match is the same. The
+rule for private keys shows why this matters. It marks only the first line of a key. But SSH keys of
+one type without a passphrase start with the same 82 or more characters, so this line is always the
+same. If only the marked part counted, the second leaked key would look like a copy of the first.
+
 An own rule looks like this:
 
 ```toml
@@ -138,7 +198,7 @@ A mistake stops the program, because a rule that finds nothing looks like good n
 ```console
 $ secretsniff scan leak.env --rules typo.toml
 usage: secretsniff scan [-h] [--rules TOML] [--max-size MB] [--ignore PATTERN]
-                        [--no-gitignore] [--show-skipped]
+                        [--show-skipped] [--no-gitignore]
                         PATH
 secretsniff scan: error: argument --rules: rule 1: unknown name 'regexp'. Known here: id, description, keywords, regex, min_entropy
 ```
@@ -187,9 +247,13 @@ the mark. It removes the zero bytes wherever four or more letters in a row have 
 |---|---|
 | The output has the place and the kind of the secret, and no part of the secret | It often ends in the log of a build server, where many people can read it |
 | `Finding` does not hold the secret | What is not there cannot be printed by mistake, not even in a traceback |
+| To see that two secrets are the same, it holds an HMAC with a key that is new in every run | A plain hash of a weak password is no protection, because anybody can hash a list of passwords and compare |
 | A misspelled name, an unknown value or an empty list of rules is an error | The scan would find nothing and look clean |
 | Git makes the list of files, not a parser of our own for `.gitignore` | `.gitignore` does not work for a file that is already tracked. A parser would skip a tracked `.env`, and that is a real leak |
 | Git runs with `core.fsmonitor=false` and may not use any protocol | The settings of the scanned repository can name a program, and `git ls-files` starts it. Unpacking an archive of an attacker and scanning it would be enough |
+| `history` uses `rev-list`, `diff-tree` and `cat-file`, not `git log` | `git log -p` follows many settings of the repository, and `gpg.program` and `textconv` start a program. The three others are made for scripts and ignore them |
+| `git replace` and `.git/info/grafts` are turned off | Both can hide a secret or all older commits from Git, but not from somebody who gets the repository |
+| A shallow clone gives exit code 3 | It looks like a repository with one clean commit |
 | A warning of Git gives exit code 3 | If Git cannot open a folder, it leaves it out, prints a warning and ends with code 0 |
 | If there is a `.git` but Git does not work, the scan stops | Without a list from Git, nobody knows what `.gitignore` covers. `--no-gitignore` is a choice that the user makes |
 | No file to scan gives exit code 3 | A folder that `.gitignore` covers has an empty list. That must not look like a clean folder |
@@ -200,7 +264,7 @@ the mark. It removes the zero bytes wherever four or more letters in a row have 
 | A wrong character is replaced, and the scan goes on | One `ë` in an old encoding must not hide a token in the same file |
 | After a refused value, the search goes on at the value, not behind it | In `password: secret_key = "..."` the first value is `secret_key`. Jumping over it would jump over the real secret |
 | No boundary in front of a token | In JSON, a line break is `\n` as text. The `n` touches the token, and a rule that wants a gap there misses it |
-| Every repeat in a built-in regex has a maximum | Otherwise a text made on purpose can keep a regex busy for hours. The worst text I found needs less than a second for 1 MB |
+| Every repeat in a built-in regex has a maximum | Otherwise a text made on purpose can keep a regex busy for hours. The worst text I found needs about 3 seconds for 1 MB |
 | If two rules find the same secret, only the first counts | One leak should be one line. The precise rules come first |
 | A private key needs the first line of the key itself | `BEGIN PRIVATE KEY` alone is in every program that reads keys |
 | `--rules` replaces the built-in rules, and the summary shows how many are used | Two sets that mix would make it hard to say what was checked |
@@ -221,10 +285,18 @@ the mark. It removes the zero bytes wherever four or more letters in a row have 
 - **A finding is not a proof.** The tool never asks the service if a key works, because that
   would send the secret away. Example tokens in documentation look like real ones.
 - A leaked secret must be replaced at the service that gave it out. Deleting the line is not
-  enough, because the old version stays in the Git history.
-- **It scans the files as they are now.** A secret that was deleted is still in the Git history,
-  and a secret that was added with `git add` and then removed from the file goes into the next
-  commit. Use `git diff --cached | secretsniff scan -` for that.
+  enough, and also a new history without it does not help if somebody already has a copy.
+- `history` names only the first place of a secret. There can be copies in later commits and in
+  other files. After cleaning, run it again.
+- **Commits that no branch, tag or stash has any more are not read**, for example the old one after
+  `git commit --amend`. A push does not send them. But if they were pushed before, the server
+  may still show them.
+- `history` does not read the messages of tags, or the names of authors.
+- `history` does not see files that are not committed, and `scan` does not see a secret that was
+  added with `git add` and then removed from the file. Use
+  `git diff --cached | secretsniff scan -` for that.
+- If one object of a repository is damaged in the middle, Git stops, and the rest is not read. This
+  gives exit code 3.
 - Compressed content cannot be seen, for example `.zip`, `.docx`, `.gz` and most of a `.png`. Such
   files are only counted as `binary`.
 - In a UTF-16 file, letters that are not ASCII can make the line or column wrong. The secret is
@@ -238,6 +310,8 @@ the mark. It removes the zero bytes wherever four or more letters in a row have 
   In scripts, use `set -o pipefail`.
 - In own rules, a keyword that does not fit the regex makes the rule blind, and a regex without
   maximum can be very slow. The program cannot see either, so test an own rule with a fake secret.
+  And if the regex matches only the start of a secret, `history` takes two secrets with the same
+  start for one.
 - The `AQ.Ab` shape comes from reports of other people. I found no description by Google.
 
 ## Tests
@@ -250,9 +324,14 @@ For each way to write a secret, 200 random ones must be found, by the right rule
 place. Other tests hold more than 30 lines that look like secrets and are none, and texts that try
 to keep a regex busy.
 
-The folder tests use a real `git`. Two of them build a repository that starts a program when Git
-lists its files, and check that the trap works with plain Git and not with secretsniff.
+The tests for folders and history use a real `git`. Three of them build a repository that starts a
+program when Git reads it, and check that the trap works with plain Git and not with secretsniff.
 
-I also broke the code to see if the tests notice: the rules and the engine in 141 ways, and the
-files for folders and output in 234 ways. The tests missed 6. None of them changes what a scan
-finds on Linux.
+`history` was also compared with a slow and simple search through all files of every commit, on
+250 random repositories with 409 merges. Both found the same 632 secrets, and no commit before the
+reported one had the secret.
+
+I also broke the code to see if the tests notice: the rules, the engine and the files for folders
+and output in 375 ways, and the changes for the history in 574 ways. The tests missed 6 and 53. Five
+of the 53 were real gaps, and are closed now. The others are help texts, type hints, or changes that
+do nothing to the result on Linux.

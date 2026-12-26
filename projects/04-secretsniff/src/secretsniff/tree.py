@@ -11,19 +11,11 @@ from __future__ import annotations
 
 import os
 import stat
-import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from secretsniff.git import run_git
 from secretsniff.ignore import is_ignored
-
-# These say which repository Git works on. A Git hook sets them, and then the list would come
-# from another place than the scanned folder.
-_LOCATION_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
-
-
-class GitError(Exception):
-    """Git gave no list. The text says why."""
 
 
 @dataclass
@@ -66,37 +58,21 @@ def _is_in_repository(root: str) -> bool:
 
 def _ask_git(folder: str, listing: Listing) -> set[str]:
     # A file with a merge conflict is in the list three times, so this is a set.
-    paths = set(_run_git(folder, listing, "--cached", "--others"))
+    paths = set(_ls_files(folder, listing, "--cached", "--others"))
     # --directory: one line for a whole ignored folder, not one for each file in it.
-    ignored = _run_git(folder, listing, "--others", "--ignored", "--directory")
+    ignored = _ls_files(folder, listing, "--others", "--ignored", "--directory")
     listing.skipped += [(os.path.join(folder, path), "ignored by Git") for path in ignored]
     return paths
 
 
-def _run_git(folder: str, listing: Listing, *options: str) -> list[str]:
-    environment = {k: v for k, v in os.environ.items() if k not in _LOCATION_VARIABLES}
-    # The scanned repository has its own Git settings, and two of them can start a program:
-    # core.fsmonitor, and the address of a server for files that are missing here. So the
-    # first is off, and Git may not use any kind of connection.
-    environment["GIT_ALLOW_PROTOCOL"] = ""
-    command = ["git", "-C", folder, "-c", "core.fsmonitor=false", "ls-files", "-z"]
-    try:
-        done = subprocess.run(  # noqa: S603  a list and no shell, so a name is never a command
-            [*command, "--exclude-standard", *options],
-            env=environment,
-            capture_output=True,
-        )
-    except OSError as error:
-        raise GitError(f"cannot run git: {error.strerror}") from error
-    messages = os.fsdecode(done.stderr).splitlines()
-    if done.returncode != 0:
-        raise GitError(messages[0] if messages else f"git stopped with code {done.returncode}")
+def _ls_files(folder: str, listing: Listing, *options: str) -> list[str]:
+    output, warnings = run_git(folder, "ls-files", "-z", "--exclude-standard", *options)
     # If Git cannot open a folder, it only prints a warning and still ends with code 0.
-    for message in messages:
-        problem = (folder, f"git: {message}")
+    for warning in warnings:
+        problem = (folder, f"git: {warning}")
         if problem not in listing.problems:  # both questions to Git give the same warning
             listing.problems.append(problem)
-    return [os.fsdecode(path) for path in done.stdout.split(b"\0") if path]
+    return [os.fsdecode(path) for path in output.split(b"\0") if path]
 
 
 def _walk(folder: str, patterns: Iterable[list[str]], listing: Listing) -> list[str]:

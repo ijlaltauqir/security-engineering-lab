@@ -1,5 +1,8 @@
+import subprocess
+import sys
+
 import pytest
-from fakes import ALNUM, CASES, FAKES, generic_value, pick, seeded
+from fakes import ALNUM, BASE64, BASE64URL, CASE_IDS, CASES, FAKES, generic_value, pick, seeded
 
 from secretsniff.engine import find_secrets
 from secretsniff.rules import builtin_rules, parse_rules
@@ -106,8 +109,71 @@ def test_a_finding_does_not_hold_the_secret():
         values = {**vars(found)}
         rule = values.pop("rule")
         assert rule.id == rule_id
+        fingerprint = values.pop("fingerprint")
+        assert len(fingerprint) == 32
         assert set(values) == {"line", "column", "entropy"}
         assert all(isinstance(value, int | float) for value in values.values())
+
+
+def fingerprints(*texts, found_by=None):
+    return {
+        found.fingerprint
+        for text in texts
+        for found in find_secrets(text, found_by or builtin_rules())
+    }
+
+
+@pytest.mark.parametrize(("rule_id", "number", "fake"), CASES, ids=CASE_IDS)
+def test_the_fingerprint_belongs_to_the_secret(rule_id, number, fake):
+    (_, first, _), (before, second, after) = fake(seeded(number)), fake(seeded(number + 100))
+    # Another line and another text around it change nothing, but another secret does.
+    assert len(fingerprints(before + second + after, f"\n\n  {before}{second}{after}\nx")) == 1
+    assert len(fingerprints(before + first + after, before + second + after)) == 2
+
+
+def test_two_ssh_keys_with_the_same_first_lines_are_two_secrets():
+    # In an SSH key, the first 82 to 112 characters only say which type it is.
+    rng = seeded(6)
+    same = pick(rng, BASE64, 140)
+    keys = []
+    for _ in range(2):
+        body = same + pick(rng, BASE64, 200)
+        lines = "\n".join(body[start : start + 70] for start in range(0, len(body), 70))
+        keys.append(f"{'-' * 5}BEGIN OPENSSH PRIVATE KEY{'-' * 5}\n{lines}\n{'-' * 5}END")
+    assert len(fingerprints(*keys)) == 2
+    assert len(fingerprints(keys[0], keys[0] + " and other text")) == 1
+
+
+def test_two_long_tokens_with_the_same_start_are_two_secrets():
+    # The start of a JWT says who made it. The rule marks only the first 200 characters.
+    rng = seeded(7)
+    same = pick(rng, BASE64URL, 1000) + "1"
+    first, second = (f'token = "{same}{pick(rng, BASE64URL, 40)}"' for _ in range(2))
+    assert len(fingerprints(first, second)) == 2
+
+
+def test_nobody_else_can_calculate_the_fingerprint():
+    # With a plain hash, anybody could try a list of passwords.
+    code = (
+        "import sys\n"
+        "from secretsniff.engine import find_secrets\n"
+        "from secretsniff.rules import builtin_rules\n"
+        "print(find_secrets(sys.argv[1], builtin_rules())[0].fingerprint)"
+    )
+    text = f"redis://:{'hunter' + '2'}@192.0.2.1"
+    runs = {
+        subprocess.run(  # noqa: S603  the command is fixed
+            [sys.executable, "-c", code, text], capture_output=True, check=True
+        ).stdout
+        for _ in range(2)
+    }
+    assert len(runs) == 2
+
+
+def test_a_strange_character_in_the_secret():
+    # A file name can have a half of a character that UTF-8 cannot write.
+    demo = rules(("demo", "k", "(?P<secret>k.)", 0))
+    assert len(fingerprints("k\udcff", "k\udcfe", found_by=demo)) == 2
 
 
 def test_many_secrets_in_one_text():

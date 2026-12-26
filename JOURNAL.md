@@ -3,6 +3,45 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-26: 04 secretsniff, scan the whole Git history
+
+**Built:** `secretsniff history .` finds secrets that were deleted long ago, in every branch, tag and
+stash. It names the commit that brought each secret in, and says it only once. It also reads the
+messages of the commits. The project has 569 tests. There is no baseline file and no SARIF output
+yet, that is the next step.
+
+**Main idea:** Git does not store changes, it stores the whole content of every version. So I do not
+search in the text of `git log -p`. Git lists the commits, the oldest first, and which files each of
+them added (`list_history` in `history.py`). Then one `git cat-file` gives the content, and every
+version is scanned like a normal file. `git log -p` would be shorter, but it is made for people: it
+shows nothing for a merge, and only `Binary files differ` for a file that Git calls binary.
+
+**Security point:** "once for each secret" can hide a leak. All SSH keys without a passphrase have
+the same first line, and my rule marks only this line. So a second leaked key would look like a copy
+of the first one. Now everything up to the end of the key counts. To compare two secrets without
+storing them, `Finding` has a fingerprint. It is an HMAC and not a plain hash, because anybody can
+hash a list of weak passwords and compare. A shallow clone is dangerous too. It has only the newest
+commits and looks clean, so it gives exit code 3.
+
+**A bug found in review:** two things. To compare long tokens, I let the general rule read 2,000 more
+characters. All tests passed, but then I measured the worst text: 4.9 seconds for 1 MB, before it was
+1.6. With 1,000 characters it is 3.2. The second one was a test that tested nothing. I removed
+`--date-order` on purpose, and the test for a wrong clock still passed. It needs a second branch, or
+Git gets the order right anyway. I also compared the tool with a slow and simple search on 250 random
+repositories, and both found the same secrets.
+
+**Can you explain it?**
+1. A secret was deleted one minute after the commit. Why is it still in the repository, and why is
+   "replace the secret" the first step and not "clean the history"?
+2. Why does `history` use `rev-list`, `diff-tree` and `cat-file`, and not `git log -p`? Name one
+   secret that `git log -p` does not show, and one danger in a repository of somebody else.
+3. The fingerprint has a random key that is new in every run. What could somebody do with a plain
+   SHA-256 of a password? And why can the baseline file in the next step not use this fingerprint?
+
+**Try it yourself:** make a commit with a fake secret, then remove it with `git commit --amend`.
+`secretsniff history .` does not find it, but `git reflog` still knows the old commit. `git rev-list`
+has an option for that. Add it to the program, as an own option. Write the test first.
+
 ## 2026-12-26: 04 secretsniff, scan a whole folder
 
 **Built:** `secretsniff scan .` scans a folder. In a Git repository it leaves out what `.gitignore`

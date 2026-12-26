@@ -16,8 +16,12 @@ def read_limited(stream: BinaryIO, limit: int) -> bytes:
     """Read everything, but at most ``limit`` bytes. More is an error, never a shorter text."""
     content = stream.read(limit + 1)
     if len(content) > limit:
-        raise OSError(errno.EFBIG, f"more than {limit:,} bytes, see --max-size")
+        raise too_large(limit)
     return content
+
+
+def too_large(limit: int) -> OSError:
+    return OSError(errno.EFBIG, f"more than {limit:,} bytes, see --max-size")
 
 
 def read_listed(path: str, limit: int) -> bytes:
