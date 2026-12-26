@@ -39,7 +39,7 @@ Teaches: DevSecOps, entropy, precision against recall.
 - [x] Scan working tree with binary, size and ignore handling. Findings always redact the secret.
 - [x] Scan full Git history, reporting the commit that introduced each secret, once per secret.
 - [x] Baseline file, inline allow comment, SARIF output, exit codes.
-- [ ] Pre-commit hook, a workflow that scans this repo, precision and recall measured on a labelled sample. Finish README.
+- [x] Pre-commit hook, a workflow that scans this repo, precision and recall measured on a labelled sample. Finish README.
 
 ## 05 vaultlite (Medium)
 

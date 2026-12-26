@@ -103,6 +103,8 @@ min_entropy = 2.8
 # The + after {12,200} is on purpose: never give a character back. Otherwise the call
 # get_password2() would be reported as "get_password". The last line is for values with more
 # than 200 characters, because two long tokens often have the same start.
+# A value with \u30d1 or \u00f6 in it is text in another language, such as the word for password
+# in a translated program. But \u0026 is only a &, and some programs write it in every JSON file.
 [[rules]]
 id = "generic-secret"
 description = "Password, token or key with a random value"
@@ -115,6 +117,7 @@ regex = '''(?x)
 s? (?:[A-Z0-9_.-][\w.-]{0,30})?
 [ \t"'`]{0,5} [:=] [ \t"'`:=>]{0,5}
 (?![$%/.]) (?=[^\s"'`(){}\[\]<>:;,]{0,199}[0-9])
+(?![^\s"'`(){}\[\]<>:;,]{0,199}\\u(?!00[0-7])[0-9A-Fa-f]{4})
 (?P<secret>[^\s"'`(){}\[\]<>:;,]{12,200}+) (?![(\[{:])
 [^\s"'`(){}\[\]<>:;,]{0,1000}'''
 min_entropy = 3.0

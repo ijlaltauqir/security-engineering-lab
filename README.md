@@ -10,8 +10,8 @@ and small enough to read in one sitting.
 | 01 | [passaudit](projects/01-passaudit) | Audits password strength and checks breaches privately | Easy | Done |
 | 02 | [filewatch](projects/02-filewatch) | Detects changed files with a signed baseline | Easy | Done |
 | 03 | [loghunter](projects/03-loghunter) | Finds brute-force attacks in SSH logs, mapped to MITRE ATT&CK | Easy | Done |
-| 04 | [secretsniff](projects/04-secretsniff) | Finds leaked secrets in Git history, with SARIF output | Medium | In progress |
-| 05 | vaultlite | Encrypted password vault using Argon2id and AES-GCM | Medium | Planned |
+| 04 | [secretsniff](projects/04-secretsniff) | Finds leaked secrets in Git history and stops them before a commit | Medium | Done |
+| 05 | vaultlite | Encrypted password vault using Argon2id and AES-GCM | Medium | Next |
 | 06 | netsentry | Detects scans, ARP spoofing and DNS tunnelling in packet captures | Medium | Planned |
 | 07 | honeytrap | SSH and HTTP honeypot with an attack dashboard | Hard | Planned |
 | 08 | peek | Static malware triage for PE and ELF files | Hard | Planned |
@@ -28,7 +28,8 @@ and small enough to read in one sitting.
 ./scripts/check.sh 01-passaudit   # one project
 ```
 
-This runs the linter (including security rules) and the tests. CI runs the same script.
+This runs the linter (including security rules) and the tests. CI runs the same script. A second
+workflow scans every commit of this repository with [secretsniff](projects/04-secretsniff).
 
 ## Use
 

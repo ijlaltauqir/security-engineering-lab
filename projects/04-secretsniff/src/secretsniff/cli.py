@@ -15,7 +15,7 @@ from secretsniff import __version__
 from secretsniff.baseline import Baseline, BaselineError, load_baseline, new_baseline
 from secretsniff.files import read_limited, read_listed
 from secretsniff.git import GitError
-from secretsniff.history import list_history, read_object, start_reader
+from secretsniff.history import list_history, list_staged, read_object, start_reader
 from secretsniff.ignore import BadPattern, parse_pattern
 from secretsniff.report import EXIT_INCOMPLETE, Report
 from secretsniff.rules import Rule, RuleError, builtin_rules, load_rules
@@ -61,6 +61,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_scan_options(history)
     add_folder_options(history)
+    staged = commands.add_parser(
+        "staged",
+        help="report every secret in the next commit, for a pre-commit hook",
+        description="Reads the files as 'git add' stored them, and only the ones that the next "
+        "commit changes. Prints the place and the kind of every secret, but never the secret.",
+        allow_abbrev=False,
+    )
+    # Git knows the repository, so there is no path. A list of only these files as the new
+    # baseline would lose everything else in it, so there is no --write-baseline.
+    staged.set_defaults(path=".", write_baseline=None)
+    add_scan_options(staged)
+    add_folder_options(staged, write_baseline=False)
     return parser
 
 
@@ -92,7 +104,7 @@ def add_scan_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def add_folder_options(parser: argparse._ActionsContainer) -> None:
+def add_folder_options(parser: argparse._ActionsContainer, write_baseline: bool = True) -> None:
     parser.add_argument(
         "--ignore",
         type=parse_ignore,
@@ -111,12 +123,13 @@ def add_folder_options(parser: argparse._ActionsContainer) -> None:
         metavar="JSON",
         help="do not report the known secrets in this file",
     )
-    baseline.add_argument(
-        "--write-baseline",
-        type=parse_new_baseline,
-        metavar="JSON",
-        help="report every secret, and write them to this file as known secrets",
-    )
+    if write_baseline:
+        baseline.add_argument(
+            "--write-baseline",
+            type=parse_new_baseline,
+            metavar="JSON",
+            help="report every secret, and write them to this file as known secrets",
+        )
 
 
 def parse_rules_file(path: str) -> list[Rule]:
@@ -156,9 +169,9 @@ def parse_size(text: str) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    is_history = args.command == "history"
+    is_scan = args.command == "scan"
     is_folder = os.path.isdir(args.path)
-    if not is_folder and not is_history:
+    if is_scan and not is_folder:
         for name in ("ignore", "no_gitignore", "show_skipped", "baseline", "write_baseline"):
             if getattr(args, name):
                 parser.error(f"--{name.replace('_', '-')} needs a folder")
@@ -167,16 +180,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     report = Report(
         args.rules or builtin_rules(),
-        root=args.path if is_folder and not is_history else ".",
-        once=is_history,
+        root=args.path if is_scan and is_folder else ".",
+        once=args.command == "history",
         baseline=args.baseline,
         new_baseline=args.write_baseline,
         comments=not args.no_allow,
         sarif=args.format == "sarif",
     )
     try:
-        if is_history:
-            scan_history(args, report)
+        if not is_scan:
+            scan_versions(args, report)
         elif is_folder:
             scan_folder(args, report)
         else:
@@ -226,19 +239,21 @@ def scan_folder(args: argparse.Namespace, report: Report) -> None:
         report.problem(args.path, "there is no file to scan")
 
 
-def scan_history(args: argparse.Namespace, report: Report) -> None:
+def scan_versions(args: argparse.Namespace, report: Report) -> None:
+    """Scan every version of every file in the history, or in the next commit."""
+    is_staged = args.command == "staged"
     try:
-        history = list_history(args.path, args.ignore)
+        history = list_staged(args.ignore) if is_staged else list_history(args.path, args.ignore)
         for reason in history.problems:
             report.problem(args.path, reason)
-        with start_reader(args.path) as reader:
+        with start_reader(None if is_staged else args.path) as reader:
             for version in history.versions:
                 commit = version.commit[:12]  # enough for Git to find it
                 try:
                     content = read_object(reader, version.object_id, args.max_size)
                 except OSError as error:
-                    place = commit if version.path is None else f"{commit}:{version.path}"
-                    report.problem(place, error.strerror)
+                    place = [part for part in (commit, version.path) if part]
+                    report.problem(":".join(place), error.strerror)
                     continue
                 if version.path is None:
                     report.scan_message(commit, content)
@@ -248,7 +263,8 @@ def scan_history(args: argparse.Namespace, report: Report) -> None:
         report.problem(args.path, str(error))
         return
     report.skipped(list(history.skipped.items()), args.show_skipped)
-    if not report.count["files"]:
+    # A commit that only deletes files is normal, and must not be stopped.
+    if not report.count["files"] and not is_staged:
         report.problem(args.path, "there is no file to scan")
 
 

@@ -1,10 +1,7 @@
 # secretsniff
 
-Finds leaked passwords, tokens and private keys in a folder and in the whole Git history, and
-never prints them.
-
-**In progress.** A pre-commit hook and a workflow that scans this repository are the next step in
-the [roadmap](../../ROADMAP.md).
+Finds leaked passwords, tokens and private keys in a folder, in the whole Git history and in the
+next commit, and never prints them.
 
 Deleting a secret does not remove it from Git. This repository looks clean, but it is not:
 
@@ -48,13 +45,121 @@ secretsniff: not scanned: link 1
 secretsniff: files 5, binary 1, lines 7, rules 10, secrets 3
 ```
 
-It also works on the changes that you are going to commit:
+## Stop a secret before the commit
+
+After a push, a secret must be replaced. Before the commit, it is enough to delete a line. `staged`
+scans the next commit, and [`hooks/pre-commit`](hooks/pre-commit) runs it every time:
 
 ```console
-$ git diff --cached | secretsniff scan -
-<stdin>:8:14: Password, token or key with a random value (generic-secret), entropy 3.3
-secretsniff: files 1, binary 0, lines 8, rules 10, secrets 1
+$ cp ~/security-engineering-lab/projects/04-secretsniff/hooks/pre-commit .git/hooks/
+$ echo "TOKEN = 'ghp_$(openssl rand -hex 18)'" >> config.py
+$ git commit -qam 'add the bot'
+config.py:2:10: GitHub token (github-token), entropy 4.0
+secretsniff: files 1, binary 0, lines 2, rules 10, secrets 1
+Nothing was committed: secretsniff found a secret, or it failed.
+$ sed -i '/TOKEN/d' config.py && echo 'import os; TOKEN = os.environ["BOT_TOKEN"]' >> config.py
+$ git commit -qam 'add the bot'
+secretsniff: files 1, binary 0, lines 2, rules 10, secrets 0
 ```
+
+It reads the files as `git add` stored them, because the files in the folder can be different by
+now. Every file that the commit changes is read as a whole, so an old secret in it is reported too.
+Write `--baseline` into the hook if the project has [known secrets](#known-and-allowed-secrets).
+The hook needs `secretsniff` in the `PATH`. If it is not there, nothing can be committed.
+
+## Scan every push
+
+Everybody can turn off a hook on the own computer. So [a workflow](../../.github/workflows/secrets.yml)
+scans all commits of this repository again, after every push and for every pull request. The
+important part:
+
+```yaml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # all commits. Without this, the scan stops with exit code 3
+          persist-credentials: false
+      - run: pip install ./projects/04-secretsniff
+      - run: secretsniff history .
+```
+
+It may only read the code (`contents: read`), and it has no secret of its own.
+
+## How good is it?
+
+**Precision:** how many of the alarms are right? **Recall:** how many of the secrets are found?
+
+First I scanned 50 public packages, to see what goes wrong. 9,875 of 16,839 alarms were one mistake:
+in JSON, the Japanese word for password is `\u30d1\u30b9\u30ef\u30fc\u30c9`, and in a translated
+program it comes after `"password":`. I repaired this, and then the rules stayed as they are.
+
+Only then I measured, on 80 other packages that I chose before I looked into any of them: 45 for
+Python, 20 from npm and 15 for Rust, with 47,967 files and 17.5 million lines. secretsniff gave 1,266
+alarms, with 554 different values. I took 251 of them at random, at most 10 for each package, and
+read every one. "Right" is a value that opens something, also if it is only for a test. A name, a
+hash, an ID or a public key is wrong.
+
+| Rule | Alarms checked | Precision |
+|---|---|---|
+| `private-key` | 64 | 97% |
+| `url-password` | 45 | 89% |
+| `generic-secret` | 129 | 38% |
+| `aws-access-key-id` | 12 | 8% |
+| `github-token` | 1 | 1 of 1 |
+| **All** | **251** | **61%** |
+
+The general rule often reports a name in a program that has a digit, such as `config.password2`. And
+an AWS key ID is no secret alone. Most of the 12 are from recorded uploads, where it is public.
+
+For the recall I needed secrets that somebody else found. So detect-secrets 1.5.0 and secretlint
+15.3.0 scanned the same packages, and I read 610 of their alarms in the same way. Half of them were
+secrets:
+
+| Secrets that the others found | Checked | Also found by secretsniff |
+|---|---|---|
+| Made by a machine, with a known shape or a name such as `token` | 76 | 89% |
+| Made by a person, such as `hunter2` or `secret` | 217 | 10% |
+| Reported only because they look random | 12 | 1 of 12 |
+
+So it is a tool for keys and tokens, and not for weak passwords. What no tool found is not in the
+table, so the real recall is lower. Five of the eight missed keys are JSON Web Tokens without a name
+such as `token` in front of them.
+
+### Why not find `hunter2` too?
+
+[`tests/sample.toml`](tests/sample.toml) has 71 lines with a label. The shapes are from the packages
+above, and the values are made at run time. So everybody can measure a change of a rule:
+
+```console
+$ python tests/measure.py
+secret  group                                         lines  reported
+yes     a kind of key that has a rule of its own          9      100%
+yes     a random value after a name such as password     10       70%
+yes     a random value without such a name                6        0%
+yes     a password that a person made                    10       10%
+no      a name in a program                              10       30%
+no      a hash, an ID or a public key                    10       45%
+no      help, a placeholder or a translation             10       10%
+no      a number or a setting                             6       14%
+precision 64%, recall 49%
+```
+
+With this I tried other versions of the general rule. The last column is the 80 packages again:
+
+| General rule | Precision, sample | Recall, sample | Alarms in 80 packages |
+|---|---|---|---|
+| **As it is: 12 characters, a digit, entropy 3.0** | **64%** | **49%** | **1,266** |
+| Entropy 3.5 | 68% | 48% | 1,126 |
+| 8 characters, entropy 2.5 | 67% | 57% | 1,404 |
+| No digit needed | 59% | 49% | 5,860 |
+| 6 characters, no digit, entropy 2 | 65% | 69% | 22,465 |
+
+In the sample, the last one looks like the best rule. In real code it gives 18 times more alarms,
+and nobody reads 22,465 alarms. The reason is the mix: half of the lines in the sample have a secret,
+but in real code it is about one line in 10,000. So the sample can show that a change is bad. That
+a change is good, only real code can show.
+
+The rules were not changed after this measurement. If I repair them until these 80 packages look
+good, the numbers say nothing about the next package.
 
 ## Known and allowed secrets
 
@@ -154,17 +259,18 @@ pip install -e ".[dev]"
 
 secretsniff history .                            # all commits of a Git repository
 secretsniff scan .                               # a folder and everything in it
+secretsniff staged                               # the next commit, for the hook
 secretsniff scan config.py                       # one file
 git show HEAD~3:config.py | secretsniff scan -   # an old version of a file
 ```
 
 | Option | Meaning |
 |---|---|
-| `--ignore PATTERN` | Do not scan these files. `docs/*.html` starts at the scanned folder, or for `history` at the top of the repository. `**/*.svg` works at any depth, `docs` covers a whole folder. Can be repeated |
+| `--ignore PATTERN` | Do not scan these files. `docs/*.html` starts at the scanned folder, or for `history` and `staged` at the top of the repository. `**/*.svg` works at any depth, `docs` covers a whole folder. Can be repeated |
 | `--no-gitignore` | Only for `scan`: do not ask Git for the list of files, and also scan what `.gitignore` covers |
 | `--show-skipped` | Name every file that was not scanned, with the reason |
-| `--baseline JSON` | Do not report the known secrets in this file. Only for a folder or `history` |
-| `--write-baseline JSON` | Report every secret, and write them to this file as known. Not together with `--baseline` |
+| `--baseline JSON` | Do not report the known secrets in this file. For a folder, `history` and `staged` |
+| `--write-baseline JSON` | Report every secret, and write them to this file as known. Not together with `--baseline`, and not for `staged` |
 | `--no-allow` | Also report secrets with a `secretsniff:allow` comment. Use it for code of somebody else |
 | `--format sarif` | Print the result as SARIF, not as text |
 | `--max-size MB` | The largest file, 10 MB if not set |
@@ -177,7 +283,7 @@ Secrets go to standard output, and the summary goes to standard error.
 | 0 | No secret found, or all of them are known or allowed |
 | 1 | At least one new secret found |
 | 2 | Usage error, or a mistake in the rules or in the baseline |
-| 3 | A file was not read or was too large, Git had a problem, a part of the history is missing, there was no file to scan, or the result or the baseline could not be written |
+| 3 | A file was not read or was too large, Git had a problem, a part of the history is missing, there was no file to scan (but not for `staged`, because a commit can only delete files), or the result or the baseline could not be written |
 
 Code 3 wins over code 1, because there can be more secrets than the ones on the list.
 `--write-baseline` does not change the code. If it did, a build with this option would always pass.
@@ -245,7 +351,7 @@ Every rule asks three questions, from cheap to strict:
 | `engine.py` | Asks the three questions, looks for the comment, and turns positions into lines and columns |
 | `baseline.py` | Reads and writes the list of known secrets |
 | `tree.py` | Decides which files of a folder are scanned |
-| `history.py` | Lists every version of every file in a repository, and reads them |
+| `history.py` | Lists every version of every file in a repository, or in the next commit, and reads them |
 | `git.py` | Starts Git in a way that the repository cannot attack |
 | `ignore.py` | The patterns of `--ignore` |
 | `files.py` | Reads a file with a maximum size, and makes text out of any bytes |
@@ -253,6 +359,8 @@ Every rule asks three questions, from cheap to strict:
 | `report.py` | Decides if a finding is new, known or allowed, prints it, counts, and sets the exit code |
 | `sarif.py` | Writes the result as SARIF |
 | `cli.py` | The options, and the way from a folder or a repository to the report |
+| `hooks/pre-commit` | Starts `staged` before every commit |
+| `tests/sample.toml`, `tests/measure.py` | Lines with a label, and the program that counts |
 
 ## Rules
 
@@ -356,6 +464,11 @@ the mark. It removes the zero bytes wherever four or more letters in a row have 
 | Paths in SARIF are escaped as in a web address | A file with the name `javascript:alert(1)` must stay a file name |
 | A misspelled name, an unknown value or an empty list of rules is an error | The scan would find nothing and look clean |
 | Git makes the list of files, not a parser of our own for `.gitignore` | `.gitignore` does not work for a file that is already tracked. A parser would skip a tracked `.env`, and that is a real leak |
+| `staged` keeps `GIT_INDEX_FILE` and `GIT_DIR`, and `scan` and `history` remove them | For `git commit -a`, Git makes a second list of staged files, and only this variable says where it is. The first list looks clean. But a scan of another folder must not read the list of this one |
+| `staged` reads the stored content, not `git diff --cached` | The repository can say in `.gitattributes` that a file is binary. Then `git diff` shows nothing of it. And its settings can start a program |
+| The hook stops the commit for every exit code other than 0, also if `secretsniff` is missing | A hook that says nothing if it is broken looks the same as a clean commit |
+| The hook is a copy in `.git/hooks`, not a path to a folder in the repository | With `core.hooksPath` on such a folder, a branch of somebody else could change the program that Git starts here |
+| The workflow has no secret, may only read, and names its actions by commit | A pull request can change every file that it runs. So there must be nothing to steal |
 | Git runs with `core.fsmonitor=false` and may not use any protocol | The settings of the scanned repository can name a program, and `git ls-files` starts it. Unpacking an archive of an attacker and scanning it would be enough |
 | `history` uses `rev-list`, `diff-tree` and `cat-file`, not `git log` | `git log -p` follows many settings of the repository, and `gpg.program` and `textconv` start a program. The three others are made for scripts and ignore them |
 | `git replace` and `.git/info/grafts` are turned off | Both can hide a secret or all older commits from Git, but not from somebody who gets the repository |
@@ -378,6 +491,17 @@ the mark. It removes the zero bytes wherever four or more letters in a row have 
 
 ## Limits
 
+- **4 of 10 alarms are wrong in real code**, and 9 of 10 passwords that a person made are not found.
+  See [How good is it?](#how-good-is-it)
+- I put the labels on all values alone. Another person would decide some of them differently, for
+  example for a password such as `secret` in a test.
+- **The hook helps against accidents only.** `git commit --no-verify` skips it, Git does not start it
+  for `git merge` and `git cherry-pick`, and a new clone does not have it. It also does not see the
+  message of the commit. The workflow finds all of these, but after the push.
+- A pull request can change the rules, the comments and the workflow that check it. So look at these
+  files in a review.
+- For a file in Git LFS, Git itself has only a short text with a hash. `history` and `staged` do not
+  see the real content, but `scan` does.
 - **It finds accidents, not tricks.** Who wants to hide a secret can split it, reverse it or
   write it in base64, and no rule will see it.
 - **"No secret found" means that no rule matched.** There are ten rules, and
@@ -444,12 +568,16 @@ For each way to write a secret, 200 random ones must be found, by the right rule
 place. Other tests hold more than 30 lines that look like secrets and are none, and texts that try
 to keep a regex busy.
 
-The tests for folders and history use a real `git`. Three of them build a repository that starts a
+The tests for folders and history use a real `git`. Four of them build a repository that starts a
 program when Git reads it, and check that the trap works with plain Git and not with secretsniff.
 
 `history` was also compared with a slow and simple search through all files of every commit, on
 250 random repositories with 409 merges. Both found the same 632 secrets, and no commit before the
 reported one had the secret.
+
+`staged` was compared with a simple search too, on 600 random commits. Both found the same 923 secrets.
+The tests of the hook make real commits, with `git commit -a`, `git commit FILE`, `--amend`, from a
+subfolder, from a second working tree, and without an installed `secretsniff`.
 
 The baseline was compared with a simple set of file and secret, on 300 random projects with 828 new
 secrets. `scan` reported exactly these, and a baseline from `history` also worked for `scan`. The
@@ -459,4 +587,5 @@ I also broke the code to see if the tests notice: the rules, the engine and the 
 and output in 375 ways, and the changes for the history in 574 ways. The tests missed 6 and 53. Five
 of the 53 were real gaps, and are closed now. The others are help texts, type hints, or changes that
 do nothing to the result on Linux. For the baseline, the comments and SARIF it was 807 ways, and the
-tests missed 42. Two of them were real gaps, and are closed now.
+tests missed 42. For `staged` and the measurement it was 490 ways, and the tests missed 93. In each of
+these two rounds, two were real gaps, and are closed now.

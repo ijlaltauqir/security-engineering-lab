@@ -3,6 +3,46 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-26: 04 secretsniff, a hook, a workflow, and how good it is
+
+**Built:** `secretsniff staged` scans the next commit, and `hooks/pre-commit` runs it and stops a
+commit with a secret in it. A workflow scans all commits of this repository after every push. And now
+there are numbers. In 80 public packages, 61% of the alarms are right. From the keys that two other
+scanners found, it finds 89%, but only 10% of the passwords that a person made. The project has 859
+tests, and it is done. The next project is vaultlite.
+
+**Main idea:** a small sample can lie. `tests/sample.toml` has 71 lines with a label, and
+`tests/measure.py` counts. I tried a rule that also finds short passwords such as `hunter2`. In the
+sample it is better in both numbers: recall 69% and not 49%, precision 65% and not 64%. But in the 80
+packages it gives 22,465 alarms and not 1,266. In the sample, half of the lines have a secret. In real
+code it is about one line in 10,000, so even a rule that is seldom wrong gives mostly wrong alarms.
+
+**Security point:** `git commit -a` puts the files on a second list, and only the variable
+`GIT_INDEX_FILE` says where it is. My own `git.py` removed this variable, because a scan of another
+folder must not see it. With this code, the hook would look at the first list, find nothing, and the
+secret would go through. So `staged` gives no folder to Git, and then the variables stay
+(`git_environment`). And a hook is only a help: `--no-verify` skips it, and `git merge` does not
+start it. That is why the workflow does the same again.
+
+**A bug found in review:** I first scanned 50 other packages. 9,875 of 16,839 alarms were one
+mistake: in JSON, the Japanese word for password is `\u30d1\u30b9...`, it has digits, and it comes
+after `"password":`. My tests did not know this case, because I did not know it. I also broke the code
+in 490 ways. The tests missed two real things. One was that `staged` could compare with the last
+commit of another repository.
+
+**Can you explain it?**
+1. What is the difference between precision and recall? Which one is bad if every developer starts to
+   use `--no-verify`, and which one is bad if a key gets into the repository?
+2. After the measurement, I did not repair the rules, although I know now what they miss. Why? What
+   do I need before I can repair them and measure again?
+3. The staged file is clean, but the file in the folder has a secret. What does the hook do, and why
+   is this right? And what does it do the other way around?
+
+**Try it yourself:** five of the eight missed keys are JSON Web Tokens. They start with `eyJ` and have
+two dots. Write a rule for them in a copy of `rules.toml`, and compare with
+`python tests/measure.py mine.toml`. Then scan a big project of somebody else with it. Is it still
+good there?
+
 ## 2026-12-26: 04 secretsniff, known secrets, allowed secrets and SARIF
 
 **Built:** an old project always has some findings, such as example keys. Now

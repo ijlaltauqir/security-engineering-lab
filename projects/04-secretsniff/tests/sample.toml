@@ -1,0 +1,127 @@
+# Lines with a label: is there a secret in them or not? measure.py counts what secretsniff says.
+#
+# The shapes come from public packages, see "How good is it?" in the README. The values are made
+# when the program runs: {alnum 20} means 20 random letters and digits. So this file has no line
+# that looks like a real secret.
+#
+# Do not change a rule until all lines here are right, and then call it 100%. The lines are only
+# examples for what the tool will see. A rule that knows them by heart is not a better rule.
+
+[[groups]]
+name = "a kind of key that has a rule of its own"
+secret = true
+lines = [
+  'AWS_ACCESS_KEY_ID=AKIA{upper 16}',
+  '"SecretAccessKey": "{base64 40}",',
+  'git clone https://ghp_{alnum 36}@github.com/example/example.git',
+  'curl --header "PRIVATE-TOKEN: glpat-{base64url 20}" https://gitlab.example.com/api/v4/projects',
+  'app = App(token="xoxb-{digit 12}-{digit 12}-{alnum 24}")',
+  'stripe.api_key = "sk_live_{alnum 24}"',
+  '<script src="https://maps.example.com/api/js?key=AIza{base64url 35}"></script>',
+  "-----BEGIN PRIVATE KEY-----\n{base64 64}\n{base64 64}",
+  'DATABASE_URL=postgres://app:{alnum 16}@db.example.com/app',
+]
+
+[[groups]]
+name = "a random value after a name such as password"
+secret = true
+lines = [
+  'DB_PASSWORD={hex 32}',
+  '"clientSecret": "{alnum 40}",',
+  '    api_key: {hex 8}-{hex 4}-{hex 4}-{hex 4}-{hex 12}',
+  "SECRET_KEY = '{hex 64}'",
+  '//registry.example.com/:_authToken=npm_{alnum 36}',
+  'x-api-key: {alnum 32}',
+  'let token = "eyJ{base64url 33}.eyJ{base64url 77}.{base64url 43}";',
+  'ENV ACCESS_TOKEN {alnum 32}',
+  'mysql --user=app --password {alnum 16}',
+  '"Password": "{alnum 5}]{alnum 3}[{alnum 4}",',
+]
+
+[[groups]]
+name = "a random value without such a name"
+secret = true
+lines = [
+  'Authorization: Bearer eyJ{base64url 33}.eyJ{base64url 77}.{base64url 43}',
+  'https://api.example.com/file/bot{digit 9}:{base64url 35}/document/file_3',
+  'https://hooks.example.com/services/T{upper 8}/B{upper 10}/{alnum 24}',
+  'client = Client("sk-proj-{alnum 48}")',
+  'DefaultEndpointsProtocol=https;AccountName=example;AccountKey={base64 86}==',
+  '{"kty": "oct", "alg": "HS256", "k": "{base64url 86}"}',
+]
+
+[[groups]]
+name = "a password that a person made"
+secret = true
+lines = [
+  'password = "hunter2"',
+  'DB_PASSWORD=secret',
+  'password: "Summer{digit 4}!"',
+  'password="correct horse battery staple",',
+  '"password": "P@ssw0rd",',
+  "SECRET_KEY = 'development key'",
+  'root_password: MyDogBella{digit 4}',
+  'POSTGRES_PASSWORD: admin{digit 3}',
+  'redis://:foobared@127.0.0.1:6379',
+  'amqp://guest:guest@localhost:5672',
+]
+
+[[groups]]
+name = "a name in a program"
+secret = false
+lines = [
+  'this.password{digit 1} = connection.config.password{digit 1};',
+  'export type AccountToken = Example.V{digit 1}.Core.AccountToken;',
+  '"refresh_token": self._oauth{digit 1}_refresh_token,',
+  'self.access_token = response.access_token',
+  'password = os.environ["DB_PASSWORD_{digit 1}"]',
+  'token = create_token_v{digit 1}(user, settings)',
+  'password: ${{ secrets.DB_PASSWORD_{digit 1} }}',
+  'password = "%(db_password_{digit 1})s"',
+  'if password != confirm_password:',
+  'password_file: /run/secrets/db_password_{digit 1}',
+]
+
+[[groups]]
+name = "a hash, an ID or a public key"
+secret = false
+lines = [
+  '"ClientRequestToken": "{hex 8}-{hex 4}-{hex 4}-{hex 4}-{hex 12}",',
+  '"nextToken": "{base64 40}",',
+  'Version=2.0.0.0, Culture=neutral, PublicKeyToken={hex 16}',
+  '{"name": "X-Amz-Credential", "value": "ASIA{upper 16}/20260101/us-east-1/s3/aws4_request"}',
+  'arn:aws:secretsmanager:us-east-1:123456789012:secret:MySecret-{alnum 6}',
+  'password_hash = "$2b$12${base64 53}"',
+  '"integrity": "sha512-{base64 86}=="',
+  'rev: {hex 40}',
+  'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{base64 43} me@example.com',
+  "-----BEGIN CERTIFICATE-----\n{base64 64}\n{base64 64}",
+]
+
+[[groups]]
+name = "help, a placeholder or a translation"
+secret = false
+lines = [
+  'API_KEY=your-api-key-goes-here',
+  'password = "changeme"',
+  'token = "xxxxxxxxxxxxxxxxxxxxxxxx"',
+  'export TOKEN=<token from step {digit 1}>',
+  'secret: "{{ vault_secret_{digit 1} }}"',
+  'postgres://user:password@host:5432/database',
+  'dialecto://usuario:contraseña@host/base_de_datos',  # secretsniff:allow url-password, only help
+  '"password": "Contrase\u00f1a"',
+  'if line == "-----BEGIN PRIVATE KEY-----":',
+  'The token is valid for 3600 seconds. Then ask for a new token.',
+]
+
+[[groups]]
+name = "a number or a setting"
+secret = false
+lines = [
+  '"input_cost_per_token": {digit 1}.{digit 9}e-07,',
+  'max_tokens: 32768',
+  'tokenizer = "bert-base-uncased"',
+  'token_type = "Bearer"',
+  'password_min_length = 12',
+  'token_url = "https://example.com/oauth{digit 1}/token"',
+]

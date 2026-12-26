@@ -107,6 +107,9 @@ def test_every_name_of_a_general_secret(name):
         "token_url = https://example.com/oauth2/token1234",
         "token = my_module_2name::new",
         "The password is in the file 1234567890abc",
+        r'"password": "\u30d1\u30b9\u30ef\u30fc\u30c9"',  # "password" in Japanese
+        r'"password": "Contrase\u00f1a"',
+        r'"password": "Contrase\u00F1a1234567"',
         "password = 'hunter2'",  # too short, see Limits in the README
         "password = '" + "1234" * 5 + "'",  # 2 bits
         "github_token = 'ghp_" + "x" * 36 + "'",
@@ -132,6 +135,19 @@ def test_every_name_of_a_general_secret(name):
 )
 def test_no_secret(line):
     assert found_ids(line + "\n") == []
+
+
+@pytest.mark.parametrize(
+    "part", [r"\u0026", r"\u003d\u003d", r"\u007e", r"\users", r"\u30d", r"\\"]
+)
+def test_a_password_with_another_backslash_is_still_a_password(part):
+    # Go writes & as \u0026 in JSON, and a library of Google writes = as \u003d.
+    assert found_ids(f'"password": "{generic_value(seeded(1), 12)}{part}"') == ["generic-secret"]
+
+
+def test_an_escape_in_another_value_does_not_matter():
+    value = generic_value(seeded(1))
+    assert found_ids(rf'{{"token": "{value}", "name": "J\u00f6rg"}}') == ["generic-secret"]
 
 
 def test_a_value_on_the_next_line_belongs_to_another_name():
@@ -230,4 +246,4 @@ def test_this_project_has_no_secret_in_its_files():
     assert len(paths) > 10
     for path in paths:
         findings = find_secrets(path.read_text(encoding="utf-8"), RULES)
-        assert [(path.name, found.line, found.rule.id) for found in findings] == []
+        assert [(path.name, f.line, f.rule.id) for f in findings if not f.allowed] == []
