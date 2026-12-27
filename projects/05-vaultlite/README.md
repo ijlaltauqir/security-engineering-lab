@@ -2,8 +2,8 @@
 
 An encrypted password vault for the terminal, with Argon2id and AES-256-GCM.
 
-**In progress.** A command to change the master password, a backup and a warning for weak entries
-are the next steps in the [roadmap](../../ROADMAP.md).
+**In progress.** A warning for weak entries and a threat model are the next step in the
+[roadmap](../../ROADMAP.md).
 
 ```console
 $ vaultlite create my.vault
@@ -71,6 +71,10 @@ usually has a hole that its author does not see, so it comes from
 | `list VAULT` | Show the names of all entries |
 | `delete VAULT NAME` | Delete an entry |
 | `generate` | Print a random password and store nothing |
+| `change-master VAULT` | Choose another master password |
+| `upgrade VAULT` | Make every guess more expensive. `--memory` in MiB, `--passes` |
+| `backup VAULT BACKUP` | Check the vault and copy it to a new file |
+| `restore BACKUP VAULT` | Check a backup and make it a vault again |
 
 **Copy a password** without showing it. The question goes to the terminal and only the password goes
 into the pipe, without a line break at the end. In a website, a line break would press Enter.
@@ -118,6 +122,78 @@ such as MD5? I calculated this with 100 billion guesses per second, like in
 | 12, the minimum | 2<sup>72</sup> | 850 years |
 | **20, the default** | **2<sup>121</sup>** | **more than 10<sup>17</sup> years** |
 
+## Backup and restore
+
+```console
+$ vaultlite backup my.vault usb/backup.vault
+Master password: 
+The backup is done. Entries: 2. It will always open with the master password of today, also after you change the one of the vault.
+$ vaultlite list my.vault
+Master password: 
+vaultlite: the password is right, but the file was changed or damaged
+$ mv my.vault damaged.vault
+$ vaultlite restore usb/backup.vault my.vault
+Master password of the backup: 
+The vault is back. Entries: 2
+```
+
+A backup has exactly the same bytes as the vault. So it is encrypted, and every command works with it,
+for example `vaultlite list usb/backup.vault`. Then why not `cp`? It also copies a damaged vault, maybe
+over the last good backup, and nobody sees it until the day when it is needed. `backup` opens the vault
+first. A damaged file or a wrong master password is an error now, and not on that day.
+
+Both commands are the same function in two directions, and they never replace a file. A restore over
+the vault would delete every entry that is newer than the backup:
+
+```console
+$ vaultlite restore usb/backup.vault my.vault
+vaultlite: the name 'my.vault' is taken. Nothing is ever replaced, so rename it first
+```
+
+## Change the master password
+
+```console
+$ vaultlite change-master my.vault
+Master password: 
+New master password: 
+New master password again: 
+Changed the master password. Backups and other copies still open with the old one. If somebody else may know it, change the passwords in the vault too.
+$ vaultlite list my.vault
+Master password: 
+vaultlite: wrong password, or the header of the file was changed
+$ vaultlite list usb/backup.vault
+Master password: 
+bank
+mail
+```
+
+The second and the third command got the old password. On a website, a new password stops the old one
+everywhere, because there is only one server that decides. Here, every copy of the file decides for
+itself. If somebody has a copy and the old password, no command on this computer can change that. Only
+new passwords on the websites help. After the change, make a new backup and delete the old ones.
+
+The change is one save, like all others, so a crash cannot lock you out. I killed the program 200 times
+at a random moment while it changed the master password. Every time, exactly one of the two passwords
+opened the vault with all entries: 79 times the old one and 121 times the new one.
+
+## Make every guess more expensive
+
+Computers become faster, so a cost that is good today is too low in ten years. `upgrade` brings an old
+vault to the default of today, or higher:
+
+```console
+$ vaultlite upgrade my.vault --memory 512
+Master password: 
+One guess now takes 512 MiB of memory and 3 passes. Before, it was 256 MiB of memory and 3 passes.
+$ vaultlite upgrade my.vault
+Master password: 
+Nothing to upgrade. One guess already takes 512 MiB of memory and 3 passes.
+```
+
+It never makes a guess cheaper. You pay the same price each time you open the vault: on the computer
+where I ran this, 0.33 seconds with 256 MiB, 0.66 with 512 MiB and 1.35 with 1 GiB. Every other computer
+that opens this vault needs the memory too. And an old copy keeps its old cost.
+
 ## Use it from Python
 
 The same operations are functions, and the command line is only a layer around them:
@@ -157,9 +233,14 @@ vaultlite.errors.WrongPassword: wrong password, or the header of the file was ch
 
 ```
 
-One changed bit in the file, and a file from an attacker that asks for 4 TiB of memory:
+A backup first. Then one changed bit in the file, and a file from an attacker that asks for 4 TiB of
+memory:
 
 ```pycon
+>>> from vaultlite import change_master, copy, upgrade
+>>> backup = Path("backup.vault")
+>>> copy(vault, master, backup)
+2
 >>> good = vault.read_bytes()
 >>> _ = vault.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
 >>> names(vault, master)
@@ -172,6 +253,23 @@ vaultlite.errors.BadVault: the password is right, but the file was changed or da
 Traceback (most recent call last):
     ...
 vaultlite.errors.BadVault: refused before any work was done: Argon2id memory is 4294967295, allowed is 19456 to 1048576
+
+```
+
+Bring the backup back, and change the master password and the cost:
+
+```pycon
+>>> vault.unlink()
+>>> copy(backup, master, vault)
+2
+>>> change_master(vault, master, "a new and longer password")
+>>> before, after = upgrade(vault, "a new and longer password", memory_kib=300 * 1024)
+>>> after
+Cost(memory_kib=307200, passes=3, lanes=4)
+>>> names(vault, "a new and longer password")
+['bank', 'mail']
+>>> names(backup, master)
+['bank', 'mail']
 
 ```
 
@@ -194,7 +292,7 @@ These examples are part of the tests, so they always show what really happens.
 | `container.py` | The file format, `seal` and `unseal` |
 | `entries.py` | What an entry is, and the entries as JSON |
 | `storage.py` | The lock, the safe save, and reading a file that may be a trap |
-| `vault.py` | The five operations |
+| `vault.py` | The operations, from `create` to `copy` |
 | `generator.py` | Random passwords |
 | `prompts.py` | The hidden questions, and the same answers from `--stdin` |
 | `cli.py` | The commands and the output |
@@ -259,7 +357,8 @@ I tried what the tests cannot show completely:
 | Kill the program 200 times at a random moment while it saves | The vault opened every time, and every entry that was confirmed was there. Six temporary files were left |
 | Four programs add 5 entries each, five times | 20 of 20 entries every time |
 | The same without the lock | 5 or 6 of 20 entries, and no error message |
-| Save until a disk of 64 KiB is full | `cannot save the vault: No space left on device`, and all older entries are there |
+| Save until a disk of 64 KiB is full | The error `No space left on device`, and all older entries are there |
+| A backup of 70 KB to a disk of 64 KiB | The same error, and no half backup |
 
 In Python, an `add` takes 1.3 seconds with the default cost. This is two runs of Argon2id, one to open
 and one to save. The size does not matter much: with 10,000 entries, everything else takes less than
@@ -315,7 +414,12 @@ hashes. A bad password is still bad: a list of 10,000 common passwords takes 90 
 | To read, no lock is needed | A rename happens in one step, so there is always a complete vault |
 | A symbolic link is refused | The rename would replace the link and not the real file. Then there are two vaults, and one of them is old |
 | A vault of another user is not changed | The new file belongs to whoever runs the program. After one save with `sudo`, the owner could not open the own vault any more |
-| A save keeps the cost of the file | Otherwise a stronger vault would become weaker, and nobody would see it |
+| A save keeps the cost of the file, and `upgrade` can only raise it | Otherwise a stronger vault would become weaker, and nobody would see it |
+| `upgrade` does not change the lanes | They say how many cores can share the work of one guess. More of them would not make it more work |
+| `upgrade` uses the new cost before the old file is replaced | If this computer does not have the memory, the vault stays as it was |
+| `change-master` refuses the old password as the new one | The user would believe that the old password is worth nothing now |
+| A backup is the bytes that were checked, and the file is not read again | To check the password takes some time, and somebody could replace the file in this moment |
+| `backup` and `restore` never replace a file | It could be the only good copy, or a newer vault |
 | A vault that is too large to be read is not saved | The save would work, and the vault could never be opened again |
 | Names cannot have control characters, and the list of these is fixed | They could hide a line in a list. My first version asked Python what is printable. Python 3.11 does not know the newest emoji, so it would have refused a whole vault from Python 3.13 |
 | Stored passwords are not changed at all, not even a space | Only the master password and the names are normalized. A website compares the exact text |
@@ -342,16 +446,24 @@ hashes. A bad password is still bad: a list of 10,000 common passwords takes 90 
   the password and the content.
 - Python cannot reliably delete a password or a key from memory. They stay there for some time
   after the work is done, and can end up in swap or in a crash dump.
-- An old copy of the vault is still a correct vault. If somebody puts back last month's file,
-  vaultlite does not notice.
+- An old copy of the vault is still a correct vault, with its old master password and its old cost. If
+  somebody puts back last month's file, vaultlite does not notice.
+- vaultlite does not make backups on its own, and it does not say that a backup on the same disk as
+  the vault is lost together with it. It also does not read the backup again. Take the USB stick out,
+  put it back and run `vaultlite list` on it.
+- Next to a backup there is an empty file too, such as `backup.vault.lock`. There you can delete it.
+- There is no command to make guesses cheaper again, for example for a small computer.
+- The lock is not fair. If other programs save again and again without a pause, one program can wait
+  until it gives up after 10 seconds. It says so, and nothing is lost.
 - The size of the file shows the size of the content, exactly to the byte. Who has the file from
   before and after an `add` knows how long the new entry is. The header shows that it is a vault,
   and what a guess costs.
 - The lock works between programs on one computer. If a cloud folder changes the same vault on two
   computers, one of the changes is lost.
-- A deleted entry is gone from the file, but not from backups or from old blocks on the disk.
-- After a crash, a file `.vaultlite-...` can stay in the folder. It is encrypted and private, and you
-  can delete it.
+- A deleted entry is gone from the file, but not from backups or from old blocks on the disk. The same
+  is true for a vault with the old master password.
+- After a crash, a file `.vaultlite-...` can stay in the folder. It is encrypted and private, but it
+  keeps the master password of that day. You can delete it.
 - A vault with open permissions, for example after a copy, is still opened without a warning. The
   next save makes it private again.
 - There is no command to change an entry. Delete it and add it again.
@@ -384,3 +496,6 @@ ways, and the tests miss 48. In 30 of them, only the words of a message are diff
 change a number that is a choice, such as the 16 MiB or the 10 seconds of waiting, or they make no
 difference that a user can see. For the commands, the questions and the random passwords it was 316
 ways, and the tests miss 37. In 32 of them, only words of the help or of a message are different.
+
+Later I did it again for the new master password, the upgrade and the backup, in 231 ways. The tests miss
+37. In 31 of them, only words of a message are different, and the other 6 make no difference at all.

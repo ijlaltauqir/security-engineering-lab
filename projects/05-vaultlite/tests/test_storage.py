@@ -8,7 +8,13 @@ import pytest
 
 from vaultlite import storage
 from vaultlite.errors import StorageError
-from vaultlite.storage import locked, read_file, refuse_foreign_file, write_file
+from vaultlite.storage import (
+    locked,
+    read_file,
+    refuse_bad_target,
+    refuse_foreign_file,
+    write_file,
+)
 
 
 @pytest.fixture
@@ -54,7 +60,7 @@ def test_saved_file_is_only_for_the_owner(path, old_mode):
 def test_failed_save_keeps_the_old_file_and_leaves_nothing_behind(path, monkeypatch, step):
     write_file(path, b"old")
     monkeypatch.setattr(os, step, fail_with(errno.ENOSPC))
-    with pytest.raises(StorageError, match="cannot save the vault: No space left on device"):
+    with pytest.raises(StorageError, match=r"cannot save '.*my.vault': No space left on device"):
         write_file(path, b"new")
     assert path.read_bytes() == b"old"
     assert os.listdir(path.parent) == ["my.vault"]
@@ -100,7 +106,7 @@ def test_an_error_after_the_rename_does_not_say_that_nothing_was_saved(path, mon
         real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", fsync)
-    with pytest.raises(StorageError, match="was changed, but a power cut could undo it"):
+    with pytest.raises(StorageError, match="was saved, but a power cut could undo it"):
         write_file(path, b"new")
     assert path.read_bytes() == b"new"
 
@@ -130,7 +136,7 @@ def test_nothing_stays_open(path):
 
 
 def test_folder_that_does_not_exist(tmp_path):
-    with pytest.raises(StorageError, match="cannot save the vault: No such file"):
+    with pytest.raises(StorageError, match=r"cannot save '.*my.vault': No such file"):
         write_file(tmp_path / "no" / "my.vault", b"new")
 
 
@@ -151,7 +157,7 @@ def test_endless_file_is_refused(monkeypatch):
 
 
 def test_missing_file(path):
-    with pytest.raises(StorageError, match="cannot read the vault: No such file"):
+    with pytest.raises(StorageError, match=r"cannot read '.*my.vault': No such file"):
         read_file(path)
 
 
@@ -159,7 +165,7 @@ def test_link_is_refused(path, tmp_path):
     real = tmp_path / "real.vault"
     real.write_bytes(b"content")
     path.symlink_to(real)
-    with pytest.raises(StorageError, match="cannot read the vault"):
+    with pytest.raises(StorageError, match=r"cannot read '.*my.vault'"):
         read_file(path)
 
 
@@ -177,6 +183,46 @@ def test_file_of_another_user_is_refused(path, monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: path.stat().st_uid + 1)
     with pytest.raises(StorageError, match="belongs to another user"):
         refuse_foreign_file(path)
+
+
+def test_name_of_the_file_cannot_play_with_the_terminal(tmp_path):
+    with pytest.raises(StorageError) as caught:
+        read_file(tmp_path / "x\x1b[2J\n\u202ey")
+    assert r"x\x1b[2J\n\u202ey" in str(caught.value)
+
+
+# --- A name for a new file
+
+
+def test_free_name_is_accepted(path):
+    refuse_bad_target(path)
+
+
+def test_taken_name_is_refused(path, tmp_path):
+    for taken in (tmp_path, path):
+        path.write_bytes(b"")
+        with pytest.raises(StorageError, match="is taken"):
+            refuse_bad_target(taken)
+    path.unlink()
+    path.symlink_to(tmp_path / "unplugged-disk")
+    with pytest.raises(StorageError, match="is taken"):
+        refuse_bad_target(path)
+
+
+def test_folder_that_is_missing_or_a_file_is_named(path, tmp_path):
+    with pytest.raises(StorageError, match=r"cannot find the folder '.*usb'"):
+        refuse_bad_target(tmp_path / "usb" / "my.vault")
+    path.write_bytes(b"")
+    with pytest.raises(StorageError, match=r"cannot find the folder '.*my.vault'"):
+        refuse_bad_target(path / "my.vault")
+
+
+def test_folder_that_we_may_not_look_into(path, monkeypatch):
+    # The tests can run as root, who may look everywhere.
+    monkeypatch.setattr(os, "stat", fail_with(errno.EACCES))
+    monkeypatch.setattr(os, "lstat", fail_with(errno.EACCES))
+    with pytest.raises(StorageError, match="cannot find the folder"):
+        refuse_bad_target(path)
 
 
 # --- The lock
@@ -228,7 +274,7 @@ def test_two_vaults_in_one_folder_do_not_wait_for_each_other(path, short_wait):
 
 def test_lock_does_not_follow_a_link(path, tmp_path):
     path.with_name("my.vault.lock").symlink_to(tmp_path / "somewhere")
-    with pytest.raises(StorageError, match="cannot lock the vault"), locked(path):
+    with pytest.raises(StorageError, match=r"cannot lock '.*my.vault'"), locked(path):
         pytest.fail("followed the link")
     assert not (tmp_path / "somewhere").exists()
 

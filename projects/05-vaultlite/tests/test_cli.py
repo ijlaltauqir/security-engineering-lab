@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from vaultlite import Entry, add, cli, create, get
+from vaultlite.container import cost_of
 from vaultlite.kdf import Cost
 
 CHEAP = Cost(memory_kib=19 * 1024, passes=2, lanes=1)
@@ -126,6 +127,56 @@ def test_generate(run):
     assert len(run("generate", "--length", "128", stdin=())[1]) == 128
 
 
+def test_change_master(run, vault):
+    code, out, err = run("change-master", vault, lines=[MASTER, "another long password"])
+    assert (code, err) == (0, "")
+    assert "copies still open with the old one" in out
+    assert MASTER not in out
+    assert "another" not in out
+    assert get(vault, "another long password", "mail") == MAIL
+    assert run("list", vault)[0] == 4
+
+
+def test_upgrade(run, vault):
+    code, out, _ = run("upgrade", vault, "--memory", "21", "--passes", "3")
+    assert (code, out) == (
+        0,
+        "One guess now takes 21 MiB of memory and 3 passes. "
+        "Before, it was 19 MiB of memory and 2 passes.\n",
+    )
+    assert cost_of(vault.read_bytes()) == Cost(21 * 1024, 3, 1)
+    code, out, _ = run("upgrade", vault, "--memory", "20", "--passes", "2")
+    assert (code, out) == (
+        0,
+        "Nothing to upgrade. One guess already takes 21 MiB of memory and 3 passes.\n",
+    )
+    assert cost_of(vault.read_bytes()) == Cost(21 * 1024, 3, 1)
+
+
+def test_upgrade_without_options_gives_the_default(run, vault):
+    assert "now takes 256 MiB of memory and 3 passes" in run("upgrade", vault)[1]
+    assert cost_of(vault.read_bytes()) == Cost(256 * 1024, 3, 1)
+
+
+def test_backup_and_restore(run, vault, tmp_path):
+    backup, before = tmp_path / "backup.vault", vault.read_bytes()
+    code, out, err = run("backup", vault, backup)
+    assert (code, err) == (0, "")
+    assert "Entries: 1." in out
+    assert "master password of today" in out
+    assert backup.read_bytes() == before
+
+    # The usual reason for a restore. The damaged file stays, under another name.
+    vault.write_bytes(before[:100])
+    assert run("list", vault)[0] == 3
+    assert run("restore", backup, vault)[0] == 3
+    assert vault.read_bytes() == before[:100]
+    vault.rename(tmp_path / "damaged.vault")
+    assert run("restore", backup, vault) == (0, "The vault is back. Entries: 1\n", "")
+    assert run("list", vault) == (0, "mail\n", "")
+    assert (tmp_path / "damaged.vault").read_bytes() == before[:100]
+
+
 # --- Refused
 
 
@@ -145,7 +196,14 @@ def test_generate(run):
         (["add", "a", "--generate", "--note"], [MASTER], 2, "1 line(s) and not 2"),
         (["add", "a", "--length", "20"], [MASTER, "new"], 2, "only for --generate"),
         (["add", "a", "--no-symbols"], [MASTER, "new"], 2, "only for --generate"),
-        (["create"], [MASTER], 3, "already a file"),
+        (["create"], [MASTER], 3, "is taken"),
+        (["change-master"], ["wrong", "another long password"], 4, "wrong password"),
+        (["change-master"], [MASTER], 2, "1 line(s) and not 2"),
+        (["change-master"], [MASTER, "m" * 14], 2, "at least 15"),
+        (["change-master"], [MASTER, "another long\x1b[Dpassword"], 2, "arrow key"),
+        (["change-master"], [MASTER, MASTER], 2, "the same as the old one"),
+        (["upgrade", "--memory", "20"], ["wrong"], 4, "wrong password"),
+        (["backup", "/no-such-folder/b.vault"], [MASTER], 3, "find the folder '/no-such-folder'"),
     ],
 )
 def test_error_changes_nothing(run, vault, arguments, lines, code, reason):
@@ -158,7 +216,53 @@ def test_error_changes_nothing(run, vault, arguments, lines, code, reason):
     assert (vault.stat().st_ino, vault.read_bytes()) == before
 
 
-@pytest.mark.parametrize("command", [["list"], ["get", "mail"], ["add", "a"], ["delete", "mail"]])
+@pytest.mark.parametrize("wrong", ["password", "damage"])
+@pytest.mark.parametrize("command", ["backup", "restore"])
+def test_nothing_is_copied_if_the_file_does_not_open(run, vault, tmp_path, command, wrong):
+    # To find out on the day when the vault is gone would be too late.
+    if wrong == "damage":
+        vault.write_bytes(vault.read_bytes()[:-1])
+    lines = ["wrong"] if wrong == "password" else [MASTER]
+    code, out, _ = run(command, vault, tmp_path / "copy.vault", lines=lines)
+    assert (code, out) == ({"password": 4, "damage": 3}[wrong], "")
+    assert not (tmp_path / "copy.vault").exists()
+
+
+@pytest.mark.parametrize("command", ["create", "backup", "restore"])
+@pytest.mark.parametrize("target", ["my.vault", ".", "usb/my.vault"])
+def test_nobody_types_the_password_for_a_bad_target(
+    run, vault, tmp_path, monkeypatch, command, target
+):
+    # "usb" is a disk that is not plugged in.
+    monkeypatch.setattr("getpass.getpass", refuse_to_ask)
+    source = [] if command == "create" else [vault]
+    before = sorted(tmp_path.iterdir())
+    code, _, err = run(command, *source, tmp_path / target, stdin=())
+    assert code == 3
+    assert "is taken" in err or "cannot find the folder" in err
+    assert sorted(tmp_path.iterdir()) == before
+
+
+def test_restore_says_which_file_is_missing(run, tmp_path):
+    code, _, err = run("restore", tmp_path / "typo.vault", tmp_path / "my.vault")
+    assert code == 3
+    assert "typo.vault': No such file" in err
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["list"],
+        ["get", "mail"],
+        ["add", "a"],
+        ["delete", "mail"],
+        ["change-master"],
+        ["upgrade"],
+        ["backup", "copy.vault"],
+        ["restore", "copy.vault"],
+    ],
+    ids=lambda command: command[0],
+)
 @pytest.mark.parametrize("content", [None, b"", b"x" * 200])
 def test_nobody_types_the_password_for_a_file_that_is_no_vault(
     run, tmp_path, monkeypatch, command, content
@@ -201,6 +305,8 @@ def test_short_master_password_of_another_program_still_opens(run, tmp_path):
         ["get", "VAULT", "mail", "--master", "tiger-lamp"],
         ["list", "VAULT", "tiger-lamp"],
         ["generate", "tiger-lamp"],
+        ["change-master", "VAULT", "tiger-lamp"],
+        ["backup", "VAULT", "copy.vault", "tiger-lamp"],
     ],
 )
 def test_password_as_an_argument_is_refused_and_not_repeated(run, vault, arguments):
@@ -224,6 +330,13 @@ def test_password_as_an_argument_is_refused_and_not_repeated(run, vault, argumen
         ["add", "x.vault", "a", "--username", "a\nb"],
         ["add", "x.vault", "a", "--url", "a\x1b[2J"],
         ["add", "x.vault", "a", "--url", "\udcff"],  # an argument with a broken byte
+        ["upgrade", "x.vault", "--memory", "18"],
+        ["upgrade", "x.vault", "--memory", "1025"],
+        ["upgrade", "x.vault", "--memory", "256MiB"],
+        ["upgrade", "x.vault", "--passes", "1"],
+        ["upgrade", "x.vault", "--passes", "11"],
+        ["backup", "x.vault"],
+        ["restore", "x.vault"],
         ["generate", "--length", "11"],
         ["generate", "--length", "129"],
         ["generate", "--length", "\u0662\u0660"],

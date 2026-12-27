@@ -1,4 +1,4 @@
-"""The operations of the vault: create, add, get, names and delete.
+"""The operations of the vault: create, add, get, names, delete, change_master, upgrade, copy.
 
 Each one opens the file, does its work and forgets everything. Between two operations,
 no password and no entry stays in a variable of this module.
@@ -8,36 +8,43 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from vaultlite.container import DEFAULT_COST, cost_of, seal, unseal
 from vaultlite.entries import Entry, clean_name, decode, encode
-from vaultlite.errors import EntryError
-from vaultlite.kdf import Cost
+from vaultlite.errors import EntryError, UnusablePassword
+from vaultlite.kdf import Cost, same_password
 from vaultlite.storage import (
     locked,
     read_file,
-    refuse_existing_file,
+    refuse_bad_target,
     refuse_foreign_file,
     write_file,
 )
+
+
+@dataclass
+class _Opened:
+    """Everything that a save writes. Each operation changes one of the three."""
+
+    entries: dict[str, Entry]
+    master: str = field(repr=False)
+    cost: Cost
 
 
 def create(path: Path, master: str, cost: Cost = DEFAULT_COST) -> None:
     """Make a new, empty vault. A file that is already there is never replaced."""
     # The slow part comes first, so there is almost no time between the question if the
     # name is free and the write.
-    sealed = seal(encode({}), master, cost)
-    with locked(path):
-        refuse_existing_file(path)
-        write_file(path, sealed)
+    _write_new(path, seal(encode({}), master, cost))
 
 
 def add(path: Path, master: str, name: str, entry: Entry) -> None:
     name = clean_name(name)
-    with _changing(path, master) as entries:
-        _refuse_taken(entries, name)
-        entries[name] = entry
+    with _changing(path, master) as vault:
+        _refuse_taken(vault.entries, name)
+        vault.entries[name] = entry
 
 
 def check_free(path: Path, master: str, name: str) -> None:
@@ -57,9 +64,49 @@ def names(path: Path, master: str) -> list[str]:
 
 def delete(path: Path, master: str, name: str) -> None:
     name = clean_name(name)
-    with _changing(path, master) as entries:
-        _existing(entries, name)
-        del entries[name]
+    with _changing(path, master) as vault:
+        _existing(vault.entries, name)
+        del vault.entries[name]
+
+
+def change_master(path: Path, master: str, new_master: str) -> None:
+    """Encrypt the vault with another master password.
+
+    Copies that already exist do not change. They still open with the old password.
+    """
+    with _changing(path, master) as vault:
+        if same_password(master, new_master):
+            # The user believes afterwards that the old password is worth nothing.
+            raise UnusablePassword("the new master password is the same as the old one")
+        vault.master = new_master
+
+
+def upgrade(
+    path: Path,
+    master: str,
+    memory_kib: int = DEFAULT_COST.memory_kib,
+    passes: int = DEFAULT_COST.passes,
+) -> tuple[Cost, Cost]:
+    """Make guesses more expensive, never cheaper. Return the cost before and after."""
+    with _changing(path, master) as vault:
+        before = vault.cost
+        # The save runs Argon2id with the new cost. If this computer does not have enough
+        # memory for it, that is an error before the old file is replaced.
+        vault.cost = before.raised_to(memory_kib, passes)
+    return before, vault.cost
+
+
+def copy(source: Path, master: str, target: Path) -> int:
+    """Make a backup, or bring one back. Return the number of entries.
+
+    The copy is encrypted like the vault, because it has exactly the same bytes.
+    """
+    sealed = read_file(source)
+    # A damaged file must not become a backup, and the user must know the password for it.
+    count = len(decode(unseal(sealed, master)))
+    # The bytes that were checked. A second read could find another file.
+    _write_new(target, sealed)
+    return count
 
 
 def _read(path: Path, master: str) -> dict[str, Entry]:
@@ -68,9 +115,15 @@ def _read(path: Path, master: str) -> dict[str, Entry]:
     return decode(unseal(read_file(path), master))
 
 
+def _write_new(path: Path, sealed: bytes) -> None:
+    with locked(path):
+        refuse_bad_target(path)
+        write_file(path, sealed)
+
+
 @contextmanager
-def _changing(path: Path, master: str) -> Iterator[dict[str, Entry]]:
-    """Open the vault, let the caller change the entries, and save them.
+def _changing(path: Path, master: str) -> Iterator[_Opened]:
+    """Open the vault, let the caller change it, and save it.
 
     If the caller raises an error, nothing is saved.
     """
@@ -80,10 +133,11 @@ def _changing(path: Path, master: str) -> Iterator[dict[str, Entry]]:
     # second save would delete the entry of the first one.
     with locked(path):
         sealed = read_file(path)
-        entries = decode(unseal(sealed, master))
-        yield entries
-        # The same cost as before. A stronger vault must not become weaker with a save.
-        write_file(path, seal(encode(entries), master, cost_of(sealed)))
+        # Without a change, the cost stays the same. A stronger vault must not become
+        # weaker with a save.
+        vault = _Opened(decode(unseal(sealed, master)), master, cost_of(sealed))
+        yield vault
+        write_file(path, seal(encode(vault.entries), vault.master, vault.cost))
 
 
 def _refuse_taken(entries: dict[str, Entry], name: str) -> None:

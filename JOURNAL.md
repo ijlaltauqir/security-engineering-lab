@@ -3,6 +3,48 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-27: 05 vaultlite, a new master password and a backup
+
+**Built:** four new commands. `change-master` changes the master password. `upgrade` makes every guess
+more expensive, and never cheaper. `backup` checks the vault and copies it to a new file, and `restore`
+brings it back. The project has 387 tests. Only the check for weak entries and the threat model are
+missing now.
+
+**Main idea:** a save writes three things: the entries, the master password (through the key) and the
+cost. `_changing` in `vault.py` already did this safely, with the lock and the rename. So
+`change_master` and `upgrade` are only a few lines: they open the vault, change one of the three things,
+and the same save does the rest. I killed the program 200 times during a change. Every time, exactly
+one of the two passwords opened the vault, and no entry was lost.
+
+**Security point:** a new master password does not change old copies. A website has one server, and it
+can refuse the old password. A file has no server. Whoever has an old backup and the old password can
+open it for ever, and it also keeps its old cost. So the program says this after every change. If the
+password was stolen, only new passwords on the websites help.
+
+**A bug found in review:** the worst one was in my check of the tests. I broke the new code in 242 ways,
+and the tests noticed all 242. This was too good, because some of them changed only a docstring. The
+reason: a program that starts in the background with `&` ignores Ctrl+C. So my test for Ctrl+C failed
+every time, and it looked as if the tests had found the change. I repaired it and did it again. The true
+result is 194 of 231, and the other 37 are only words or make no difference.
+
+Two smaller ones: `Path.is_dir()` crashes if we may not look into the folder above, so
+`refuse_bad_target` in `storage.py` uses `os.path.isdir`. And a new test showed that the lock is not
+fair. Programs that save without a pause can let another one wait until it gives up. Nothing is lost, and
+this is in the Limits of the README.
+
+**Can you explain it?**
+1. Somebody saw your master password, and you change it at once. In which case are your passwords safe
+   now, and in which case not?
+2. `backup` makes exactly the same bytes as `cp`. What does it do before that, and why is this
+   important? And why does it not read the file a second time to copy it?
+3. Why does `restore` refuse to replace a vault that is already there, although this is one more step
+   for the user?
+
+**Try it yourself:** create a vault, make a backup, and change the master password. Now open both files
+with both passwords. Which two of the four work? Then measure `vaultlite list` before and after
+`vaultlite upgrade my.vault --memory 1024`. How much more expensive is one guess for an attacker, and how
+much longer do you wait? At last, look at bytes 10 to 21 of both files with `xxd` and find the cost.
+
 ## 2026-12-27: 05 vaultlite, the commands and the random passwords
 
 **Built:** vaultlite is a program now. The commands are `create`, `add`, `get`, `list`, `delete` and

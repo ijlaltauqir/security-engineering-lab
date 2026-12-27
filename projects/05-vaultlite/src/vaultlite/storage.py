@@ -29,12 +29,12 @@ def read_file(path: Path) -> bytes:
     try:
         with open(path, "rb", opener=lambda p, flags: os.open(p, flags | careful)) as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise StorageError("cannot read the vault: this is not a regular file")
+                raise StorageError(f"cannot read {_quoted(path)}: this is not a regular file")
             data = handle.read(MAX_FILE_BYTES + 1)
     except OSError as error:
-        raise StorageError(f"cannot read the vault: {error.strerror}") from None
+        raise StorageError(f"cannot read {_quoted(path)}: {error.strerror}") from None
     if len(data) > MAX_FILE_BYTES:
-        raise StorageError("cannot read the vault: the file is too large")
+        raise StorageError(f"cannot read {_quoted(path)}: the file is too large")
     return data
 
 
@@ -42,7 +42,7 @@ def write_file(path: Path, data: bytes) -> None:
     """Replace the file completely, or not at all."""
     if len(data) > MAX_FILE_BYTES:
         # Without this, the save would work, and the vault could never be opened again.
-        raise StorageError("cannot save the vault: it would be too large to be read again")
+        raise StorageError(f"cannot save {_quoted(path)}: it would be too large to be read again")
     try:
         # mkstemp makes a new file with mode 0600. It must be in the same folder, because
         # a rename to another disk is a copy, and a copy can stop in the middle.
@@ -58,7 +58,7 @@ def write_file(path: Path, data: bytes) -> None:
             os.unlink(temporary)
             raise
     except OSError as error:
-        raise StorageError(f"cannot save the vault: {error.strerror}") from None
+        raise StorageError(f"cannot save {_quoted(path)}: {error.strerror}") from None
     _sync_folder(path.parent)
 
 
@@ -73,14 +73,20 @@ def _sync_folder(folder: Path) -> None:
             os.close(fd)
     except OSError as error:
         raise StorageError(
-            f"the vault was changed, but a power cut could undo it: {error.strerror}"
+            f"the file was saved, but a power cut could undo it: {error.strerror}"
         ) from None
 
 
-def refuse_existing_file(path: Path) -> None:
+def refuse_bad_target(path: Path) -> None:
+    """Raise an error if a new file cannot be made here. A file is never replaced."""
     # lexists, because a link to a disk that is not plugged in is also a taken name.
     if os.path.lexists(path):
-        raise StorageError("cannot create the vault: there is already a file with this name")
+        raise StorageError(
+            f"the name {_quoted(path)} is taken. Nothing is ever replaced, so rename it first"
+        )
+    # Not Path.is_dir, which crashes if we may not look into the folder above.
+    if not os.path.isdir(path.parent):
+        raise StorageError(f"cannot find the folder {_quoted(path.parent)}")
 
 
 def refuse_foreign_file(path: Path) -> None:
@@ -92,9 +98,9 @@ def refuse_foreign_file(path: Path) -> None:
     try:
         owner = path.lstat().st_uid
     except OSError as error:
-        raise StorageError(f"cannot read the vault: {error.strerror}") from None
+        raise StorageError(f"cannot read {_quoted(path)}: {error.strerror}") from None
     if owner != os.geteuid():
-        raise StorageError("cannot change the vault: the file belongs to another user")
+        raise StorageError(f"cannot change {_quoted(path)}: the file belongs to another user")
 
 
 @contextmanager
@@ -110,7 +116,7 @@ def locked(path: Path) -> Iterator[None]:
             path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
         )
     except OSError as error:
-        raise StorageError(f"cannot lock the vault: {error.strerror}") from None
+        raise StorageError(f"cannot lock {_quoted(path)}: {error.strerror}") from None
     try:
         _wait_for_lock(fd)
         yield
@@ -132,3 +138,9 @@ def _wait_for_lock(fd: int) -> None:
             # Some network drives have no locks. To go on without one could lose entries.
             raise StorageError(f"cannot lock the vault: {error.strerror}") from None
         time.sleep(0.05)
+
+
+def _quoted(path: Path) -> str:
+    # A backup has two files, so an error must say which one. The quotes come from repr, which
+    # also makes control characters in the name visible, so a terminal does not obey them.
+    return repr(str(path))

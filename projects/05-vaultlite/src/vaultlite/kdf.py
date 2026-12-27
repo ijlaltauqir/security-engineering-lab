@@ -8,7 +8,7 @@ do many cheap things at once, but it does not have memory for many of these.
 from __future__ import annotations
 
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from argon2.exceptions import HashingError
 from argon2.low_level import Type, hash_secret_raw
@@ -20,6 +20,11 @@ CHECK_BYTES = 32
 SALT_BYTES = 16
 
 ARGON2_VERSION = 19  # 1.3, the version in RFC 9106
+
+# The lowest and the highest value that is allowed.
+MEMORY_LIMITS_KIB = (19 * 1024, 1024 * 1024)
+PASSES_LIMITS = (2, 10)
+LANES_LIMITS = (1, 16)
 
 
 @dataclass(frozen=True)
@@ -36,13 +41,25 @@ class Cost:
     lanes: int = 4
 
     def __post_init__(self) -> None:
-        for name, value, low, high in (
-            ("memory", self.memory_kib, 19 * 1024, 1024 * 1024),
-            ("passes", self.passes, 2, 10),
-            ("lanes", self.lanes, 1, 16),
+        for name, value, (low, high) in (
+            ("memory", self.memory_kib, MEMORY_LIMITS_KIB),
+            ("passes", self.passes, PASSES_LIMITS),
+            ("lanes", self.lanes, LANES_LIMITS),
         ):
             if not low <= value <= high:
                 raise ValueError(f"Argon2id {name} is {value}, allowed is {low} to {high}")
+
+    def raised_to(self, memory_kib: int, passes: int) -> Cost:
+        """Return a cost with at least this much memory and this many passes.
+
+        Neither number ever becomes smaller. The lanes stay: they say how many cores can
+        share the work, and more of them would not make a guess more work.
+        """
+        return replace(
+            self,
+            memory_kib=max(self.memory_kib, memory_kib),
+            passes=max(self.passes, passes),
+        )
 
 
 def derive(password: str, salt: bytes, cost: Cost) -> tuple[bytes, bytes]:
@@ -66,6 +83,11 @@ def derive(password: str, salt: bytes, cost: Cost) -> tuple[bytes, bytes]:
         # Not a wrong password. The user must not start to doubt the right one.
         raise VaultError(f"Argon2id could not run: {error}") from None
     return output[:KEY_BYTES], output[KEY_BYTES:]
+
+
+def same_password(first: str, second: str) -> bool:
+    """Tell if both open the same vault, even if an accent is stored in another way."""
+    return _password_bytes(first) == _password_bytes(second)
 
 
 def _password_bytes(password: str) -> bytes:

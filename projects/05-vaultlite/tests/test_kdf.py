@@ -4,7 +4,7 @@ from argon2.low_level import error_to_str
 
 from vaultlite import kdf
 from vaultlite.errors import UnusablePassword, VaultError, WrongPassword
-from vaultlite.kdf import Cost, derive
+from vaultlite.kdf import Cost, derive, same_password
 
 CHEAP = Cost(memory_kib=19 * 1024, passes=2, lanes=1)  # the weakest that is allowed
 SALT = bytes(range(16))
@@ -85,6 +85,25 @@ def test_default_is_stronger_than_the_rfc_9106_setting_for_small_computers():
     cost = Cost()
     assert cost.memory_kib >= 64 * 1024
     assert cost.passes >= 3
+
+
+@pytest.mark.parametrize(
+    ("memory_kib", "passes", "expected"),
+    [
+        (30 * 1024, 4, Cost(30 * 1024, 4, 2)),
+        (30 * 1024, 2, Cost(30 * 1024, 3, 2)),
+        (19 * 1024, 4, Cost(20 * 1024, 4, 2)),
+        (19 * 1024, 2, Cost(20 * 1024, 3, 2)),
+    ],
+)
+def test_raised_cost_is_never_lower_in_any_number(memory_kib, passes, expected):
+    assert Cost(20 * 1024, 3, 2).raised_to(memory_kib, passes) == expected
+
+
+def test_same_password_means_the_same_key():
+    assert same_password("caf\u00e9", "cafe\u0301")
+    assert not same_password("x\u00b2", "x2")
+    assert not same_password("password", "password ")
 
 
 def test_too_little_memory_is_not_reported_as_a_wrong_password(monkeypatch):

@@ -9,17 +9,28 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from vaultlite import __version__
-from vaultlite.container import cost_of
+from vaultlite.container import DEFAULT_COST, cost_of
 from vaultlite.entries import UNSAFE_IN_A_LINE, Entry, clean_name, refuse_unsafe_line
 from vaultlite.errors import EntryError, PromptError, UnusablePassword, VaultError, WrongPassword
 from vaultlite.generator import DEFAULT_LENGTH, MAX_LENGTH, MIN_LENGTH, generate
+from vaultlite.kdf import MEMORY_LIMITS_KIB, PASSES_LIMITS, Cost
 from vaultlite.prompts import StandardInput, Terminal
-from vaultlite.storage import read_file, refuse_existing_file
-from vaultlite.vault import add, check_free, create, delete, get, names
+from vaultlite.storage import read_file, refuse_bad_target
+from vaultlite.vault import (
+    add,
+    change_master,
+    check_free,
+    copy,
+    create,
+    delete,
+    get,
+    names,
+    upgrade,
+)
 
 EXIT_DONE = 0
 EXIT_ENTRY = 1
@@ -38,6 +49,7 @@ EXIT_CODES = {
 
 # NIST SP 800-63B-4 asks for 15 characters when the password is the only protection.
 MIN_MASTER_LENGTH = 15
+MEMORY_LIMITS_MIB = tuple(kib // 1024 for kib in MEMORY_LIMITS_KIB)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -52,20 +64,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    vault = argparse.ArgumentParser(add_help=False)
-    vault.add_argument("vault", type=Path, metavar="VAULT", help="the file, such as my.vault")
-    vault.add_argument(
+    stdin = argparse.ArgumentParser(add_help=False)
+    stdin.add_argument(
         "--stdin",
         action="store_true",
         help="for scripts: read the answers from the standard input, one on each line. First "
         "the master password, then the new password, then the note",
     )
+    vault = argparse.ArgumentParser(add_help=False, parents=[stdin])
+    vault.add_argument("vault", type=Path, metavar="VAULT", help="the file, such as my.vault")
     entry = argparse.ArgumentParser(add_help=False)
     entry.add_argument("name", type=parse_name, metavar="NAME", help="the name of the entry")
     random = argparse.ArgumentParser(add_help=False)
     random.add_argument(
         "--length",
-        type=parse_length,
+        type=whole_number(MIN_LENGTH, MAX_LENGTH),
         metavar="N",
         help=f"from {MIN_LENGTH} to {MAX_LENGTH} (default: {DEFAULT_LENGTH})",
     )
@@ -95,6 +108,24 @@ def build_parser() -> argparse.ArgumentParser:
     command("list", run_list, [vault], "show the names of all entries")
     command("delete", run_delete, [vault, entry], "delete an entry for ever")
     command("generate", run_generate, [random], "print a random password and store nothing")
+    command("change-master", run_change_master, [vault], "choose another master password")
+    upgrading = command("upgrade", run_upgrade, [vault], "make every guess more expensive")
+    for option, unit, limits, default in (
+        ("--memory", "MIB", MEMORY_LIMITS_MIB, DEFAULT_COST.memory_kib // 1024),
+        ("--passes", "N", PASSES_LIMITS, DEFAULT_COST.passes),
+    ):
+        upgrading.add_argument(
+            option,
+            type=whole_number(*limits),
+            default=default,
+            metavar=unit,
+            help=f"at least this much, from {limits[0]} to {limits[1]} (default: {default})",
+        )
+    saving = command("backup", run_backup, [vault], "check the vault and copy it to a new file")
+    saving.add_argument("backup", type=Path, metavar="BACKUP", help="a name that is not taken")
+    restoring = command("restore", run_restore, [stdin], "check a backup and make it a vault again")
+    restoring.add_argument("backup", type=Path, metavar="BACKUP", help="the file from backup")
+    restoring.add_argument("vault", type=Path, metavar="VAULT", help="a name that is not taken")
     return parser
 
 
@@ -113,12 +144,13 @@ def parse_line(text: str) -> str:
     return text
 
 
-def parse_length(text: str) -> int:
-    if not (text.isascii() and text.isdigit() and MIN_LENGTH <= int(text) <= MAX_LENGTH):
-        raise argparse.ArgumentTypeError(
-            f"must be a whole number from {MIN_LENGTH} to {MAX_LENGTH}"
-        )
-    return int(text)
+def whole_number(low: int, high: int) -> Callable[[str], int]:
+    def parse(text: str) -> int:
+        if not (text.isascii() and text.isdigit() and low <= int(text) <= high):
+            raise argparse.ArgumentTypeError(f"must be a whole number from {low} to {high}")
+        return int(text)
+
+    return parse
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -154,14 +186,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def run_create(args: argparse.Namespace) -> None:
     source = answers(args, 1)
-    refuse_existing_file(args.vault)
+    refuse_bad_target(args.vault)
     create(args.vault, source.ask_new("New master password", MIN_MASTER_LENGTH))
     print("Created an empty vault. If you forget the master password, nobody can open it.")
 
 
 def run_add(args: argparse.Namespace) -> None:
     source = answers(args, 1 + (not args.generate) + args.note)
-    master = ask_master(args, source)
+    master = ask_master(args.vault, source)
     # This opens the vault one more time. But a wrong master password or a name that is taken
     # is an error now, and not after everything else is typed.
     check_free(args.vault, master, args.name)
@@ -175,7 +207,7 @@ def run_add(args: argparse.Namespace) -> None:
 
 
 def run_get(args: argparse.Namespace) -> None:
-    entry = get(args.vault, ask_master(args, answers(args, 1)), args.name)
+    entry = get(args.vault, ask_master(args.vault, answers(args, 1)), args.name)
     if args.only_password:
         print_password(entry.password)
         return
@@ -187,7 +219,7 @@ def run_get(args: argparse.Namespace) -> None:
 
 
 def run_list(args: argparse.Namespace) -> None:
-    found = names(args.vault, ask_master(args, answers(args, 1)))
+    found = names(args.vault, ask_master(args.vault, answers(args, 1)))
     for name in found:
         print(name)
     if not found:
@@ -195,7 +227,7 @@ def run_list(args: argparse.Namespace) -> None:
 
 
 def run_delete(args: argparse.Namespace) -> None:
-    delete(args.vault, ask_master(args, answers(args, 1)), args.name)
+    delete(args.vault, ask_master(args.vault, answers(args, 1)), args.name)
     print(f"Deleted {args.name!r}")
 
 
@@ -203,14 +235,53 @@ def run_generate(args: argparse.Namespace) -> None:
     print_password(generate(args.length or DEFAULT_LENGTH, symbols=not args.no_symbols))
 
 
+def run_change_master(args: argparse.Namespace) -> None:
+    source = answers(args, 2)
+    master = ask_master(args.vault, source)
+    names(args.vault, master)  # a wrong password is an error now, and not after the new one
+    change_master(args.vault, master, source.ask_new("New master password", MIN_MASTER_LENGTH))
+    print(
+        "Changed the master password. Backups and other copies still open with the old one. If "
+        "somebody else may know it, change the passwords in the vault too."
+    )
+
+
+def run_upgrade(args: argparse.Namespace) -> None:
+    master = ask_master(args.vault, answers(args, 1))
+    before, after = upgrade(args.vault, master, args.memory * 1024, args.passes)
+    if after == before:
+        print(f"Nothing to upgrade. One guess already takes {in_words(after)}.")
+    else:
+        print(f"One guess now takes {in_words(after)}. Before, it was {in_words(before)}.")
+
+
+def run_backup(args: argparse.Namespace) -> None:
+    source = answers(args, 1)
+    refuse_bad_target(args.backup)
+    count = copy(args.vault, ask_master(args.vault, source), args.backup)
+    print(
+        f"The backup is done. Entries: {count}. It will always open with the master password of "
+        "today, also after you change the one of the vault."
+    )
+
+
+def run_restore(args: argparse.Namespace) -> None:
+    source = answers(args, 1)
+    refuse_bad_target(args.vault)
+    master = ask_master(args.backup, source, "Master password of the backup")
+    print(f"The vault is back. Entries: {copy(args.backup, master, args.vault)}")
+
+
 def answers(args: argparse.Namespace, count: int) -> Terminal | StandardInput:
     return StandardInput(count) if args.stdin else Terminal()
 
 
-def ask_master(args: argparse.Namespace, source: Terminal | StandardInput) -> str:
+def ask_master(
+    path: Path, source: Terminal | StandardInput, question: str = "Master password"
+) -> str:
     # Reads the header, so nobody types the master password for a file that is no vault.
-    cost_of(read_file(args.vault))
-    return source.ask("Master password")
+    cost_of(read_file(path))
+    return source.ask(question)
 
 
 def print_password(password: str) -> None:
@@ -231,6 +302,10 @@ def visible(text: str) -> str:
     # A note or a password from another program can have control characters. A terminal
     # would obey them, for example delete the line above or change the title.
     return UNSAFE_IN_A_LINE.sub(lambda found: ascii(found[0])[1:-1], text)
+
+
+def in_words(cost: Cost) -> str:
+    return f"{cost.memory_kib / 1024:g} MiB of memory and {cost.passes} passes"
 
 
 def fail(message: str, code: int) -> int:

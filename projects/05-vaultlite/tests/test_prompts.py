@@ -65,6 +65,52 @@ def test_add_and_get(vault):
     assert shown.screen == "Master password: \r\nriver-stone \r\n"
 
 
+def test_change_master(vault):
+    new = b"another long password\n"
+    changed = run_in_terminal(
+        ["change-master", vault],
+        ("Master password: ", MASTER_LINE),
+        ("New master password: ", new),
+        ("New master password again: ", new),
+        env=UTF8,
+    )
+    assert changed.code == 0
+    assert "Changed the master password" in changed.screen
+    for secret in ("correct", "another"):
+        assert secret not in changed.screen
+    assert names(vault, "another long password") == ["mail"]
+
+
+def test_typing_mistake_in_the_new_master_password_changes_nothing(vault):
+    result = run_in_terminal(
+        ["change-master", vault],
+        ("Master password: ", MASTER_LINE),
+        ("New master password: ", b"another long password\n"),
+        ("New master password again: ", b"another long passwort\n"),
+        env=UTF8,
+    )
+    assert result.code == 2
+    assert "not the same" in result.screen
+    assert names(vault, MASTER) == ["mail"]
+
+
+def test_wrong_master_password_is_noticed_before_the_new_one_is_typed(vault):
+    result = run_in_terminal(["change-master", vault], ("Master password: ", b"wrong\n"), env=UTF8)
+    assert result.code == 4
+    assert "New master" not in result.screen
+
+
+def test_restore_asks_for_the_password_of_the_backup(vault, tmp_path):
+    # It can be an older one than the password of the vault.
+    result = run_in_terminal(
+        ["restore", vault, tmp_path / "restored.vault"],
+        ("Master password of the backup: ", MASTER_LINE),
+        env=UTF8,
+    )
+    assert result.code == 0
+    assert names(tmp_path / "restored.vault", MASTER) == ["mail"]
+
+
 @pytest.mark.parametrize(
     ("name", "answer", "code"), [("bank", b"wrong\n", 4), ("mail", MASTER_LINE, 1)]
 )

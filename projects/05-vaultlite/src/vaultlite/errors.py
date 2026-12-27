@@ -6,7 +6,7 @@ class VaultError(Exception):
 
 
 class UnusablePassword(VaultError):
-    """This text cannot be a password at all."""
+    """This text cannot be a password at all, or it is not a new one."""
 
 
 class PromptError(VaultError):
