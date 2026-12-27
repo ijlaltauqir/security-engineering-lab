@@ -10,14 +10,22 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from ipaddress import IPv4Address, IPv6Address
+from typing import NamedTuple
 
-from netsentry.packets import Packet
+from netsentry.packets import FLAGS, Packet
 from netsentry.reader import Summary
 
 # After a pause, the same addresses and ports are most likely used by a new conversation.
 IDLE = timedelta(minutes=5)
 # Every flow needs memory, and somebody who sends false addresses can make as many as he wants.
 MAX_FLOWS = 1_000_000
+
+
+class Question(NamedTuple):
+    """A TCP packet that wants to begin something."""
+
+    time: datetime
+    flags: int
 
 
 @dataclass(slots=True)
@@ -27,11 +35,23 @@ class Traffic:
     packets: int = 0
     bytes: int = 0
     flags: int = 0  # every TCP flag that was seen at least once
+    data: int = 0  # bytes that are not headers. Only counted for TCP
+    # The sum of all flags cannot tell this. SYN and then ACK looks the same as one SYN+ACK.
+    question: Question | None = None  # the first one
+    accepted: bool = False  # said "this port is open"
+    refused: bool = False  # said "this port is closed"
 
     def add(self, packet: Packet) -> None:
         self.packets += 1
         self.bytes += packet.size
         self.flags |= packet.flags
+        self.data += packet.data
+        if packet.is_question and self.question is None:
+            self.question = Question(packet.time, packet.flags)
+        if packet.is_answer and packet.flags & FLAGS["RST"]:
+            self.refused = True
+        elif packet.is_answer:
+            self.accepted = True
 
 
 @dataclass(slots=True)

@@ -18,14 +18,15 @@ README = Path(__file__).parents[1] / "README.md"
 def files(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Path("demo.pcapng").write_bytes(captures.pcapng(captures.demo()))
+    Path("scans.pcapng").write_bytes(captures.pcapng(captures.scans()))
     Path("hostile.pcapng").write_bytes(captures.hostile())
 
 
 @pytest.fixture
 def run(monkeypatch, capsys):
-    def _run(*arguments, stdin=b""):
+    def _run(*arguments, stdin=b"", command="flows"):
         monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(stdin)))
-        code = cli.main(["flows", *arguments])
+        code = cli.main([command, *arguments])
         captured = capsys.readouterr()
         return code, captured.out, captured.err
 
@@ -75,7 +76,90 @@ def test_the_name_of_every_flag(run, bit, name):
 
 def test_the_documented_exit_codes():
     # Scripts depend on these numbers.
-    assert (cli.EXIT_OK, cli.EXIT_USAGE, cli.EXIT_INCOMPLETE) == (0, 2, 3)
+    codes = cli.EXIT_OK, cli.EXIT_ATTACK, cli.EXIT_USAGE, cli.EXIT_INCOMPLETE
+    assert codes == (0, 1, 2, 3)
+
+
+def test_detect_prints_one_line_for_each_scan(run):
+    code, out, err = run("scans.pcapng", command="detect")
+    assert code == cli.EXIT_ATTACK
+    scans = [json.loads(line) for line in out.splitlines()]
+    assert scans[1] == {
+        "alert": "port_scan",
+        "technique": "T1046",
+        "rules": ["horizontal"],
+        "source": "192.0.2.66",
+        "source_addresses": 1,
+        "first": "2026-01-01T00:00:20.100000+00:00",
+        "last": "2026-01-01T00:00:23+00:00",
+        "probes": {"syn": 30},
+        "most_ports": {"host": "192.0.2.101", "ports": 1},
+        "most_hosts": {"port": 445, "hosts": 30},
+        "open": [{"host": "192.0.2.107", "port": 445}],
+        "open_total": 1,
+    }
+    assert [scan["rules"] for scan in scans] == [["vertical"], ["horizontal"], ["strange_flags"]]
+    assert err.startswith("netsentry: port scans 3\nnetsentry: packets ")
+
+
+def test_flows_does_not_judge(run):
+    code, _, err = run("scans.pcapng", command="flows")
+    assert code == cli.EXIT_OK
+    assert "scans" not in err
+
+
+def test_detect_without_an_attack(run):
+    code, out, err = run("demo.pcapng", command="detect")
+    assert (code, out) == (cli.EXIT_OK, "")
+    assert err.startswith("netsentry: port scans 0\n")
+
+
+def test_an_attack_in_a_damaged_capture_is_shown_but_the_result_is_incomplete(run):
+    # Code 1 would say "this is all". Maybe the worst part is in the packets that were refused.
+    bad = [(99, captures.ethernet(captures.ipv4(captures.CLIENT, captures.SERVER, 6, b"")))]
+    data = captures.pcapng(captures.scans() + bad)
+    code, out, err = run("-", stdin=data, command="detect")
+    assert code == cli.EXIT_INCOMPLETE
+    assert len(out.splitlines()) == 3
+    assert "the result is incomplete" in err
+
+
+def test_no_attack_in_a_damaged_capture_is_not_a_pass(run):
+    code, out, _ = run("hostile.pcapng", command="detect")
+    assert (code, out) == (cli.EXIT_INCOMPLETE, "")
+
+
+def test_a_network_is_only_named_if_there_were_several_addresses(run):
+    for addresses, source in ((1, "2001:db8:bad::1"), (2, "2001:db8:bad::/64")):
+        frames = []
+        for port in range(20):
+            address = f"2001:db8:bad::{port % addresses + 1}"
+            frames += captures.probe(address, captures.CLIENT6, port, at=port)
+        _, out, _ = run("-", stdin=captures.pcap(frames), command="detect")
+        scan = json.loads(out)
+        assert (scan["source"], scan["source_addresses"]) == (source, addresses)
+
+
+def test_a_host_that_says_open_for_every_port_gives_a_short_alert(run):
+    frames = []
+    for port in range(1, 5001):
+        frames += captures.probe(captures.ATTACKER, captures.SERVER, port, answer="open")
+    _, out, _ = run("-", stdin=captures.pcap(frames), command="detect")
+    scan = json.loads(out)
+    assert scan["open_total"] == 5000
+    assert [target["port"] for target in scan["open"]] == list(range(1, 101))
+
+
+def test_the_most_scanned_host_and_port(run):
+    frames = []
+    for host, ports in (("192.0.2.1", 3), ("192.0.2.2", 20), ("192.0.2.3", 5)):
+        for port in range(1, ports + 1):
+            frames += captures.probe(captures.ATTACKER, host, 10 + port // 5, sport=port)
+            frames += captures.probe(captures.ATTACKER, host, 100 + port)
+    _, out, _ = run("-", stdin=captures.pcap(frames), command="detect")
+    scan = json.loads(out)
+    assert scan["most_ports"] == {"host": "192.0.2.2", "ports": 25}
+    assert scan["most_hosts"] == {"port": 10, "hosts": 3}
 
 
 def test_standard_input(run):
@@ -110,8 +194,9 @@ def test_many_bad_packets_give_a_short_message(run):
         (captures.pcap([(0, captures.ethernet(b"\0" * 28, captures.ARP))]), "no IP packets"),
     ],
 )
-def test_the_wrong_file_is_not_a_pass(run, data, message):
-    code, out, err = run("-", stdin=data)
+@pytest.mark.parametrize("command", ["flows", "detect"])
+def test_the_wrong_file_is_not_a_pass(run, data, message, command):
+    code, out, err = run("-", stdin=data, command=command)
     assert (code, out) == (cli.EXIT_INCOMPLETE, "")
     assert message in err
 
@@ -123,7 +208,10 @@ def test_a_file_that_cannot_be_opened(run, name):
     assert err.startswith("netsentry: cannot read")
 
 
-@pytest.mark.parametrize("arguments", [[], ["flows"], ["flows", "a", "b"], ["flow", "a"]])
+@pytest.mark.parametrize(
+    "arguments",
+    [[], ["flows"], ["flows", "a", "b"], ["flow", "a"], ["detect"], ["detect", "a", "b"]],
+)
 def test_usage_errors(arguments):
     with pytest.raises(SystemExit) as error:
         cli.main(arguments)
@@ -132,19 +220,23 @@ def test_usage_errors(arguments):
 
 def test_the_examples_in_the_readme_are_real(run):
     examples = re.findall(
-        r"^\$ netsentry flows (\S+)\n(.*?)(?=^\$|^```)", README.read_text(), re.M | re.S
+        r"^\$ netsentry (flows|detect) (\S+)\n(.*?)(?=^\$|^```)", README.read_text(), re.M | re.S
     )
-    assert {name for name, _ in examples} == {"demo.pcapng", "hostile.pcapng"}
-    for name, shown in examples:
-        _, out, err = run(name)
+    assert {(command, name) for command, name, _ in examples} == {
+        ("flows", "demo.pcapng"),
+        ("detect", "scans.pcapng"),
+        ("flows", "hostile.pcapng"),
+    }
+    for command, name, shown in examples:
+        _, out, err = run(name, command=command)
         assert shown == out + err
 
 
-def start(name, stdout):
+def start(name, stdout, command="flows"):
     # With this variable Python never keeps output back, and a missing flush stays unseen.
     env = {key: value for key, value in os.environ.items() if key != "PYTHONUNBUFFERED"}
     return subprocess.Popen(  # noqa: S603  the command is fixed
-        [sys.executable, "-m", "netsentry", "flows", name],
+        [sys.executable, "-m", "netsentry", command, name],
         stdout=stdout,
         stderr=subprocess.PIPE,
         text=True,
@@ -168,9 +260,10 @@ def test_a_closed_pipe_is_not_a_success():
 
 
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
-def test_a_full_disk_is_not_a_success():
+@pytest.mark.parametrize(("command", "name"), [("flows", "demo"), ("detect", "scans")])
+def test_a_full_disk_is_not_a_success(command, name):
     with open("/dev/full", "wb") as full:
-        process = start("demo.pcapng", full)
+        process = start(f"{name}.pcapng", full, command)
         _, errors = process.communicate(timeout=20)
     assert process.returncode == cli.EXIT_INCOMPLETE
     assert "No space left" in errors

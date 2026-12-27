@@ -2,20 +2,20 @@ from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 
 import pytest
-from captures import ACK, ATTACKER, CLIENT, FIN, SERVER, SYN
+from captures import ACK, ATTACKER, CLIENT, FIN, RST, SERVER, SYN
 
-from netsentry.flows import IDLE, collect_flows
+from netsentry.flows import IDLE, Question, collect_flows
 from netsentry.packets import Packet
 from netsentry.reader import Summary
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def packet(source, destination, *, flags=0, at=0.0, protocol="tcp", size=40, is_answer=False):
+def packet(source, destination, *, flags=0, at=0.0, protocol="tcp", size=40, **more):
     (address1, port1), (address2, port2) = source, destination
     time = NOW + timedelta(seconds=at)
     ends = ip_address(address1), port1, ip_address(address2), port2
-    return Packet(time, protocol, *ends, size, flags, is_answer)
+    return Packet(time, protocol, *ends, size, flags, **more)
 
 
 def collect(*packets):
@@ -124,6 +124,30 @@ def test_protocols_without_ports():
         packet(here, there, protocol="icmp"), packet(there, here, protocol="icmp", at=1)
     )
     assert (flow.sent.packets, flow.received.packets) == (1, 1)
+
+
+def test_what_each_side_wanted_is_kept():
+    (flow,) = collect(
+        packet(HERE, THERE, flags=ACK, data=5, at=0),
+        packet(HERE, THERE, flags=SYN, data=7, at=1, is_question=True),
+        packet(HERE, THERE, flags=FIN, at=2, is_question=True),
+        packet(THERE, HERE, flags=RST | ACK, at=3),
+    )
+    # The first question and its own time, not the start of the flow.
+    assert flow.sent.question == Question(NOW + timedelta(seconds=1), SYN)
+    assert (flow.sent.data, flow.received.data) == (12, 0)
+    assert flow.received.question is None
+    # This reset can be the end of an old connection.
+    assert (flow.received.accepted, flow.received.refused) == (False, False)
+
+
+@pytest.mark.parametrize(
+    ("flags", "accepted", "refused"), [(SYN | ACK, True, False), (RST | ACK, False, True)]
+)
+def test_an_answer_says_yes_or_no(flags, accepted, refused):
+    (flow,) = collect(packet(THERE, HERE, flags=flags, is_answer=True))
+    assert (flow.received.accepted, flow.received.refused) == (accepted, refused)
+    assert (flow.sent.accepted, flow.sent.refused) == (False, False)
 
 
 def test_too_many_flows_stop_the_program_and_not_the_computer():

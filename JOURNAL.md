@@ -3,6 +3,49 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-27: 06 netsentry, port scans
+
+**Built:** the command `netsentry detect`. It finds SYN, FIN, NULL and Xmas scans in a recording: many ports
+of one host (vertical), or one port of many hosts (horizontal). One scan is one alert, and the alert also
+says which ports were open. The project has 318 tests now.
+
+**Main idea:** two steps, both in `scans.py`. First, `kind_of_probe` looks at one flow: was this only the
+question "are you open?", or did the two really talk? Then `Window` counts how many different ports and
+hosts one source asked in 5 minutes. This is the same idea as in loghunter. A client who talks to 200
+servers gives no alert, because he really talks to them.
+
+**Security point:** believe the side that wins nothing with a lie. A scanner can send `ACK` and data to a
+closed port, and then his part looks like a normal conversation. But he cannot make the port say "open". So
+the reply decides, and not the question. And a NULL packet is never normal, so one is enough for an alert. A
+`SYN` without success is often normal, so there I need 15 ports or 25 hosts. These numbers are my choice.
+
+I tested with real `nmap` and `masscan` scans between two virtual network cards. It found all SYN, FIN, NULL
+and Xmas scans, also with `-f` and with false answers first. 180 normal downloads gave no alert. It does not
+find `-sA`, `-sM`, UDP, ping sweeps and very slow scans. This is in the Limits.
+
+**A bug found in review:** `flows.py` kept only the sum of all flags. If the attacker sends `SYN` and then
+`ACK`, the sum is the same as one `SYN+ACK`. So it looked as if he had said "open", and a victim who never
+sent one packet was the scanner! Now `Traffic` also keeps `accepted`, `refused` and the first `question`.
+
+Then I broke the code in hundreds of small ways to look for gaps in the tests. One of them showed the same
+mistake in another form. If the attacker sends a false `SYN+ACK` first, always from a new port, and the victim is
+silent, there were two alerts, and one had the wrong name. The line `if reply.question` stops this. At the
+end the tests noticed 864 of 941 changes. The others are mostly type hints and the words of messages.
+
+A smaller one: nmap with `SYN` and `FIN` together was a normal `SYN` for me, until I saw the real scan.
+
+**Can you explain it?**
+1. In an Xmas scan, an open port and a firewall look the same. Why? And why does a SYN scan see the difference?
+2. A client opens 200 websites in one minute and gives no alert. A scanner with 25 hosts does. What must be
+   in the packets of the client that is not there for the scanner?
+3. `nmap -f` hides its questions, and netsentry still names the right computer. Which packets does it use
+   for this? And why is an `unseen` alert a weaker proof than a `syn` alert?
+
+**Try it yourself:** scan your own computer. Start `sudo tcpdump -i lo -w my.pcap`, run `nmap -p 1-100 127.0.0.1`
+in a second terminal, stop tcpdump, and run `netsentry detect my.pcap`. Try it again with `-p 1-14`. Then
+delete the two lines that begin with `if reply.question` in `scans.py`. Which test fails, and who gets the
+blame? At last, change `ports` in `Limits` to 5. Which normal programs would give an alert now?
+
 ## 2026-12-27: 06 netsentry, from packets to flows
 
 **Built:** the first part of project 06. `netsentry flows` reads a recording of network traffic (pcap or

@@ -76,6 +76,8 @@ class Packet:
     destination_port: int | None
     size: int  # with the IP header, but without the Ethernet header
     flags: int = 0  # of TCP
+    data: int = 0  # bytes after the TCP header
+    is_question: bool = False  # wants to begin something with TCP
     is_answer: bool = False  # surely sent by the side that did not begin
 
 
@@ -86,6 +88,7 @@ class IpPacket:
     size: int
     protocol: int
     content: bytes
+    length: int  # of the content, with the bytes that were not saved
     whole: bool  # False if a part of it is in another fragment, or was not saved
 
 
@@ -156,6 +159,7 @@ def _decode_ipv4(data: bytes, missing: int) -> IpPacket | None:
         size,
         protocol,
         content=data[header:size],
+        length=size - header,
         whole=not missing and not more_follow,
     )
 
@@ -199,6 +203,7 @@ def _decode_ipv6(data: bytes, missing: int) -> IpPacket | None:
         size,
         protocol,
         content=data[position:],
+        length=size - position,
         whole=not missing and not more_follow,
     )
 
@@ -221,7 +226,8 @@ def _is_unsplit(length: int, available: int) -> bool:
 def _decode_tcp(time: datetime, ip: IpPacket) -> Packet:
     _check_header("TCP", TCP_HEADER, ip)
     source_port, destination_port, sequence, rest = TCP_HEADER.unpack_from(ip.content)
-    _check_length("TCP", TCP_HEADER, ip, (rest >> 12) * 4)
+    header = (rest >> 12) * 4
+    _check_length("TCP", TCP_HEADER, ip, header)
     flags = rest & 0x1FF
 
     # "Yes, the port is open", or "no, it is closed". A reset can also end an old connection,
@@ -238,6 +244,9 @@ def _decode_tcp(time: datetime, ip: IpPacket) -> Packet:
         destination_port,
         ip.size,
         flags,
+        data=max(0, ip.length - header),  # 0 if the header goes on in the next fragment
+        # In a conversation, every packet has ACK. Without it, somebody knocks at the door.
+        is_question=not flags & RST_ACK,
         is_answer=accepted or refused,
     )
 

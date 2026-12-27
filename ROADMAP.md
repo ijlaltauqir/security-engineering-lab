@@ -59,7 +59,7 @@ plan, but it hides damaged packets. The project README has the details.
 Teaches: TCP/IP in practice, protocol abuse, detection tuning.
 
 - [x] Read pcap and pcapng into flow records. Generate test captures in code. Survive malformed packets.
-- [ ] Detect SYN, FIN, NULL and Xmas scans, both vertical and horizontal.
+- [x] Detect SYN, FIN, NULL and Xmas scans, both vertical and horizontal.
 - [ ] Detect ARP spoofing and rogue gateway changes.
 - [ ] Detect DNS tunnelling from label length, entropy and query volume per domain.
 - [ ] Detect beaconing from regular connection timing, and cleartext credentials (redacted) in HTTP and FTP.

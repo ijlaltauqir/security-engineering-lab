@@ -3,7 +3,7 @@
 This file does not use netsentry. If the tests built packets with the same code that reads
 them, one wrong idea could be on both sides, and no test would notice.
 
-    python tests/captures.py     writes demo.pcapng and hostile.pcapng into the current folder
+    python tests/captures.py     writes demo, scans and hostile.pcapng into the current folder
 """
 
 import struct
@@ -63,16 +63,52 @@ def ethernet(content, network=None, vlans=()):
     return frame.ljust(60, b"\0")  # a network card fills up short frames
 
 
+def segment(source, destination, sport, dport, flags, data=b"", seq=1000):
+    """One TCP packet in its frame."""
+    build = ipv6 if ":" in source else ipv4
+    return ethernet(build(source, destination, TCP, tcp(sport, dport, flags, data, seq=seq)))
+
+
+def probe(source, target, port, *, at=0.0, flags=SYN, answer="closed", sport=40000, data=b""):
+    """One question of a scanner, and what the target says to it."""
+    frames = [(at, segment(source, target, sport, port, flags, data))]
+    if answer == "closed":
+        frames.append((at + 0.01, segment(target, source, port, sport, RST | ACK, seq=0)))
+    if answer == "open":
+        frames.append((at + 0.01, segment(target, source, port, sport, SYN | ACK)))
+        # The computer of the scanner knows nothing about the question of nmap, so it says no.
+        frames.append((at + 0.02, segment(source, target, sport, port, RST)))
+    return frames
+
+
+def talk(client, server, port, *, at=0.0, sport=50000, sent=b"GET /", received=b"200 OK"):
+    """A normal conversation. An empty text is not sent."""
+    frames = [
+        segment(client, server, sport, port, SYN),
+        segment(server, client, port, sport, SYN | ACK),
+        segment(client, server, sport, port, ACK),
+    ]
+    if sent:
+        frames.append(segment(client, server, sport, port, PSH | ACK, sent))
+        frames.append(segment(server, client, port, sport, ACK))
+    if received:
+        frames.append(segment(server, client, port, sport, PSH | ACK, received))
+    frames.append(segment(client, server, sport, port, FIN | ACK))
+    frames.append(segment(server, client, port, sport, FIN | ACK))
+    frames.append(segment(client, server, sport, port, ACK))
+    return [(at + step / 100, frame) for step, frame in enumerate(frames)]
+
+
 def pcap(frames, *, order="<", nano=False, link=ETHERNET):
     """frames: a list of (seconds after START, bytes), and maybe the length in the network."""
     ticks = 1_000_000_000 if nano else 1_000_000
     magic = 0xA1B23C4D if nano else 0xA1B2C3D4
-    result = struct.pack(order + "IHHiIII", magic, 2, 4, 0, 0, 262_144, link)
+    parts = [struct.pack(order + "IHHiIII", magic, 2, 4, 0, 0, 262_144, link)]
     for seconds, data, *length in frames:
         whole, fraction = divmod(START * ticks + round(seconds * ticks), ticks)
         sizes = len(data), *(length or [len(data)])
-        result += struct.pack(order + "IIII", whole, fraction, *sizes) + data
-    return result
+        parts += struct.pack(order + "IIII", whole, fraction, *sizes), data
+    return b"".join(parts)
 
 
 def block(block_type, body, *, order="<", length=None):
@@ -129,6 +165,23 @@ def demo():
     ]
 
 
+def scans():
+    """Three scans, and a normal client who talks to more computers than the scanners."""
+    frames = []
+    for number in range(40):
+        frames += talk(CLIENT, f"198.51.100.{100 + number}", 443, at=number, sport=50000 + number)
+    for port in range(20, 45):
+        answer = "open" if port in (22, 25) else "closed"
+        frames += probe(ATTACKER, SERVER, port, at=5 + port / 10, answer=answer)
+    for host in range(101, 131):
+        answer = "open" if host == 107 else "silent"
+        frames += probe("192.0.2.66", f"192.0.2.{host}", 445, at=10 + host / 10, answer=answer)
+    for port in (22, 80, 3389):
+        flags = FIN | PSH | URG
+        frames += probe("203.0.113.99", SERVER, port, at=30 + port / 1000, flags=flags)
+    return sorted(frames, key=lambda frame: frame[0])
+
+
 def hostile():
     """Tricks that hide something, or that make a reader see something false."""
     syn, fake = tcp(40000, 22, SYN), tcp(22, 40000, SYN)
@@ -157,5 +210,6 @@ def hostile():
 
 if __name__ == "__main__":
     Path("demo.pcapng").write_bytes(pcapng(demo()))
+    Path("scans.pcapng").write_bytes(pcapng(scans()))
     Path("hostile.pcapng").write_bytes(hostile())
-    print("wrote demo.pcapng and hostile.pcapng")
+    print("wrote demo.pcapng, scans.pcapng and hostile.pcapng")

@@ -83,6 +83,40 @@ def test_which_packets_are_surely_an_answer(flags, seq, is_answer):
     assert look4(TCP, tcp(1, 2, flags, seq=seq)).is_answer == is_answer
 
 
+def test_a_question_is_everything_without_ack_and_rst():
+    for flags in range(0x200):
+        packet = look4(TCP, tcp(1, 2, flags))
+        assert packet.is_question == (not flags & ACK and not flags & RST)
+
+
+@pytest.mark.parametrize("look_at", [look4, look6])
+@pytest.mark.parametrize("words", [5, 8])
+def test_the_zeros_that_fill_up_a_frame_are_not_data(look_at, words):
+    options = b"\1" * (words - 5) * 4
+    assert look_at(TCP, tcp(1, 2, 0, options, words=words)).data == 0
+    assert look_at(TCP, tcp(1, 2, ACK, options + b"hello", words=words)).data == 5
+
+
+def test_data_is_counted_even_if_the_capture_did_not_save_it():
+    # tcpdump -s 60 saves only the headers.
+    for whole in (
+        ethernet(ipv4(CLIENT, SERVER, TCP, tcp(1, 2, ACK, b"x" * 500))),
+        ethernet(ipv6(ATTACKER6, CLIENT6, TCP, tcp(1, 2, ACK, b"x" * 500))),
+    ):
+        assert look(whole[:80], length=len(whole)).data == 500
+
+
+def test_a_first_fragment_that_ends_inside_the_tcp_options_has_no_data():
+    packet = look4(TCP, tcp(1, 2, SYN, b"\1" * 4, words=15), more=True)
+    assert packet.data == 0
+
+
+def test_only_tcp_has_data_and_questions():
+    # Without flags, a UDP packet must not look like a NULL scan.
+    packet = look4(UDP, udp(1, 2, b"hello"))
+    assert (packet.flags, packet.data, packet.is_question, packet.is_answer) == (0, 0, False, False)
+
+
 def test_udp_over_ipv6():
     assert look6(UDP, udp(5353, 53, b"question")) == Packet(
         time=NOW,
