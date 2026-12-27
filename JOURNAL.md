@@ -3,6 +3,50 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-27: 06 netsentry, from packets to flows
+
+**Built:** the first part of project 06. `netsentry flows` reads a recording of network traffic (pcap or
+pcapng) and prints one line for every conversation: who began, with whom, how many packets and bytes in
+each direction, and which TCP flags. It has 218 tests. All test traffic is built in code. It does not find
+attacks yet.
+
+**Main idea:** a packet is only bytes, with one header inside the other: Ethernet, IP, TCP. A header has a
+fixed plan, so `struct` can read it with one line, such as `>HHI4xH6x` for TCP in `packets.py`. Then
+`flows.py` puts question and answer together. They have the same two ends in the other order, so the key
+is a `frozenset`, which has no order.
+
+**Security point:** the sender wrote every byte, and he may be the attacker. So a length is only a claim,
+and it must fit to the bytes that are really there. And "I could not read this" is never the same as
+"nothing was there": a bad packet gives exit code 3.
+
+The roadmap said to use the library dpkt. I tested it with damaged files first. It ends at a block with
+the length 0 and gives no error. It reads a false port number from the middle of an IPv6 message. And it
+crashes on some packets that are correct. Each point is a place to hide, so I decided to read the headers
+without it. This is my decision and not yours, so tell me if you want dpkt back.
+
+**A bug found in review:** I recorded real `nmap` scans between two virtual network cards. With `nmap -f`,
+the questions are split into small pieces, and netsentry refuses them. Only the answers "closed" were left.
+So the scanned server was the source of 201 flows, and it looked like the attacker! Now `_decode_tcp`
+knows which packets are surely an answer: `SYN+ACK`, and `RST+ACK` with the sequence number 0.
+
+Two more: a second fragment could write new flags over the first one, and this was exit code 0. And an
+empty IPv6 packet is allowed to have the length 0, but I refused it. A test that I wrote for a gap found
+this one. I had broken the code in 593 ways to look for gaps. At the end it was 609 ways, and the tests
+noticed 563. The other 46 are mostly exact limits, such as 262,145 in place of 262,144.
+
+**Can you explain it?**
+1. `nmap -f` sends only 8 bytes of TCP in the first fragment. What is in these 8 bytes, what is missing, and
+   why does this help an attacker?
+2. A closed port answers a `SYN` with `RST+ACK` and the sequence number 0. Why does netsentry not say that
+   every `RST` is an answer?
+3. A block in the file says that its length is 0. Why does netsentry stop there, and not skip the block and
+   continue?
+
+**Try it yourself:** run `python tests/captures.py`, open `demo.pcapng` in Wireshark, and find the three
+flows there. Then record your own computer for one minute with `sudo tcpdump -i any -w my.pcap` and look for
+the flow with the most bytes. At last, delete the line `_check_later_fragment(protocol, offset)` in
+`packets.py`. Which tests fail, and what could an attacker do now?
+
 ## 2026-12-27: 05 vaultlite, weak passwords and the threat model
 
 **Built:** the command `audit`. It finds passwords that are easy to guess, that are used twice, or that

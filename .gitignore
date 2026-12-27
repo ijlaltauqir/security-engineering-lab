@@ -15,3 +15,6 @@ build/
 *.vault.lock
 .vaultlite-*
 *.sqlite3
+# real network traffic is personal data
+*.pcap
+*.pcapng

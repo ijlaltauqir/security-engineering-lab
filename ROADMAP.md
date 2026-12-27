@@ -54,10 +54,11 @@ Teaches: key derivation, authenticated encryption, nonce handling. Never invent 
 
 ## 06 netsentry (Medium)
 
-Offline intrusion detection for packet captures. Python with `dpkt`.
+Offline intrusion detection for packet captures. Python, standard library only. `dpkt` was the
+plan, but it hides damaged packets. The project README has the details.
 Teaches: TCP/IP in practice, protocol abuse, detection tuning.
 
-- [ ] Read pcap and pcapng into flow records. Generate test captures in code. Survive malformed packets.
+- [x] Read pcap and pcapng into flow records. Generate test captures in code. Survive malformed packets.
 - [ ] Detect SYN, FIN, NULL and Xmas scans, both vertical and horizontal.
 - [ ] Detect ARP spoofing and rogue gateway changes.
 - [ ] Detect DNS tunnelling from label length, entropy and query volume per domain.
