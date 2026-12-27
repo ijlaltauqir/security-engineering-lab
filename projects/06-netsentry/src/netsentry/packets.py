@@ -14,14 +14,16 @@ from ipaddress import IPv4Address, IPv6Address
 
 from netsentry.capture import BadPacket, Frame
 
-IPV4, IPV6 = 0x0800, 0x86DD
+IPV4, IPV6, ARP = 0x0800, 0x86DD, 0x0806
 VLAN_TAGS = {0x8100, 0x88A8}
 
-# Link types that say what comes next: the position of this type, and the length of the header.
+ETHERNET = 1
+# Link types that say what comes next: the position of this type, the length of the header, and
+# the position of the MAC address of the sender.
 TYPED_LINKS = {
-    1: (12, 14),  # Ethernet
-    113: (14, 16),  # Linux "cooked", from tcpdump -i any
-    276: (0, 20),  # the newer version of it
+    ETHERNET: (12, 14, 6),
+    113: (14, 16, 6),  # Linux "cooked", from tcpdump -i any
+    276: (0, 20, 12),  # the newer version of it
 }
 # Link types that begin with the IP header, after this number of bytes.
 IP_LINKS = {12: 0, 101: 0, 228: 0, 229: 0, 0: 4, 108: 4}
@@ -33,6 +35,11 @@ IPV6_HEADER = struct.Struct(">4xHBx16s16s")
 EXTENSION_HEADER = struct.Struct(">BBH4x")
 TCP_HEADER = struct.Struct(">HHI4xH6x")
 UDP_HEADER = struct.Struct(">HHH2x")
+ARP_MESSAGE = struct.Struct(">HHBBH6s4s6x4s")
+
+# ARP for IPv4 in a normal network. Linux believes a message of both hardware types.
+ARP_HARDWARE = {1, 6}
+ARP_QUESTION, ARP_ANSWER = 1, 2
 
 TCP, UDP = 6, 17
 PROTOCOLS = {1: "icmp", 2: "igmp", 47: "gre", 50: "esp", 58: "icmpv6"}
@@ -79,6 +86,22 @@ class Packet:
     data: int = 0  # bytes after the TCP header
     is_question: bool = False  # wants to begin something with TCP
     is_answer: bool = False  # surely sent by the side that did not begin
+    next_hop: bytes | None = None  # the MAC address that this packet was handed to
+
+
+@dataclass(frozen=True, slots=True)
+class ArpMessage:
+    """ "I have the IP address `address`, and my network card is `mac`."
+
+    A question says this too, so that the other side can answer. Nothing in it is ever checked.
+    """
+
+    time: datetime
+    mac: bytes
+    address: IPv4Address
+    target: IPv4Address  # who should hear it, or in a question: who is wanted
+    is_question: bool
+    sent_by: bytes  # the MAC address in the frame around it. Normally the same as mac
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,9 +115,11 @@ class IpPacket:
     whole: bool  # False if a part of it is in another fragment, or was not saved
 
 
-def decode(frame: Frame) -> Packet | Skipped:
+def decode(frame: Frame) -> Packet | ArpMessage | Skipped:
     """Raises BadPacket if the headers are damaged, or if they contradict each other."""
     network, data = _network_layer(frame)
+    if network == ARP:
+        return _decode_arp(frame, data)
     if network not in (IPV4, IPV6):
         return Skipped.NOT_IP
     if data and _version(data) != (4 if network == IPV4 else 6):
@@ -103,12 +128,15 @@ def decode(frame: Frame) -> Packet | Skipped:
     ip = _decode_ipv4(data, missing) if network == IPV4 else _decode_ipv6(data, missing)
     if ip is None:
         return Skipped.LATER_FRAGMENT
+    # Only Ethernet says who receives the frame. An Ethernet frame begins with it.
+    next_hop = frame.data[:6] if frame.link_type == ETHERNET else None
     if ip.protocol == TCP:
-        return _decode_tcp(frame.time, ip)
+        return _decode_tcp(frame.time, ip, next_hop)
     if ip.protocol == UDP:
-        return _decode_udp(frame.time, ip)
+        return _decode_udp(frame.time, ip, next_hop)
     name = PROTOCOLS.get(ip.protocol, f"ip-{ip.protocol}")
-    return Packet(frame.time, name, ip.source, None, ip.destination, None, ip.size)
+    ends = ip.source, None, ip.destination, None
+    return Packet(frame.time, name, *ends, ip.size, next_hop=next_hop)
 
 
 def _version(data: bytes) -> int:
@@ -126,7 +154,7 @@ def _network_layer(frame: Frame) -> tuple[int, bytes]:
     if frame.link_type not in TYPED_LINKS:
         raise BadPacket(f"link type {frame.link_type} is not supported")
 
-    type_position, position = TYPED_LINKS[frame.link_type]
+    type_position, position, _ = TYPED_LINKS[frame.link_type]
     try:
         network = struct.unpack_from(">H", data, type_position)[0]
         while network in VLAN_TAGS:
@@ -135,6 +163,29 @@ def _network_layer(frame: Frame) -> tuple[int, bytes]:
     except struct.error:
         raise BadPacket("the link header is not complete") from None
     return network, data[position:]
+
+
+def _decode_arp(frame: Frame, data: bytes) -> ArpMessage:
+    if len(data) < ARP_MESSAGE.size:
+        raise BadPacket("the ARP message is not complete")
+    hardware, network, mac_size, address_size, kind, mac, address, target = ARP_MESSAGE.unpack_from(
+        data
+    )
+    if (
+        hardware not in ARP_HARDWARE
+        or (network, mac_size, address_size) != (IPV4, 6, 4)
+        or kind not in (ARP_QUESTION, ARP_ANSWER)
+    ):
+        raise BadPacket("an unknown kind of ARP message")
+    position = TYPED_LINKS[frame.link_type][2]
+    return ArpMessage(
+        frame.time,
+        mac,
+        IPv4Address(address),
+        IPv4Address(target),
+        is_question=kind == ARP_QUESTION,
+        sent_by=frame.data[position : position + 6],
+    )
 
 
 def _decode_ipv4(data: bytes, missing: int) -> IpPacket | None:
@@ -223,7 +274,7 @@ def _is_unsplit(length: int, available: int) -> bool:
     return length == 0 and available > NORMAL_PACKET
 
 
-def _decode_tcp(time: datetime, ip: IpPacket) -> Packet:
+def _decode_tcp(time: datetime, ip: IpPacket, next_hop: bytes | None) -> Packet:
     _check_header("TCP", TCP_HEADER, ip)
     source_port, destination_port, sequence, rest = TCP_HEADER.unpack_from(ip.content)
     header = (rest >> 12) * 4
@@ -248,14 +299,16 @@ def _decode_tcp(time: datetime, ip: IpPacket) -> Packet:
         # In a conversation, every packet has ACK. Without it, somebody knocks at the door.
         is_question=not flags & RST_ACK,
         is_answer=accepted or refused,
+        next_hop=next_hop,
     )
 
 
-def _decode_udp(time: datetime, ip: IpPacket) -> Packet:
+def _decode_udp(time: datetime, ip: IpPacket, next_hop: bytes | None) -> Packet:
     _check_header("UDP", UDP_HEADER, ip)
     source_port, destination_port, length = UDP_HEADER.unpack_from(ip.content)
     _check_length("UDP", UDP_HEADER, ip, length)
-    return Packet(time, "udp", ip.source, source_port, ip.destination, destination_port, ip.size)
+    ends = ip.source, source_port, ip.destination, destination_port
+    return Packet(time, "udp", *ends, ip.size, next_hop=next_hop)
 
 
 def _check_header(name: str, header: struct.Struct, ip: IpPacket) -> None:

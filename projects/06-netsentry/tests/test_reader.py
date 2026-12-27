@@ -3,7 +3,6 @@ import random
 
 from captures import (
     ACK,
-    ARP,
     ATTACKER,
     CLIENT,
     RST,
@@ -20,21 +19,27 @@ from captures import (
     pcap,
     pcapng,
     section,
+    spoofing,
     tcp,
 )
 
+from netsentry.arp import ArpWatch
 from netsentry.flows import collect_flows
 from netsentry.packets import Skipped
 from netsentry.reader import MAX_PROBLEMS_KEPT, Summary, read_packets
 
 GOOD = ethernet(ipv4(CLIENT, SERVER, TCP, tcp(1, 2, SYN)))
 FRAGMENT = ethernet(ipv4(CLIENT, SERVER, TCP, b"rest", fragment=1480))
+NOT_IP = ethernet(b"\0" * 28, 0x88CC)
 BAD = ethernet(ipv4(CLIENT, SERVER, TCP, tcp(1, 2, SYN), length=999))
 
 
 def read(data):
     summary = Summary()
-    return collect_flows(read_packets(io.BytesIO(data), summary), summary), summary
+    watch = ArpWatch(summary)
+    flows = collect_flows(watch.follow(read_packets(io.BytesIO(data), summary)), summary)
+    watch.find_spoofing()  # must not stop the program either
+    return flows, summary
 
 
 def test_both_formats_give_the_same_flows():
@@ -46,7 +51,7 @@ def test_both_formats_give_the_same_flows():
 
 
 def test_every_packet_is_counted_once():
-    frames = [GOOD, ethernet(b"\0" * 28, ARP), FRAGMENT, BAD, GOOD, GOOD]
+    frames = [GOOD, NOT_IP, FRAGMENT, BAD, GOOD, GOOD]
     _, summary = read(pcap([(0, frame) for frame in frames]))
     assert (summary.packets, summary.in_flows, summary.bad) == (6, 3, 1)
     assert summary.skipped == {Skipped.NOT_IP: 1, Skipped.LATER_FRAGMENT: 1}
@@ -74,13 +79,13 @@ def test_a_cut_file_gives_what_is_there_and_says_so():
 
 
 def test_skipped_packets_alone_do_not_make_a_problem():
-    _, summary = read(pcap([(0, GOOD), (0, ethernet(b"\0" * 28, ARP)), (0, FRAGMENT)]))
+    _, summary = read(pcap([(0, GOOD), (0, NOT_IP), (0, FRAGMENT)]))
     assert summary.complete
 
 
 def test_a_capture_without_any_ip_packet_is_never_complete():
     # It is most likely the wrong file, and "no attack found" would then be a lie.
-    for frames in ([], [(0, ethernet(b"\0" * 28, ARP))], [(0, FRAGMENT)]):
+    for frames in ([], [(0, NOT_IP)], [(0, FRAGMENT)]):
         assert not read(pcap(frames))[1].complete
 
 
@@ -93,7 +98,7 @@ def test_no_trick_in_the_hostile_file_is_believed():
 
 def test_random_damage_to_the_file_never_stops_the_program():
     chance = random.Random(6)  # noqa: S311  not for secrets
-    files = [pcap(demo()), pcapng(demo()), hostile()]
+    files = [pcap(demo()), pcapng(demo()), pcap(spoofing()), hostile()]
     complete = 0
     for _ in range(3000):
         data = bytearray(chance.choice(files))
@@ -102,7 +107,7 @@ def test_random_damage_to_the_file_never_stops_the_program():
         del data[chance.randint(1, 2 * len(data)) :]
         _, summary = read(bytes(data))
         skipped = summary.skipped.total()
-        assert summary.packets == summary.in_flows + skipped + summary.bad
+        assert summary.packets == summary.in_flows + summary.arp + skipped + summary.bad
         complete += summary.complete
     assert 0 < complete < 3000
 

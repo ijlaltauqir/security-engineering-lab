@@ -3,7 +3,7 @@
 This file does not use netsentry. If the tests built packets with the same code that reads
 them, one wrong idea could be on both sides, and no test would notice.
 
-    python tests/captures.py     writes demo, scans and hostile.pcapng into the current folder
+    python tests/captures.py     writes four .pcapng files into the current folder
 """
 
 import struct
@@ -18,6 +18,13 @@ START = 1_767_225_600  # 2026-01-01 00:00:00 UTC
 
 CLIENT, SERVER, RESOLVER, ATTACKER = "192.0.2.10", "198.51.100.20", "192.0.2.53", "203.0.113.7"
 CLIENT6, ATTACKER6 = "2001:db8::10", "2001:db8:bad::7"
+
+# The local network, with the MAC addresses of its devices.
+ROUTER, NEIGHBOUR, LIAR = "192.0.2.1", "192.0.2.11", "192.0.2.66"
+CLIENT_MAC, ROUTER_MAC, NEIGHBOUR_MAC, LIAR_MAC = (
+    bytes.fromhex(f"0200000000{last}") for last in ("10", "01", "11", "66")
+)
+EVERYBODY = b"\xff" * 6
 
 
 def tcp(sport, dport, flags, data=b"", words=5, seq=1000):
@@ -55,12 +62,22 @@ def options6(next_header, content=b""):
     return bytes([next_header, 0, 1, 4, 0, 0, 0, 0]) + content
 
 
-def ethernet(content, network=None, vlans=()):
+def ethernet(content, network=None, vlans=(), by=ROUTER_MAC, to=CLIENT_MAC):
     if network is None:
         network = IPV6 if content[0] >> 4 == 6 else IPV4
     tags = b"".join(struct.pack(">HH", 0x8100, vlan) for vlan in vlans)
-    frame = b"\x02\0\0\0\0\x02" + b"\x02\0\0\0\0\x01" + tags + struct.pack(">H", network) + content
+    frame = to + by + tags + struct.pack(">H", network) + content
     return frame.ljust(60, b"\0")  # a network card fills up short frames
+
+
+def arp(mac, address, target, *, question=False, kind=None, to=None, by=None, hardware=1):
+    """One ARP message in its frame: "I have this address, and my network card is mac"."""
+    kind = kind or (1 if question else 2)
+    to = to or (EVERYBODY if question else CLIENT_MAC)
+    content = struct.pack(">HHBBH", hardware, IPV4, 6, 4, kind)
+    content += mac + ip_address(address).packed
+    content += (b"\0" * 6 if question else to) + ip_address(target).packed
+    return ethernet(content, ARP, by=by or mac, to=to)
 
 
 def segment(source, destination, sport, dport, flags, data=b"", seq=1000):
@@ -97,6 +114,25 @@ def talk(client, server, port, *, at=0.0, sport=50000, sent=b"GET /", received=b
     frames.append(segment(server, client, port, sport, FIN | ACK))
     frames.append(segment(client, server, sport, port, ACK))
     return [(at + step / 100, frame) for step, frame in enumerate(frames)]
+
+
+def handed_to(hop, frames, client=CLIENT, client_mac=CLIENT_MAC):
+    """The same IPv4 packets, but the client gives them to this device, and gets them from it."""
+    result = []
+    for at, frame in frames:
+        is_from_client = frame[26:30] == ip_address(client).packed
+        link = hop + client_mac if is_from_client else client_mac + hop
+        result.append((at, link + frame[12:]))
+    return result
+
+
+def browse(hop, *, at=0.0, websites=6, first=0):
+    """The client opens some websites, and every packet goes over this device."""
+    frames = []
+    for number in range(first, first + websites):
+        host, sport = f"198.51.100.{20 + number}", 50000 + number
+        frames += talk(CLIENT, host, 443, at=at + number - first, sport=sport)
+    return handed_to(hop, frames)
 
 
 def pcap(frames, *, order="<", nano=False, link=ETHERNET):
@@ -182,6 +218,24 @@ def scans():
     return sorted(frames, key=lambda frame: frame[0])
 
 
+def spoofing():
+    """The client opens websites. Then the liar says that he is the router, and gets them."""
+    frames = [
+        (0.0, arp(CLIENT_MAC, CLIENT, ROUTER, question=True)),
+        (0.001, arp(ROUTER_MAC, ROUTER, CLIENT)),
+        *browse(ROUTER_MAC, at=1),
+        # The router looks for the client from time to time, and so its real address is seen.
+        (25.0, arp(ROUTER_MAC, ROUTER, CLIENT, question=True)),
+        (25.001, arp(CLIENT_MAC, CLIENT, ROUTER, to=ROUTER_MAC)),
+        *browse(LIAR_MAC, at=30.5, first=6),
+    ]
+    for number in range(15):
+        at = 20.5 + 2 * number
+        frames.append((at, arp(LIAR_MAC, ROUTER, CLIENT)))
+        frames.append((at + 0.001, arp(LIAR_MAC, CLIENT, ROUTER, to=ROUTER_MAC)))
+    return sorted(frames, key=lambda frame: frame[0])
+
+
 def hostile():
     """Tricks that hide something, or that make a reader see something false."""
     syn, fake = tcp(40000, 22, SYN), tcp(22, 40000, SYN)
@@ -211,5 +265,6 @@ def hostile():
 if __name__ == "__main__":
     Path("demo.pcapng").write_bytes(pcapng(demo()))
     Path("scans.pcapng").write_bytes(pcapng(scans()))
+    Path("spoofing.pcapng").write_bytes(pcapng(spoofing()))
     Path("hostile.pcapng").write_bytes(hostile())
-    print("wrote demo.pcapng, scans.pcapng and hostile.pcapng")
+    print("wrote demo.pcapng, scans.pcapng, spoofing.pcapng and hostile.pcapng")

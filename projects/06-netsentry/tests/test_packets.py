@@ -6,18 +6,22 @@ from ipaddress import ip_address
 import pytest
 from captures import (
     ACK,
-    ARP,
     ATTACKER6,
     CLIENT,
     CLIENT6,
+    CLIENT_MAC,
     IPV4,
+    LIAR_MAC,
     PSH,
+    ROUTER,
+    ROUTER_MAC,
     RST,
     SERVER,
     SYN,
     TCP,
     UDP,
     URG,
+    arp,
     ethernet,
     fragment6,
     ipv4,
@@ -28,7 +32,7 @@ from captures import (
 )
 
 from netsentry.capture import BadPacket, Frame
-from netsentry.packets import Packet, Skipped, decode
+from netsentry.packets import ArpMessage, Packet, Skipped, decode
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 HOP_BY_HOP, ROUTING, FRAGMENT, ESP, AUTHENTICATION, OPTIONS = 0, 43, 44, 50, 51, 60
@@ -63,6 +67,7 @@ def test_tcp():
         size=40,  # without the zeros that fill up the frame
         flags=SYN | ACK,
         is_answer=True,
+        next_hop=CLIENT_MAC,
     )
 
 
@@ -126,6 +131,7 @@ def test_udp_over_ipv6():
         destination=ip_address(CLIENT6),
         destination_port=53,
         size=56,
+        next_hop=CLIENT_MAC,
     )
 
 
@@ -163,6 +169,80 @@ def test_other_link_types(link, header):
     assert (packet.destination_port, packet.size) == (2, 40)
 
 
+@pytest.mark.parametrize("protocol", [TCP, UDP, 1])
+@pytest.mark.parametrize("vlans", [(), (10, 20)])
+def test_every_packet_knows_who_received_its_frame(protocol, vlans):
+    content = ipv4(CLIENT, SERVER, protocol, b"\0\1\0\2\0\x08\0\0" + tcp(1, 2, SYN)[8:])
+    assert look(ethernet(content, vlans=vlans, to=LIAR_MAC)).next_hop == LIAR_MAC
+
+
+@pytest.mark.parametrize(
+    ("link", "header"), [(113, b"\1" * 14 + b"\x08\0"), (276, b"\x08\0" + b"\1" * 18), (101, b"")]
+)
+def test_other_links_do_not_save_the_receiver(link, header):
+    # Their first bytes are something else, so they must not be used as an address.
+    assert look(header + ipv4(CLIENT, SERVER, TCP, tcp(1, 2, SYN)), link=link).next_hop is None
+
+
+# ARP
+
+
+def test_an_arp_answer():
+    assert look(arp(ROUTER_MAC, ROUTER, CLIENT, by=LIAR_MAC)) == ArpMessage(
+        time=NOW,
+        mac=ROUTER_MAC,
+        address=ip_address(ROUTER),
+        target=ip_address(CLIENT),
+        is_question=False,
+        sent_by=LIAR_MAC,  # the frame can say something else than the message
+    )
+
+
+def test_an_arp_question():
+    message = look(arp(CLIENT_MAC, CLIENT, ROUTER, question=True))
+    assert message.is_question
+    assert (str(message.address), str(message.target)) == (CLIENT, ROUTER)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        (113, b"\0\0\0\x01\0\x06" + LIAR_MAC + b"\0\0" + b"\x08\x06"),
+        (276, b"\x08\x06" + b"\0" * 10 + LIAR_MAC + b"\0\0"),
+    ],
+)
+def test_arp_from_tcpdump_with_any(header):
+    link, start = header
+    message = look(start + arp(ROUTER_MAC, ROUTER, CLIENT)[14:], link=link)
+    assert (message.mac, message.sent_by) == (ROUTER_MAC, LIAR_MAC)
+
+
+def test_arp_in_a_vlan():
+    data = arp(ROUTER_MAC, ROUTER, CLIENT)
+    tagged = data[:12] + b"\x81\0\0\x0a" + data[12:]
+    assert look(tagged) == look(data)
+
+
+def test_arp_with_the_other_hardware_type():
+    # Linux believes this one too. If it was skipped, an attacker could hide behind it.
+    assert look(arp(LIAR_MAC, ROUTER, CLIENT, hardware=6)).mac == LIAR_MAC
+
+
+@pytest.mark.parametrize("position", range(14, 22))
+def test_an_unknown_arp_message_is_not_skipped_in_silence(position):
+    # The first 8 bytes say what kind of message it is.
+    data = bytearray(arp(ROUTER_MAC, ROUTER, CLIENT))
+    data[position] += 9
+    assert reason(look, bytes(data)) == "an unknown kind of ARP message"
+
+
+def test_every_cut_in_an_arp_message():
+    data = arp(ROUTER_MAC, ROUTER, CLIENT)
+    for size in range(14, 42):
+        assert reason(look, data[:size]) == "the ARP message is not complete"
+    assert look(data[:42]) == look(data)  # the rest only fills up the frame
+
+
 def test_ip_without_a_link_header_can_be_version_6():
     assert look(ipv6(ATTACKER6, CLIENT6, UDP, udp(1, 2)), link=101).protocol == "udp"
 
@@ -172,9 +252,8 @@ def test_an_unknown_link_type_is_not_skipped_in_silence():
     assert reason(look, b"\0" * 60, link=105) == "link type 105 is not supported"
 
 
-@pytest.mark.parametrize("network", [ARP, 0x88CC])
-def test_packets_without_ip(network):
-    assert look(ethernet(b"\0" * 28, network)) is Skipped.NOT_IP
+def test_packets_without_ip():
+    assert look(ethernet(b"\0" * 28, 0x88CC)) is Skipped.NOT_IP
 
 
 @pytest.mark.parametrize("link", [1, 101])
@@ -434,9 +513,10 @@ def test_random_damage_never_stops_the_program():
         ethernet(ipv4(CLIENT, SERVER, 1, b"\x03\x01\0\0\0\0\0\0" + ipv4(CLIENT, SERVER, 6, b"x"))),
         ethernet(ipv4(CLIENT, SERVER, 47, struct.pack(">HH", 0x3000, IPV4) + b"\0" * 40)),
         ethernet(ipv6(ATTACKER6, CLIENT6, 0, options6(44, fragment6(TCP, tcp(1, 2, SYN))))),
+        arp(ROUTER_MAC, ROUTER, CLIENT),
     ]
     chance = random.Random(6)  # noqa: S311  not for secrets
-    results = {Packet: 0, Skipped: 0, BadPacket: 0}
+    results = {Packet: 0, ArpMessage: 0, Skipped: 0, BadPacket: 0}
     for _ in range(20_000):
         data = bytearray(chance.choice(seeds))
         for _ in range(chance.randint(1, 4)):

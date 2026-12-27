@@ -3,6 +3,53 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-28: 06 netsentry, ARP spoofing
+
+**Built:** `netsentry detect` now finds ARP spoofing too: a device that says "I have the address of the
+router", so that all the others send their packets to it. One liar is one alert. With the new option
+`--gateway 192.0.2.1=MAC` you can say which router is the real one. The project has 416 tests now.
+
+**Main idea:** the new file is `arp.py`. ARP answers the question "which network card has this address?",
+and nobody checks the answer. `ArpWatch` writes down every "this is my address", with the time. Two
+devices with one address in 5 minutes is an alert, and so are 10 answers that nobody asked for. After a long
+silence, a new owner is normal, because DHCP gives an address to the next guest. But a router does not leave,
+so for a router the time does not matter.
+
+**Security point:** do not ask the liar who he is. In ARP, everybody can say "I am the router". So
+`_is_router` looks at what the others do: who gets packets for many different addresses? And "the first one is
+right" is a trap. If you start the capture during the attack, the liar is there first, and the real router
+gets the blame. Without `--gateway`, the name of the liar is only a good guess. It is the same with SSH:
+the first key is only trusted, but a key that you compared yourself is known.
+
+I tested it in a small virtual network with a real `arpspoof`. It found every attack, and named the right
+device, also when the capture began in the middle. Normal traffic gave no alert. But when a second router took
+the address, and this was no attack, it gave an alert too. This is in the Limits. I also wanted to test with
+`ettercap`, but it did not start on this computer, so I say nothing about it.
+
+"Rogue gateway" means only ARP here. A false router from DHCP or IPv6 is not found. This is my decision,
+and it is in the Limits too.
+
+**A bug found with real traffic:** my own test capture was fine, but in the real one, the address of the client
+was also called `gateway`. The reason: when the attack works, the liar gets the packets for everybody,
+so he looks like a router himself. When the client took its address back, it looked as if it took it from a
+router. Now the real owner decides if it is the address of a router, and not the liar.
+
+A second one: `tcpdump -i any` does not save who received a packet. I said `"gets_traffic": false`, but the
+truth is "I do not know". Now it is `null`. Then I broke the new code in 346 small ways, and the tests noticed
+331. The others are mostly type hints, exact limits, and the words of messages.
+
+**Can you explain it?**
+1. Why does the victim not notice that all of his packets go over the computer of the attacker? And what does
+   HTTPS still protect?
+2. A device takes an address after one hour of silence. When is this an alert, and when not?
+3. You are in the middle of an attack, and you want to use `--gateway`. Why is `arp -a` on your computer the
+   wrong place to look for the MAC address?
+
+**Try it yourself:** run `python tests/captures.py` and `netsentry detect spoofing.pcapng`. Then run it again with
+`--gateway 192.0.2.1=02:00:00:00:00:66`, which is the MAC address of the liar. Who gets the blame now, and why?
+Look at your own network with `ip neigh` (Windows and macOS: `arp -a`): is the MAC address of your router the same
+as on its label? At last, delete the line that begins with `claims.sort` in `arp.py`. Which four tests fail?
+
 ## 2026-12-27: 06 netsentry, port scans
 
 **Built:** the command `netsentry detect`. It finds SYN, FIN, NULL and Xmas scans in a recording: many ports

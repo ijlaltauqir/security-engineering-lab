@@ -1,21 +1,21 @@
 # netsentry
 
-Reads a recording of network traffic and finds port scans in it. It works offline: it only
-reads files, and it never listens on a network or sends anything.
+Reads a recording of network traffic and finds port scans and ARP spoofing in it. It works
+offline: it only reads files, and it never listens on a network or sends anything.
 
-**In progress.** Today it turns packets into flows, finds scans in them, and refuses packets that
-it cannot trust. ARP spoofing, DNS tunnels and more are the next steps in the
-[roadmap](../../ROADMAP.md).
+**In progress.** Today it finds scans and false routers, and refuses packets that it cannot
+trust. DNS tunnels and more are the next steps in the [roadmap](../../ROADMAP.md).
 
 ```console
 $ python tests/captures.py
-wrote demo.pcapng, scans.pcapng and hostile.pcapng
+wrote demo.pcapng, scans.pcapng, spoofing.pcapng and hostile.pcapng
 $ netsentry detect scans.pcapng
 {"alert": "port_scan", "technique": "T1046", "rules": ["vertical"], "source": "203.0.113.7", "source_addresses": 1, "first": "2026-01-01T00:00:07+00:00", "last": "2026-01-01T00:00:09.400000+00:00", "probes": {"syn": 25}, "most_ports": {"host": "198.51.100.20", "ports": 25}, "most_hosts": {"port": 20, "hosts": 1}, "open": [{"host": "198.51.100.20", "port": 22}, {"host": "198.51.100.20", "port": 25}], "open_total": 2}
 {"alert": "port_scan", "technique": "T1046", "rules": ["horizontal"], "source": "192.0.2.66", "source_addresses": 1, "first": "2026-01-01T00:00:20.100000+00:00", "last": "2026-01-01T00:00:23+00:00", "probes": {"syn": 30}, "most_ports": {"host": "192.0.2.101", "ports": 1}, "most_hosts": {"port": 445, "hosts": 30}, "open": [{"host": "192.0.2.107", "port": 445}], "open_total": 1}
 {"alert": "port_scan", "technique": "T1046", "rules": ["strange_flags"], "source": "203.0.113.99", "source_addresses": 1, "first": "2026-01-01T00:00:30.022000+00:00", "last": "2026-01-01T00:00:33.389000+00:00", "probes": {"xmas": 3}, "most_ports": {"host": "198.51.100.20", "ports": 3}, "most_hosts": {"port": 22, "hosts": 1}, "open": [], "open_total": 0}
-netsentry: port scans 3
-netsentry: packets 450, in 98 flows 450, not IP 0, later fragments 0, bad 0
+netsentry: port scans 3, ARP spoofing 0
+netsentry: no ARP in this capture, so nobody can see spoofing
+netsentry: packets 450, in 98 flows 450, ARP 0, not IP 0, later fragments 0, bad 0
 ```
 
 Three scans, and each one is one line:
@@ -28,7 +28,7 @@ Three scans, and each one is one line:
 A client is in this capture too. He talked to 40 computers, more than any scanner, and gets no
 alert. He really talked to them.
 
-## What it finds
+## Port scans
 
 A scanner asks a TCP port "are you open?" and does not want to talk. So the first step is to find the
 flows that are only a question. Such a flow is called a **probe** here:
@@ -70,9 +70,68 @@ still one alert, and it ends when the source was quiet for 60 minutes.
 `open` can only list ports that gave an answer. With FIN, NULL and Xmas, an open port is silent,
 and a firewall is silent too.
 
+## ARP spoofing
+
+In a local network, a computer knows the IP address of the router, but it needs the address of his
+network card (the MAC address). So it asks everybody: "who has 192.0.2.1?" This is ARP. Nobody
+checks the answer, so a liar can say "that is me". Then all packets for the internet go to him.
+He reads them and hands them on, and the victim does not notice it.
+
+```console
+$ netsentry detect spoofing.pcapng
+{"alert": "arp_spoofing", "technique": "T1557.002", "rules": ["gateway", "two_owners", "unasked"], "suspect": "02:00:00:00:00:66", "sent_by": ["02:00:00:00:00:66"], "first": "2026-01-01T00:00:20.500000+00:00", "last": "2026-01-01T00:00:48.501000+00:00", "gets_traffic": true, "addresses": [{"address": "192.0.2.1", "rules": ["gateway", "two_owners", "unasked"], "owners": ["02:00:00:00:00:01"], "claims": 15, "unasked": 15, "told": ["192.0.2.10"]}, {"address": "192.0.2.10", "rules": ["two_owners", "unasked"], "owners": ["02:00:00:00:00:10"], "claims": 15, "unasked": 13, "told": ["192.0.2.1"]}], "addresses_total": 2}
+netsentry: port scans 0, ARP spoofing 1
+netsentry: packets 142, in 12 flows 108, ARP 34, not IP 0, later fragments 0, bad 0
+```
+
+The device `02:00:00:00:00:66` told the client that it is the router, and told the router that it is the
+client. It is in the middle now. And the attack worked: `gets_traffic` says that the packets of
+the client really went to it.
+
+This is [T1557.002](https://attack.mitre.org/techniques/T1557/002/) ARP Cache Poisoning in MITRE
+ATT&CK. There are three rules:
+
+| Rule | Broken when |
+|---|---|
+| `two_owners` | Two devices say within 5 minutes that they have the same address. If the first one is a router, the time does not matter |
+| `gateway` | And it is the address of the router |
+| `unasked` | 10 answers in 5 minutes, and nobody asked in the 5 seconds before them |
+
+After 5 minutes of silence, a new owner is normal: a guest left, and somebody else got his address.
+But a router does not leave.
+
+**How does it know the router?** Not from ARP, because there everybody can say anything. It looks at who
+receives the packets. If packets for 5 different IPv4 addresses were handed to one network card, it is
+a router. You can also say it yourself, and this is much stronger:
+
+```bash
+netsentry detect --gateway 192.0.2.1=02:00:00:00:00:01 my.pcap
+```
+
+Then one false message is enough for an alert, and nobody can put the blame on the real router.
+Take the MAC address from the label of the router, and not from `arp -a`: during an attack,
+`arp -a` shows the liar. For a second router or a second MAC address, use the option again.
+
+**One liar is one alert**, also if he lies to a hundred computers.
+
+| Field | Meaning |
+|---|---|
+| `suspect` | The device that most likely lies |
+| `sent_by` | Who sent the frames. If this is not the suspect, somebody lies in the name of another device |
+| `first`, `last` | The time of its first and last message about these addresses (UTC) |
+| `gets_traffic` | `true`: others hand it their packets as if it was a router. `null`: the capture does not say who received a packet |
+| `addresses`, `addresses_total` | The first 100 addresses that it took, and the number of all |
+| `owners` | Who most likely has this address. Empty if nobody else was seen |
+| `claims`, `unasked` | How often it said "this is my address", and how often without a question |
+| `told` | The first 100 computers that it told this |
+
+**Who of the two is the liar?** This is only a good guess. It takes the one with more answers that nobody
+asked for, then the one that fights about more addresses, and then the one that came later. "The
+later one" alone would be wrong: if you start the capture during the attack, the liar is there first.
+
 ## Flows
 
-`detect` works on flows, and `flows` shows them. A flow is one conversation between two programs.
+`detect` looks for scans in flows, and `flows` shows them. A flow is one conversation between two programs.
 Here is a computer that asks for an address (port 53), opens a website (port 443), and tries a
 port that is closed (8443):
 
@@ -81,7 +140,7 @@ $ netsentry flows demo.pcapng
 {"protocol": "udp", "source": "192.0.2.10", "source_port": 50001, "destination": "192.0.2.53", "destination_port": 53, "start": "2026-01-01T00:00:00+00:00", "seconds": 0.012, "sent": {"packets": 1, "bytes": 57}, "received": {"packets": 1, "bytes": 73}}
 {"protocol": "tcp", "source": "192.0.2.10", "source_port": 50002, "destination": "198.51.100.20", "destination_port": 443, "start": "2026-01-01T00:00:00.020000+00:00", "seconds": 0.111, "sent": {"packets": 5, "bytes": 500, "flags": ["FIN", "SYN", "PSH", "ACK"]}, "received": {"packets": 3, "bytes": 1320, "flags": ["FIN", "SYN", "PSH", "ACK"]}}
 {"protocol": "tcp", "source": "192.0.2.10", "source_port": 50003, "destination": "198.51.100.20", "destination_port": 8443, "start": "2026-01-01T00:00:00.200000+00:00", "seconds": 0.03, "sent": {"packets": 1, "bytes": 40, "flags": ["SYN"]}, "received": {"packets": 1, "bytes": 40, "flags": ["RST", "ACK"]}}
-netsentry: packets 12, in 3 flows 12, not IP 0, later fragments 0, bad 0
+netsentry: packets 12, in 3 flows 12, ARP 0, not IP 0, later fragments 0, bad 0
 ```
 
 12 packets became 3 lines. The last one is a probe: one `SYN` as a question, and `RST` ("closed")
@@ -95,7 +154,7 @@ Every byte in a capture was written by the sender, and the sender may be the att
 ```console
 $ netsentry flows hostile.pcapng
 {"protocol": "tcp", "source": "203.0.113.7", "source_port": 40000, "destination": "198.51.100.20", "destination_port": 22, "start": "2026-01-01T00:00:03+00:00", "seconds": 0.0, "sent": {"packets": 1, "bytes": 40, "flags": ["SYN"]}, "received": {"packets": 0, "bytes": 0, "flags": []}}
-netsentry: packets 6, in 1 flows 1, not IP 0, later fragments 1, bad 4
+netsentry: packets 6, in 1 flows 1, ARP 0, not IP 0, later fragments 1, bad 4
 netsentry: the result is incomplete:
   packet 1: the TCP header is cut, so ports or flags are hidden
   packet 2: a later fragment has a part of the TCP header
@@ -123,6 +182,7 @@ pip install -e ".[dev]"
 
 sudo tcpdump -i eth0 -w my.pcap          # stop it with Ctrl+C. Only in your own network!
 netsentry detect my.pcap
+netsentry detect --gateway 192.0.2.1=02:00:00:00:00:01 my.pcap    # you know your router
 zcat old.pcap.gz | netsentry detect -    # a packed file
 netsentry flows my.pcap | jq -c 'select(.received.packets == 0)'    # questions without an answer
 ```
@@ -132,6 +192,7 @@ repository, Git ignores `*.pcap` and `*.pcapng`.
 
 It reads pcap and pcapng, in both byte orders, with times in microseconds or nanoseconds, and
 packets from Ethernet (with VLANs), `tcpdump -i any`, tunnels (`tun0`) and the loopback of macOS.
+Use the name of the network card and not `any`: only then the capture says who received a packet.
 
 One line of `flows` has these fields:
 
@@ -151,7 +212,7 @@ standard output and the summary to standard error.
 | 0 | The whole capture was understood. With `detect`: and there is no attack |
 | 1 | `detect` found an attack |
 | 2 | Usage error |
-| 3 | A part could not be read or trusted, or there was no IP packet |
+| 3 | A part could not be read or trusted, or there was no IP or ARP packet |
 
 Code 3 wins over code 1, because then the list of attacks may be too short. The attacks that were
 found are still printed.
@@ -164,8 +225,11 @@ found are still printed.
    line of `struct`, and each length must fit to the bytes that are really there.
 3. **Group** (`flows.py`). A question and its answer have the same two ends, in the other order.
    So the key of a flow is a set, which has no order.
-4. **Count** (`reader.py`). Every packet is in a flow, skipped or bad. Nothing disappears.
-5. **Detect** (`scans.py`). `kind_of_probe` decides for each flow if it is only a question. Then a
+4. **Count** (`reader.py`). Every packet is in a flow, ARP, skipped or bad. Nothing disappears.
+5. **Listen to ARP** (`arp.py`). `ArpWatch` sees every packet on its way to the flows. It remembers
+   who said "this is my address" and when, who asked, and who gets packets for whom. Who is the liar
+   is decided at the end, when everything is known.
+6. **Detect scans** (`scans.py`). `kind_of_probe` decides for each flow if it is only a question. Then a
    `Window` moves over the probes of each source and keeps running totals, so the last port of a
    scan costs the same as the first one.
 
@@ -183,13 +247,27 @@ I scanned a server between two virtual network cards with nmap 7.94, and recorde
 | 180 downloads from 60 hosts, and 5 closed ports | No alert, as it should be |
 | `-sA`, `-sM`, `-sU`, `-sn`, or only 14 ports | No alert, see Limits |
 
+For ARP, I built a small network with a router, two clients, an attacker and a web server with 21
+addresses. I recorded it at the victim, in the switch, and with `tcpdump -i any`:
+
+| Traffic | Result |
+|---|---|
+| Two clients open websites, pings, 10 announcements | No alert, as it should be |
+| `arpspoof` against the client and the router | One alert. All three rules, and `gets_traffic` is true |
+| The same, but the capture began during the attack | One alert, with the right suspect. On the network card of the victim only `unasked`, because the real router was never seen |
+| `arpspoof` without a victim, so it lies to everybody | One alert, with all three rules |
+| When `arpspoof` ends, it sends the true address 5 times | The router gets no blame |
+| A second router takes the address, and this is no attack | One alert, without `unasked`. With both MAC addresses in `--gateway`: none |
+| All of these with `tcpdump -i any` | The same alerts, but without `gateway`, and `gets_traffic` is `null` |
+
 For the flows, I recorded real traffic in the same way: downloads, pings, large packets in
 fragments, and five kinds of `nmap` scan. netsentry and Wireshark's `tshark` read the same
 addresses, ports, flags, sizes and times in every packet that netsentry accepts. The same is true
 for 4,000 made packets, half of them IPv6.
 
-A capture with 1,000,000 packets (670 MB) took 7 seconds and 21 MB of memory. The worst case is a
-scan where every packet is a new flow: 1,000,000 of them took 20 seconds and 1.2 GB.
+A capture with 1,000,000 packets (720 MB) took 8 seconds and 16 MB of memory. The worst case is a
+scan where every packet is a new flow: 1,000,000 of them took 21 seconds and 1.2 GB. An ARP flood
+with a new device in every message took 21 seconds and 1 GB, until it stopped at the limit.
 
 ## Security decisions
 
@@ -207,6 +285,13 @@ scan where every packet is a new flow: 1,000,000 of them took 20 seconds and 1.2
 | The time of a probe is the time of the question, not of the flow | Packets that were sent long before could make a fast scan look slow |
 | An IPv6 source is a /64 network, not an address | One customer gets 2^64 addresses, enough for a new one for every question |
 | An alert shows at most 100 open ports | A computer can say "open" for all 65,535 ports, to make the list useless |
+| The router is known from the packets that others give it, not from what it says | In ARP, a liar can say everything |
+| "The first one is right" is not used to find the liar | If the capture began during the attack, this would blame the real router |
+| A question with a false address counts like an answer | Linux also learns from questions, I tried this too. So an attacker does not need answers |
+| Both hardware types of ARP (1 and 6) are read, and an unknown kind of message is a bad packet | Linux believes both, I tried it. An attacker could hide behind the one that is skipped |
+| `detect` says it if there was no ARP in the capture | "ARP spoofing 0" must not sound like "I looked, and there was nothing" |
+| A wrong `--gateway` stops the program | If it was ignored, you would think that your router is protected |
+| At most 500,000 devices, addresses and questions | An attacker can invent a new one for every message |
 | Every network card in a file has its own clock and type | With the clock of the first one, a packet can be 50,000 years in the future |
 | Output is only JSON, and errors never quote the capture | Nothing from a packet can reach the terminal as a command |
 
@@ -241,6 +326,18 @@ hide. What netsentry needs from these headers is small, so it reads them itself.
   short conversation. If the scanner sends a real request to an open port, he is a client.
 - `detect` needs both directions. If the capture has only the packets of a client and not the answers,
   all his connections look like probes.
+- **ARP: a normal change can look the same.** A second router that takes over with its own MAC address,
+  a computer that answers for a sleeping one, or one computer with two network cards. If one capture has
+  two networks (VLANs) that use the same address, this is an alert too.
+- **ARP: the suspect is a guess**, and an attacker can use this. If he sends 50 true messages in the name
+  of the router and only one false one, the router is the suspect. `--gateway` stops this trick.
+- **ARP: a quiet liar can stay unseen.** If the real owner is not in the capture, or was silent for 5
+  minutes, and the liar only answers questions or lies less than 10 times in 5 minutes, nothing is
+  strange. `--gateway` helps here too.
+- ARP: an attacker who invents a new MAC address for every message gets an alert for every one. With
+  `jq 'select(.gets_traffic)'` you see the one who really gets packets.
+- ARP is only for IPv4. The same attack in IPv6 (NDP) is not found, and also not a false router from
+  DHCP, a router advertisement or an ICMP redirect.
 - **It does not put fragments together.** They are counted, but nobody looks into them.
 - **It does not check checksums, or options inside a header.** The receiver throws such a packet
   away, but netsentry counts it. An attacker can use this to add packets that never arrived. In
@@ -268,5 +365,6 @@ There is no capture file in this repository. `tests/captures.py` builds every pa
 example addresses only, and it does not use any code from netsentry. The tests cut a file at every
 byte, and damage packets and files in 23,000 random ways. None may stop the program, and every
 packet must still be counted. The scans are tested exactly at each limit, and together with tricks
-that hide them or blame the victim. What it cannot see has tests too, so this page stays true. The
+that hide them or blame the victim. For ARP, 2,000 random steps of an honest network give no alert,
+and one lie at any point, soon after a message of the real owner, is found. What it cannot see has tests too, so this page stays true. The
 examples on this page are compared with the real output.

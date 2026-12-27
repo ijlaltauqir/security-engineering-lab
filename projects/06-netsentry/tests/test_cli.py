@@ -19,6 +19,7 @@ def files(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Path("demo.pcapng").write_bytes(captures.pcapng(captures.demo()))
     Path("scans.pcapng").write_bytes(captures.pcapng(captures.scans()))
+    Path("spoofing.pcapng").write_bytes(captures.pcapng(captures.spoofing()))
     Path("hostile.pcapng").write_bytes(captures.hostile())
 
 
@@ -49,7 +50,9 @@ def test_flows_are_json_lines_and_the_summary_is_separate(run):
         "sent": {"packets": 1, "bytes": 40, "flags": ["SYN"]},
         "received": {"packets": 1, "bytes": 40, "flags": ["RST", "ACK"]},
     }
-    assert err == ("netsentry: packets 12, in 3 flows 12, not IP 0, later fragments 0, bad 0\n")
+    assert err == (
+        "netsentry: packets 12, in 3 flows 12, ARP 0, not IP 0, later fragments 0, bad 0\n"
+    )
 
 
 def test_only_tcp_has_flags(run):
@@ -99,7 +102,7 @@ def test_detect_prints_one_line_for_each_scan(run):
         "open_total": 1,
     }
     assert [scan["rules"] for scan in scans] == [["vertical"], ["horizontal"], ["strange_flags"]]
-    assert err.startswith("netsentry: port scans 3\nnetsentry: packets ")
+    assert err.startswith("netsentry: port scans 3, ARP spoofing 0\nnetsentry: no ARP in ")
 
 
 def test_flows_does_not_judge(run):
@@ -111,7 +114,131 @@ def test_flows_does_not_judge(run):
 def test_detect_without_an_attack(run):
     code, out, err = run("demo.pcapng", command="detect")
     assert (code, out) == (cli.EXIT_OK, "")
-    assert err.startswith("netsentry: port scans 0\n")
+    assert err.startswith("netsentry: port scans 0, ARP spoofing 0\n")
+
+
+def test_detect_prints_one_line_for_each_liar(run):
+    code, out, err = run("spoofing.pcapng", command="detect")
+    assert code == cli.EXIT_ATTACK
+    assert json.loads(out) == {
+        "alert": "arp_spoofing",
+        "technique": "T1557.002",
+        "rules": ["gateway", "two_owners", "unasked"],
+        "suspect": "02:00:00:00:00:66",
+        "sent_by": ["02:00:00:00:00:66"],
+        "first": "2026-01-01T00:00:20.500000+00:00",
+        "last": "2026-01-01T00:00:48.501000+00:00",
+        "gets_traffic": True,
+        "addresses": [
+            {
+                "address": "192.0.2.1",
+                "rules": ["gateway", "two_owners", "unasked"],
+                "owners": ["02:00:00:00:00:01"],
+                "claims": 15,
+                "unasked": 15,
+                "told": ["192.0.2.10"],
+            },
+            {
+                "address": "192.0.2.10",
+                "rules": ["two_owners", "unasked"],
+                "owners": ["02:00:00:00:00:10"],
+                "claims": 15,
+                "unasked": 13,
+                "told": ["192.0.2.1"],
+            },
+        ],
+        "addresses_total": 2,
+    }
+    assert err.startswith("netsentry: port scans 0, ARP spoofing 1\nnetsentry: packets 142,")
+
+
+def test_two_kinds_of_attack_in_one_capture(run):
+    data = captures.pcap(captures.scans() + captures.spoofing())
+    code, out, err = run("-", stdin=data, command="detect")
+    assert code == cli.EXIT_ATTACK
+    alerts = [json.loads(line)["alert"] for line in out.splitlines()]
+    assert alerts == ["port_scan"] * 3 + ["arp_spoofing"]
+    assert err.startswith("netsentry: port scans 3, ARP spoofing 1\n")
+
+
+def test_flows_does_not_show_arp(run):
+    code, out, err = run("spoofing.pcapng")
+    assert code == cli.EXIT_OK
+    assert {json.loads(line)["protocol"] for line in out.splitlines()} == {"tcp"}
+    assert "in 12 flows 108, ARP 34, not IP 0" in err
+
+
+def test_a_capture_without_arp_says_that_it_proves_nothing(run):
+    note = "nobody can see spoofing"
+    assert note in run("scans.pcapng", command="detect")[2]
+    assert note not in run("spoofing.pcapng", command="detect")[2]
+
+
+def one_lie(router=captures.ROUTER):
+    return captures.pcap([(0, captures.arp(captures.LIAR_MAC, router, captures.CLIENT))])
+
+
+@pytest.mark.parametrize(
+    "mac", ["02:00:00:00:00:01", "02-00-00-00-00-01", "2:0:0:0:0:1", "02:00:00:00:00:01".upper()]
+)
+def test_the_router_can_be_given(run, mac):
+    assert run("-", stdin=one_lie(), command="detect")[0] == cli.EXIT_OK
+    option = f"--gateway=192.0.2.1={mac}"
+    code, out, _ = run(option, "-", stdin=one_lie(), command="detect")
+    assert code == cli.EXIT_ATTACK
+    alert = json.loads(out)
+    assert (alert["rules"], alert["suspect"]) == (["gateway"], "02:00:00:00:00:66")
+    assert alert["addresses"][0]["owners"] == ["02:00:00:00:00:01"]
+
+
+def test_two_mac_addresses_for_one_router(run):
+    # The second one must not replace the first one.
+    options = [f"--gateway=192.0.2.1=02:00:00:00:00:{last}" for last in ("66", "01")]
+    assert run(*options, "-", stdin=one_lie(), command="detect")[0] == cli.EXIT_OK
+    other = "--gateway=192.0.2.2=02:00:00:00:00:02"
+    code, out, _ = run(other, *options[1:], "-", stdin=one_lie("192.0.2.2"), command="detect")
+    assert code == cli.EXIT_ATTACK
+    assert json.loads(out)["addresses"][0]["address"] == "192.0.2.2"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "192.0.2.1",
+        "192.0.2.1=",
+        "=02:00:00:00:00:01",
+        "192.0.2.1=02:00:00:00:00",
+        "192.0.2.1=02:00:00:00:00:01:02",
+        "192.0.2.1=02:00:00:00:00:0x",
+        "192.0.2.1=02:00:00:00:00:001",
+        "192.0.2.1=02:00:00:00:00:01 ",
+        "02:00:00:00:00:01=192.0.2.1",
+        "router=02:00:00:00:00:01",
+        "192.0.2.300=02:00:00:00:00:01",
+        "2001:db8::1=02:00:00:00:00:01",
+    ],
+)
+def test_a_wrong_gateway_is_a_usage_error(value):
+    # If it was ignored, the user would believe that his router is protected.
+    with pytest.raises(SystemExit) as error:
+        cli.main(["detect", f"--gateway={value}", "spoofing.pcapng"])
+    assert error.value.code == cli.EXIT_USAGE
+
+
+def test_a_liar_with_a_whole_network_gives_a_short_alert(run):
+    owner, liar = captures.ROUTER_MAC, captures.LIAR_MAC
+    frames = []
+    for number in range(250):
+        address = f"198.51.100.{number}"
+        frames.append((0, captures.arp(owner, address, address, question=True)))
+        frames.append((1, captures.arp(liar, address, captures.CLIENT)))
+    _, out, _ = run("-", stdin=captures.pcap(frames), command="detect")
+    alert = json.loads(out)
+    assert alert["addresses_total"] == 250
+    assert [lie["address"] for lie in alert["addresses"]] == [
+        f"198.51.100.{number}" for number in range(100)
+    ]
 
 
 def test_an_attack_in_a_damaged_capture_is_shown_but_the_result_is_incomplete(run):
@@ -190,8 +317,8 @@ def test_many_bad_packets_give_a_short_message(run):
         (b"", "not a pcap"),
         (b"text", "not a pcap"),
         (b"\x1f\x8b\x08", "Unpack it first"),
-        (captures.pcap([]), "no IP packets"),
-        (captures.pcap([(0, captures.ethernet(b"\0" * 28, captures.ARP))]), "no IP packets"),
+        (captures.pcap([]), "no IP or ARP packets"),
+        (captures.pcap([(0, captures.ethernet(b"\0" * 28, 0x88CC))]), "no IP or ARP packets"),
     ],
 )
 @pytest.mark.parametrize("command", ["flows", "detect"])
@@ -225,6 +352,7 @@ def test_the_examples_in_the_readme_are_real(run):
     assert {(command, name) for command, name, _ in examples} == {
         ("flows", "demo.pcapng"),
         ("detect", "scans.pcapng"),
+        ("detect", "spoofing.pcapng"),
         ("flows", "hostile.pcapng"),
     }
     for command, name, shown in examples:
@@ -260,7 +388,9 @@ def test_a_closed_pipe_is_not_a_success():
 
 
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
-@pytest.mark.parametrize(("command", "name"), [("flows", "demo"), ("detect", "scans")])
+@pytest.mark.parametrize(
+    ("command", "name"), [("flows", "demo"), ("detect", "scans"), ("detect", "spoofing")]
+)
 def test_a_full_disk_is_not_a_success(command, name):
     with open("/dev/full", "wb") as full:
         process = start(f"{name}.pcapng", full, command)
