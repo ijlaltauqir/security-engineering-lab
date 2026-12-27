@@ -50,7 +50,7 @@ Teaches: key derivation, authenticated encryption, nonce handling. Never invent 
 - [x] Vault operations: create, add, get, list, delete. Atomic writes, 0600 permissions, file lock.
 - [x] CLI with hidden prompts and a password generator using `secrets`.
 - [x] Change master password, upgrade KDF parameters, encrypted backup and restore.
-- [ ] Reuse passaudit to flag weak entries. Threat model in the README that says what it does not protect against.
+- [x] Reuse passaudit to flag weak entries. Threat model in the README that says what it does not protect against.
 
 ## 06 netsentry (Medium)
 

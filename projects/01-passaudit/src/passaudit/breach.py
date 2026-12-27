@@ -8,7 +8,7 @@ comparison happens here, so the service never learns which password was checked.
 from __future__ import annotations
 
 import hashlib
-import urllib.error
+import http.client
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -47,7 +47,14 @@ def fetch_range(prefix: str) -> str:
         },
     )
     with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
-        return response.read(MAX_RESPONSE_BYTES).decode("ascii")
+        body = response.read(MAX_RESPONSE_BYTES)
+        # A reply that was cut has rows missing, and a missing row looks like "not found".
+        # length is what the server announced and we did not get. A reply in chunks has no
+        # length, but there Python itself raises an error if the last chunk is missing.
+        complete = response.length == 0 or response.chunked
+        if not complete or len(body) == MAX_RESPONSE_BYTES:
+            raise ValueError("the reply was cut")
+        return body.decode("ascii")
 
 
 def check(password: str, fetch: Fetcher = fetch_range) -> BreachResult:
@@ -56,7 +63,7 @@ def check(password: str, fetch: Fetcher = fetch_range) -> BreachResult:
     prefix, suffix = digest[:5], digest[5:]
     try:
         count = _find_suffix(fetch(prefix), suffix)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         return BreachResult(BreachStatus.UNKNOWN, detail=type(error).__name__)
     if count:
         return BreachResult(BreachStatus.FOUND, count=count)

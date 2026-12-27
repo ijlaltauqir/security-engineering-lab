@@ -1,4 +1,4 @@
-"""The operations of the vault: create, add, get, names, delete, change_master, upgrade, copy.
+"""The operations of the vault, from create to audit.
 
 Each one opens the file, does its work and forgets everything. Between two operations,
 no password and no entry stays in a variable of this module.
@@ -6,10 +6,12 @@ no password and no entry stays in a variable of this module.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from passaudit.strength import bundled_words
 
 from vaultlite.container import DEFAULT_COST, cost_of, seal, unseal
 from vaultlite.entries import Entry, clean_name, decode, encode
@@ -22,6 +24,7 @@ from vaultlite.storage import (
     refuse_foreign_file,
     write_file,
 )
+from vaultlite.weakness import Audit, judge
 
 
 @dataclass
@@ -107,6 +110,11 @@ def copy(source: Path, master: str, target: Path) -> int:
     # The bytes that were checked. A second read could find another file.
     _write_new(target, sealed)
     return count
+
+
+def audit(path: Path, master: str, words: Mapping[str, int] | None = None) -> Audit:
+    """Find weak and repeated passwords. ``words`` are common ones, the most common first."""
+    return judge(_read(path, master), master, bundled_words() if words is None else words)
 
 
 def _read(path: Path, master: str) -> dict[str, Entry]:

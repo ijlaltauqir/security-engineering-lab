@@ -67,6 +67,7 @@ passaudit --wordlist /usr/share/wordlists/rockyou.txt   # stricter, on Kali
 | Passwords are never accepted as arguments | Arguments are saved in shell history and visible in `ps` |
 | Output shows position and length only | Reports get pasted into tickets and logs |
 | A failed breach lookup gives `INCOMPLETE`, not `PASS` | A security check should fail closed |
+| A reply that was cut, or that could have been cut, is a failed lookup | A missing row looks exactly like "not found". Before version 1.0.1, a cut reply could give `PASS` |
 | Padding is requested from the API | Reply size would otherwise hint at the prefix |
 | No "one symbol, one digit" rule, minimum 15 characters | Follows NIST SP 800-63B-4 for single-factor passwords |
 
@@ -83,4 +84,5 @@ passaudit --wordlist /usr/share/wordlists/rockyou.txt   # stricter, on Kali
 pytest
 ```
 
-The tests fake the network, so they run offline.
+The tests fake the network, so they run offline. One test cuts the reply of the server at every byte,
+and "not found" is never the answer.

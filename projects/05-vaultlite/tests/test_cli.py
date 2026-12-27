@@ -1,3 +1,4 @@
+import gzip
 import io
 import os
 import subprocess
@@ -177,6 +178,104 @@ def test_backup_and_restore(run, vault, tmp_path):
     assert (tmp_path / "damaged.vault").read_bytes() == before[:100]
 
 
+# --- Audit
+
+
+def test_audit_of_a_good_vault(run, tmp_path):
+    path = tmp_path / "good.vault"
+    create(path, MASTER, CHEAP)
+    expected = "To change: 0 of 1 passwords, the master password included. "
+    assert run("audit", path) == (0, expected + "Compared with 219 common words.\n", "")
+    for name in ("a", "b"):
+        run("add", path, name, "--generate")
+    code, out, err = run("audit", path)
+    assert (code, err) == (0, "")
+    assert out.startswith("To change: 0 of 3 passwords")
+
+
+def test_audit_of_a_weak_vault(run, tmp_path):
+    # An entry with this name must not look like the real master password.
+    path = tmp_path / "weak.vault"
+    create(path, "Password1!", CHEAP)
+    add(path, "Password1!", "master password", Entry("Wn4%hRe7Yb"))
+    add(path, "Password1!", "mail", Entry("dragon", "iji", note="pin 1234"))
+    add(path, "Password1!", "shop", Entry("dragon"))
+    before = path.read_bytes()
+    assert run("audit", path, lines=["Password1!"]) == (
+        5,
+        "master password\n"
+        "  - Too easy to guess: about 10^2 guesses.\n"
+        "  - Contains a common word or password. Swapping letters for symbols does not help.\n"
+        "'mail'\n"
+        "  - Too easy to guess: about 10^1 guesses.\n"
+        "  - Contains a common word or password. Swapping letters for symbols does not help.\n"
+        "  - The same as for 'shop'. A thief tries it there too.\n"
+        "'shop'\n"
+        "  - Too easy to guess: about 10^1 guesses.\n"
+        "  - Contains a common word or password. Swapping letters for symbols does not help.\n"
+        "  - The same as for 'mail'. A thief tries it there too.\n"
+        "To change: 3 of 4 passwords, the master password included. "
+        "Compared with 219 common words.\n",
+        "",
+    )
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("weak", ["master", "entry"])
+def test_one_weak_password_is_enough_for_the_exit_code(run, tmp_path, weak):
+    path = tmp_path / "a.vault"
+    master = "dragon" if weak == "master" else MASTER
+    create(path, master, CHEAP)
+    add(path, master, "a", Entry("dragon!" if weak == "entry" else "Wn4%hRe7Yb"))
+    code, out, _ = run("audit", path, lines=[master])
+    assert code == 5
+    assert "To change: 1 of 2" in out
+
+
+def test_audit_with_a_word_list(run, tmp_path):
+    path, words = tmp_path / "a.vault", tmp_path / "words.txt"
+    create(path, MASTER, CHEAP)
+    add(path, MASTER, "a", Entry("zebra-lamp"))
+    assert run("audit", path)[0] == 0
+    words.write_text("zebra\nlamp\n", encoding="utf-8")
+    code, out, _ = run("audit", path, "--wordlist", words)
+    assert code == 5
+    assert "'a'\n  - Too easy to guess: about 10^2 guesses.\n" in out
+    assert "Compared with 221 common words." in out  # together with the ones of passaudit
+
+
+@pytest.mark.parametrize("make", [gzip.compress, lambda data: data.decode().encode("utf-16")])
+def test_word_list_that_is_not_text_is_refused(run, vault, tmp_path, monkeypatch, make):
+    # It has no usable word, so without an error, every password would look better.
+    words = tmp_path / "rockyou.txt.gz"
+    words.write_bytes(make(b"tiger\nlamp\n" * 100))
+    monkeypatch.setattr("getpass.getpass", refuse_to_ask)
+    code, out, err = run("audit", vault, "--wordlist", words, stdin=())
+    assert (code, out) == (3, "")
+    assert "rockyou.txt.gz' is not a text file" in err
+
+
+@pytest.mark.parametrize("damage", [slice(0, -1), slice(0, 100)])
+def test_damaged_vault_is_never_a_good_result(run, vault, damage):
+    vault.write_bytes(vault.read_bytes()[damage])
+    code, out, _ = run("audit", vault)
+    assert (code, out) == (3, "")
+
+
+def test_audit_cannot_use_the_network(vault):
+    # Python cannot open a connection without this module. Even the first characters of a hash
+    # would help somebody who has a copy of the vault.
+    code = "import sys; from vaultlite.cli import main; main(); print('_socket' in sys.modules)"
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code, "audit", vault, "--stdin"],
+        input=MASTER.encode(),
+        capture_output=True,
+        check=True,
+    )
+    assert b"To change: 1 of 2 passwords" in result.stdout
+    assert result.stdout.endswith(b"\nFalse\n")
+
+
 # --- Refused
 
 
@@ -202,6 +301,11 @@ def test_backup_and_restore(run, vault, tmp_path):
         (["change-master"], [MASTER, "m" * 14], 2, "at least 15"),
         (["change-master"], [MASTER, "another long\x1b[Dpassword"], 2, "arrow key"),
         (["change-master"], [MASTER, MASTER], 2, "the same as the old one"),
+        (["change-master"], [MASTER, "a" * 15], 2, "about 10^2 guesses. Contains repeated"),
+        (["audit"], ["wrong"], 4, "wrong password"),
+        (["audit"], [MASTER, "new"], 2, "2 line(s) and not 1"),
+        (["audit", "--wordlist", "/no-such-file"], [MASTER], 3, "'/no-such-file': No such file"),
+        (["audit", "--wordlist", "/"], [MASTER], 3, "word list '/': Is a directory"),
         (["upgrade", "--memory", "20"], ["wrong"], 4, "wrong password"),
         (["backup", "/no-such-folder/b.vault"], [MASTER], 3, "find the folder '/no-such-folder'"),
     ],
@@ -258,6 +362,7 @@ def test_restore_says_which_file_is_missing(run, tmp_path):
         ["delete", "mail"],
         ["change-master"],
         ["upgrade"],
+        ["audit"],
         ["backup", "copy.vault"],
         ["restore", "copy.vault"],
     ],
@@ -284,10 +389,20 @@ def test_create_does_not_ask_if_the_name_is_taken(run, vault, monkeypatch):
 @pytest.mark.parametrize(("length", "code"), [(14, 2), (15, 0)])
 def test_master_password_has_a_minimum_length(run, tmp_path, length, code):
     path = tmp_path / "new.vault"
-    found, _, err = run("create", path, lines=["m" * length])
+    found, _, err = run("create", path, lines=["river-stone-hat"[:length]])
     assert found == code
     assert ("at least 15" in err) == bool(code)
     assert path.exists() == (code == 0)
+
+
+@pytest.mark.parametrize("master", ["a" * 15, "123456789012345", "Password12345678", "qwerty" * 3])
+def test_long_master_password_can_be_too_easy(run, tmp_path, master):
+    path = tmp_path / "new.vault"
+    code, out, err = run("create", path, lines=[master])
+    assert (code, out) == (2, "")
+    assert "choose another master password. Too easy to guess" in err
+    assert master not in err
+    assert not path.exists()
 
 
 def test_short_master_password_of_another_program_still_opens(run, tmp_path):
@@ -396,4 +511,4 @@ def test_output_that_cannot_be_written_is_an_error(vault, option):
 def test_installed_command():
     program = Path(sys.executable).with_name("vaultlite")
     result = subprocess.run([program, "--version"], capture_output=True, check=True)  # noqa: S603
-    assert result.stdout == b"0.1.0\n"
+    assert result.stdout == b"1.0.0\n"

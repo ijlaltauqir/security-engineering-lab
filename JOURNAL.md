@@ -3,6 +3,50 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-27: 05 vaultlite, weak passwords and the threat model
+
+**Built:** the command `audit`. It finds passwords that are easy to guess, that are used twice, or that
+have the username or the website in them. It checks the master password too, and `create` and
+`change-master` now refuse a weak one. The README has a threat model with two tables: what vaultlite
+protects against, and what it does not. The project has 462 tests and is finished.
+
+**Main idea:** use a tool again, and do not write it again. passaudit already counts how many guesses a
+password needs. `weakness.py` only adds what passaudit cannot know alone: the other entries, the
+username and the URL. The function `estimate` takes a list of common words, so I give it these words as
+if they were very common. For the shop `tiger-shoes.example.com`, `ShoesRt5!v9x` is weak. For every
+other website it is good.
+
+**Security point:** passaudit is not on PyPI, and the name is free. If `pyproject.toml` had only the name,
+a stranger could upload a package `passaudit`, and it would see all passwords. This is called dependency
+confusion. So there is the address of this repository with one fixed commit.
+
+And `audit` never uses the network. A question to Have I Been Pwned sends 5 characters of a hash. For the
+master password, this would be a gift to somebody with a stolen vault. I tried it: of 10,000,000 wrong
+guesses, only 13 had the same 5 characters. They need 9 seconds and not 39 days.
+
+**A bug found in review:** it was in passaudit, which was already `Done`. I sent it broken answers from a
+small server on this computer. When an answer was cut in the middle, passaudit said "not found", and this
+counts as good. The missing part could have had the password in it. Three other broken answers were a
+crash. Now `fetch_range` in `breach.py` compares the length with what the server announced, and everything
+strange is "could not check". A test cuts the answer at every byte. I could not reach the real service from
+here, so please run passaudit once with the network.
+
+In my own new code, one password for 10,000 entries would have made 10,000 lines with 9,999 names each. Now
+there are three names and a number.
+
+**Can you explain it?**
+1. What could happen if `pyproject.toml` had only `"passaudit"`, like it has `"cryptography>=46"`? And why
+   is a commit better than the branch `main`?
+2. Five characters of a hash fit to one password in 1,048,576. Why is this harmless for a password alone, but
+   not for the master password of a stolen vault?
+3. Somebody puts back your vault from last week. Why does vaultlite open it without an error, although every
+   changed byte is noticed? What would you need to notice it?
+
+**Try it yourself:** make a vault with three entries, two of them with the same password, and run `audit`.
+Then change `MIN_OWN_WORD` in `weakness.py` to 3. Which test fails? Make 100,000 random passwords with 12
+characters and count how many are weak for the username `ali`, before and after your change. At last, run
+`strace -f -e trace=%network vaultlite audit my.vault` and look for a connection.
+
 ## 2026-12-27: 05 vaultlite, a new master password and a backup
 
 **Built:** four new commands. `change-master` changes the master password. `upgrade` makes every guess

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "passaudit"
-version = "1.0.0"
+version = "1.0.1"
 description = "Audit password strength and check for known breaches without sending the password anywhere"
 readme = "README.md"
 requires-python = ">=3.11"

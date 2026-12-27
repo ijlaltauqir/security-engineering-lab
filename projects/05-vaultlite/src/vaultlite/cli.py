@@ -12,16 +12,26 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from passaudit.strength import bundled_words, load_words
+
 from vaultlite import __version__
 from vaultlite.container import DEFAULT_COST, cost_of
 from vaultlite.entries import UNSAFE_IN_A_LINE, Entry, clean_name, refuse_unsafe_line
-from vaultlite.errors import EntryError, PromptError, UnusablePassword, VaultError, WrongPassword
+from vaultlite.errors import (
+    EntryError,
+    PromptError,
+    StorageError,
+    UnusablePassword,
+    VaultError,
+    WrongPassword,
+)
 from vaultlite.generator import DEFAULT_LENGTH, MAX_LENGTH, MIN_LENGTH, generate
 from vaultlite.kdf import MEMORY_LIMITS_KIB, PASSES_LIMITS, Cost
 from vaultlite.prompts import StandardInput, Terminal
 from vaultlite.storage import read_file, refuse_bad_target
 from vaultlite.vault import (
     add,
+    audit,
     change_master,
     check_free,
     copy,
@@ -31,12 +41,14 @@ from vaultlite.vault import (
     names,
     upgrade,
 )
+from vaultlite.weakness import too_easy
 
 EXIT_DONE = 0
 EXIT_ENTRY = 1
 EXIT_USAGE = 2
 EXIT_FILE = 3
 EXIT_WRONG_PASSWORD = 4
+EXIT_WEAK = 5
 EXIT_STOPPED = 130  # what a shell shows after Ctrl+C
 
 # All errors that are not here are about the file or the memory.
@@ -58,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Keep passwords in one encrypted file.",
         epilog="Exit codes: 0 done, 1 no entry with this name, or the name is taken, 2 usage "
         "error or an answer that cannot be used, 3 the file could not be read or saved, "
-        "4 wrong master password, 130 stopped with Ctrl+C.",
+        "4 wrong master password, 5 audit found a weak password, 130 stopped with Ctrl+C.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -107,6 +119,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     command("list", run_list, [vault], "show the names of all entries")
     command("delete", run_delete, [vault, entry], "delete an entry for ever")
+    auditing = command("audit", run_audit, [vault], "find weak and repeated passwords")
+    auditing.add_argument(
+        "--wordlist",
+        type=Path,
+        metavar="FILE",
+        help="common passwords, the most common first, such as rockyou.txt",
+    )
     command("generate", run_generate, [random], "print a random password and store nothing")
     command("change-master", run_change_master, [vault], "choose another master password")
     upgrading = command("upgrade", run_upgrade, [vault], "make every guess more expensive")
@@ -168,7 +187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # A name can have a letter that the terminal does not know. That must not be a crash.
     sys.stdout.reconfigure(errors="backslashreplace")
     try:
-        args.run(args)
+        code = args.run(args)
         # Here and not when Python exits, so that a full disk is an error like all others.
         sys.stdout.flush()
     except VaultError as error:
@@ -181,13 +200,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         # it goes to /dev/null.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return fail(f"cannot write the output: {error.strerror}", EXIT_FILE)
-    return EXIT_DONE
+    # Only audit returns a code. A weak password is a result, and not an error like the others.
+    return code or EXIT_DONE
 
 
 def run_create(args: argparse.Namespace) -> None:
     source = answers(args, 1)
     refuse_bad_target(args.vault)
-    create(args.vault, source.ask_new("New master password", MIN_MASTER_LENGTH))
+    create(args.vault, ask_new_master(source))
     print("Created an empty vault. If you forget the master password, nobody can open it.")
 
 
@@ -231,6 +251,24 @@ def run_delete(args: argparse.Namespace) -> None:
     print(f"Deleted {args.name!r}")
 
 
+def run_audit(args: argparse.Namespace) -> int:
+    words = read_words(args.wordlist) if args.wordlist else bundled_words()
+    found = audit(args.vault, ask_master(args.vault, answers(args, 1)), words)
+    # An entry can also have the name "master password". Only the names of entries have quotes.
+    results = [("master password", found.master)]
+    results += [(repr(name), problems) for name, problems in found.entries.items()]
+    weak = [(title, problems) for title, problems in results if problems]
+    for title, problems in weak:
+        print(title)
+        for problem in problems:
+            print(f"  - {problem}")
+    print(
+        f"To change: {len(weak)} of {len(results)} passwords, the master password included. "
+        f"Compared with {len(words):,} common words."
+    )
+    return EXIT_WEAK if weak else EXIT_DONE
+
+
 def run_generate(args: argparse.Namespace) -> None:
     print_password(generate(args.length or DEFAULT_LENGTH, symbols=not args.no_symbols))
 
@@ -239,7 +277,7 @@ def run_change_master(args: argparse.Namespace) -> None:
     source = answers(args, 2)
     master = ask_master(args.vault, source)
     names(args.vault, master)  # a wrong password is an error now, and not after the new one
-    change_master(args.vault, master, source.ask_new("New master password", MIN_MASTER_LENGTH))
+    change_master(args.vault, master, ask_new_master(source))
     print(
         "Changed the master password. Backups and other copies still open with the old one. If "
         "somebody else may know it, change the passwords in the vault too."
@@ -282,6 +320,28 @@ def ask_master(
     # Reads the header, so nobody types the master password for a file that is no vault.
     cost_of(read_file(path))
     return source.ask(question)
+
+
+def ask_new_master(source: Terminal | StandardInput) -> str:
+    master = source.ask_new("New master password", MIN_MASTER_LENGTH)
+    # The length says little: "aaaaaaaaaaaaaaa" has 15 characters.
+    if problems := too_easy(master, bundled_words()):
+        raise UnusablePassword(f"choose another master password. {' '.join(problems)}")
+    return master
+
+
+def read_words(path: Path) -> dict[str, int]:
+    try:
+        with path.open("rb") as handle:
+            start = handle.read(1024)
+        words = load_words(path)
+    except OSError as error:
+        raise StorageError(f"cannot read the word list {str(path)!r}: {error.strerror}") from None
+    # Kali has rockyou.txt.gz. It has almost no word before it is unpacked, so every password
+    # would look good.
+    if b"\0" in start:
+        raise StorageError(f"the word list {str(path)!r} is not a text file. Is it packed?")
+    return words
 
 
 def print_password(password: str) -> None:

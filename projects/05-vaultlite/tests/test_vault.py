@@ -13,6 +13,7 @@ from argon2.exceptions import HashingError
 from vaultlite import (
     Entry,
     add,
+    audit,
     change_master,
     copy,
     create,
@@ -292,6 +293,23 @@ def test_backup_on_a_full_disk_leaves_no_half_backup(unchanged, usb, monkeypatch
     usb.rmdir()
 
 
+# --- Audit
+
+
+def test_audit(unchanged):
+    found = audit(unchanged, MASTER)
+    assert found.master == []
+    assert list(found.entries) == ["mail"]
+    assert "common word" in found.entries["mail"][1]  # "tiger" is in the list of passaudit
+
+
+def test_audit_with_other_words(unchanged):
+    assert audit(unchanged, MASTER, {}).entries == {"mail": []}
+    found = audit(unchanged, MASTER, {"correct": 1, "horse": 2, "lamp": 3})
+    assert found.master != []
+    assert found.entries["mail"] != []
+
+
 # --- Refused, and nothing is changed
 
 
@@ -335,6 +353,7 @@ OPERATIONS = {
     "delete": lambda path, master: delete(path, master, "mail"),
     "change_master": lambda path, master: change_master(path, master, "new"),
     "upgrade": lambda path, master: upgrade(path, master, 20 * 1024, 2),
+    "audit": audit,
     "copy": lambda path, master: copy(path, master, path.with_name("copy.vault")),
 }
 every_operation = pytest.mark.parametrize("operation", OPERATIONS.values(), ids=OPERATIONS)
