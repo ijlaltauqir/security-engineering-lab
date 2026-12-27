@@ -37,8 +37,8 @@ class Entry:
         # wants exactly what the user chose.
         if not self.password:
             raise EntryError("the password is empty")
-        _refuse_unsafe_line("username", self.username)
-        _refuse_unsafe_line("url", self.url)
+        refuse_unsafe_line("username", self.username)
+        refuse_unsafe_line("url", self.url)
 
 
 def clean_name(name: str) -> str:
@@ -49,7 +49,7 @@ def clean_name(name: str) -> str:
     name = unicodedata.normalize("NFC", name).strip()
     if not name:
         raise EntryError("the name is empty")
-    _refuse_unsafe_line("name", name)
+    refuse_unsafe_line("name", name)
     return name
 
 
@@ -79,6 +79,13 @@ def decode(content: bytes) -> dict[str, Entry]:
     return entries
 
 
+def refuse_unsafe_line(label: str, value: str) -> None:
+    """Raise an error if this text is dangerous in a list or in a message."""
+    _refuse_other_than_text(label, value)
+    if UNSAFE_IN_A_LINE.search(value):
+        raise EntryError(f"the {label} has a line break or an invisible control character")
+
+
 def _no_name_twice(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     # Normally, json keeps the last one and drops the others without a word.
     result = dict(pairs)
@@ -93,8 +100,3 @@ def _refuse_other_than_text(label: str, value: Any) -> None:
     except (AttributeError, UnicodeEncodeError):
         # A number from a strange file, or half a character from a broken terminal.
         raise EntryError(f"the {label} is not text") from None
-
-
-def _refuse_unsafe_line(label: str, value: str) -> None:
-    if UNSAFE_IN_A_LINE.search(value):
-        raise EntryError(f"the {label} has a line break or an invisible control character")

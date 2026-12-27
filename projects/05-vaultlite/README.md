@@ -2,9 +2,125 @@
 
 An encrypted password vault for the terminal, with Argon2id and AES-256-GCM.
 
-**In progress.** Today there are five Python functions: `create`, `add`, `get`, `names` and
-`delete`. There is no command to type yet. The command line, with a hidden password prompt, is the
-next step in the [roadmap](../../ROADMAP.md).
+**In progress.** A command to change the master password, a backup and a warning for weak entries
+are the next steps in the [roadmap](../../ROADMAP.md).
+
+```console
+$ vaultlite create my.vault
+New master password: 
+New master password again: 
+Created an empty vault. If you forget the master password, nobody can open it.
+$ vaultlite add my.vault mail --username iji --url https://example.com
+Master password: 
+New password for 'mail': 
+New password for 'mail' again: 
+Added 'mail'
+$ vaultlite add my.vault bank --generate --note
+Master password: 
+Note: 
+Note again: 
+Added 'bank'
+$ vaultlite list my.vault
+Master password: 
+bank
+mail
+$ vaultlite get my.vault bank
+Master password: 
+password  (hidden, --show prints it)
+note      (hidden, --show prints it)
+$ vaultlite get my.vault bank --show
+Master password: 
+password  ZbWYiyTU3hQH6Q6e:2W3
+note      PIN is 1234
+```
+
+Behind every question, I typed something, and the terminal did not show it. Everything new is asked
+twice, because nobody can see a typing mistake here.
+
+A password is never an argument. The shell would write it into its history, and every user of the
+computer could see it in the list of programs:
+
+```console
+$ vaultlite get my.vault mail --master "my long master password"
+vaultlite: unexpected argument. A password is never an argument, the program asks for it. If this was a real one, change it: it is in the history of your shell now
+```
+
+## Install and run
+
+Needs Python 3.11 or newer.
+
+```bash
+cd projects/05-vaultlite
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]"
+vaultlite create my.vault
+```
+
+This is the only project here so far with dependencies. Encryption that is written at home
+usually has a hole that its author does not see, so it comes from
+[cryptography](https://cryptography.io) (AES-GCM) and
+[argon2-cffi](https://argon2-cffi.readthedocs.io) (Argon2id).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `create VAULT` | Make a new, empty vault. The master password needs 15 characters or more |
+| `add VAULT NAME` | Ask for a password and store it. `--username`, `--url`, `--note` (asks for it), `--generate` |
+| `get VAULT NAME` | Show an entry. `--show` prints the password and the note too |
+| `list VAULT` | Show the names of all entries |
+| `delete VAULT NAME` | Delete an entry |
+| `generate` | Print a random password and store nothing |
+
+**Copy a password** without showing it. The question goes to the terminal and only the password goes
+into the pipe, without a line break at the end. In a website, a line break would press Enter.
+
+```bash
+vaultlite get my.vault bank --only-password | wl-copy    # Linux with Wayland. macOS: pbcopy
+```
+
+**In a script**, `--stdin` reads the answers from a pipe or a file, one on each line, in the order of
+the questions. The number of lines must be exactly right. Otherwise, somebody could store a private
+key with 30 lines, only the first line would be taken, and there would be no error. Do not write
+`echo "password" | vaultlite`, because then it is in the history again.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | There is no entry with this name, or the name is taken |
+| 2 | Usage error, or an answer that cannot be used |
+| 3 | The file could not be read or saved, or it is damaged |
+| 4 | Wrong master password |
+| 130 | Stopped with Ctrl+C |
+
+## Random passwords
+
+```console
+$ vaultlite generate
+d:2QhY!dramY:HVFFyjf
+$ vaultlite generate --length 30 --no-symbols
+vj8S6iwffWg4ZS6F5oNa28kAb3dPLg
+```
+
+Every character comes from `secrets.choice`, which asks the operating system for random numbers. There
+are 67 characters: letters, digits and 10 symbols, without `l`, `I`, `O`, `0` and `1`, because
+somebody may have to read them on a phone. Every password has at least one of each group. If one is
+missing, the whole password is thrown away and made again.
+
+How long does it take to find such a password, if a website lost its hash and the hash is a fast one,
+such as MD5? I calculated this with 100 billion guesses per second, like in
+[passaudit](../01-passaudit):
+
+| Length | Possible passwords | Half of all guesses |
+|---|---|---|
+| 8, which vaultlite refuses | 2<sup>47</sup> | 14 minutes |
+| 10, which vaultlite refuses | 2<sup>60</sup> | 58 days |
+| 12, the minimum | 2<sup>72</sup> | 850 years |
+| **20, the default** | **2<sup>121</sup>** | **more than 10<sup>17</sup> years** |
+
+## Use it from Python
+
+The same operations are functions, and the command line is only a layer around them:
 
 ```pycon
 >>> from pathlib import Path
@@ -61,22 +177,6 @@ vaultlite.errors.BadVault: refused before any work was done: Argon2id memory is 
 
 These examples are part of the tests, so they always show what really happens.
 
-## Install and run
-
-Needs Python 3.11 or newer.
-
-```bash
-cd projects/05-vaultlite
-python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
-python     # then type the examples from above
-```
-
-This is the only project here so far with dependencies. Encryption that is written at home
-usually has a hole that its author does not see, so it comes from
-[cryptography](https://cryptography.io) (AES-GCM) and
-[argon2-cffi](https://argon2-cffi.readthedocs.io) (Argon2id).
-
 ## How it works
 
 1. **Password to key.** Argon2id turns the password and a random salt into 64 bytes. The first
@@ -95,7 +195,10 @@ usually has a hole that its author does not see, so it comes from
 | `entries.py` | What an entry is, and the entries as JSON |
 | `storage.py` | The lock, the safe save, and reading a file that may be a trap |
 | `vault.py` | The five operations |
-| `errors.py` | The six kinds of errors |
+| `generator.py` | Random passwords |
+| `prompts.py` | The hidden questions, and the same answers from `--stdin` |
+| `cli.py` | The commands and the output |
+| `errors.py` | The seven kinds of errors |
 
 ## The file
 
@@ -158,8 +261,29 @@ I tried what the tests cannot show completely:
 | The same without the lock | 5 or 6 of 20 entries, and no error message |
 | Save until a disk of 64 KiB is full | `cannot save the vault: No space left on device`, and all older entries are there |
 
-An `add` takes 1.3 seconds with the default cost. This is two runs of Argon2id, one to open and one to
-save. The size does not matter much: with 10,000 entries, everything else takes less than 0.1 seconds.
+In Python, an `add` takes 1.3 seconds with the default cost. This is two runs of Argon2id, one to open
+and one to save. The size does not matter much: with 10,000 entries, everything else takes less than
+0.1 seconds. The command `vaultlite add` has a third run, because it opens the vault before it asks for
+the new password. So a wrong master password is an error before you type the rest. On a faster computer
+(2.6 GHz), the function takes 0.9 seconds and the command 1.4.
+
+## A question that nobody can read
+
+These are the system calls of one question, recorded with `strace` (shortened):
+
+```text
+openat("/dev/tty", O_RDWR|O_NOCTTY) = 3                         the terminal, also if the output is a pipe
+ioctl(3, TCSETSF, {c_lflag=ISIG|ICANON|ECHOE|ECHOK|...})        ECHO is off now
+write(3, "Master password: ")
+read(3, "my long master password\n")
+ioctl(3, TCSETSF, {c_lflag=ISIG|ICANON|ECHO|ECHOE|ECHOK|...})   ECHO is on again
+```
+
+The terminal shows what you type because the system sends every letter back. This is `ECHO`. It must be
+off before the question is written, and on again after an error or Ctrl+C. `getpass` from Python does
+both. The tests start vaultlite in a real terminal and look at everything that is on the screen.
+
+`strace` shows the password too. If the system allows it, every program of the same user can read it.
 
 ## What one guess costs
 
@@ -196,10 +320,24 @@ hashes. A bad password is still bad: a list of 10,000 common passwords takes 90 
 | Names cannot have control characters, and the list of these is fixed | They could hide a line in a list. My first version asked Python what is printable. Python 3.11 does not know the newest emoji, so it would have refused a whole vault from Python 3.13 |
 | Stored passwords are not changed at all, not even a space | Only the master password and the names are normalized. A website compares the exact text |
 | Unicode passwords are normalized with NFC | `é` can be one character or two, depending on the system. The owner would be locked out on the second computer |
+| Without a terminal that can hide the answer, nothing is asked | `getpass` from Python only prints a warning in this case, and then it reads the password visibly |
+| A typed answer with a control character is refused | An arrow key does not move here. It writes `\x1b[D` into the hidden password, and then no website accepts it |
+| A typed answer has at most 1,000 bytes | A Linux terminal cuts a line after 4,095 bytes and says nothing. The vault would store a password without its end |
+| `get` hides the password and the note until `--show` | Who only looks up a username should not show the password to the whole room |
+| On a terminal, control characters in an entry are printed as `\x1b` | Another program can have written them. A terminal would obey them, for example delete the screen |
+| A generated password without a digit is thrown away as a whole | To put a digit in afterwards also works, but then some passwords are more likely than others. The tests measure this |
+| `secrets` and not `random` | After 624 numbers of 32 bits from `random`, all following numbers can be calculated |
 | Too little memory is its own error | "Wrong password" would make the user doubt the right one |
 
 ## Limits
 
+- **The names are only secret inside the vault.** `add my.vault mail --username iji` is in the history
+  of the shell, and other users can see it while the program runs. The password and the note never are.
+- After `--show`, the password stays in the window of the terminal until you close it. And vaultlite
+  does not clear the clipboard.
+- The minimum of 15 characters for the master password says nothing about how good it is.
+  `aaaaaaaaaaaaaaa` is accepted. A check of the strength is on the roadmap.
+- After a wrong master password, the program ends. Run it again.
 - **It does not help on a computer with malware.** Whoever can read the keyboard or the memory has
   the password and the content.
 - Python cannot reliably delete a password or a key from memory. They stay there for some time
@@ -216,7 +354,7 @@ hashes. A bad password is still bad: a list of 10,000 common passwords takes 90 
   can delete it.
 - A vault with open permissions, for example after a copy, is still opened without a warning. The
   next save makes it private again.
-- There is no operation to change an entry. Delete it and add it again.
+- There is no command to change an entry. Delete it and add it again.
 - Linux and macOS only, because of the lock. I tested it only on Linux.
 - "Wrong password" can also mean that somebody changed the salt, the cost or the check. Without the
   right key, nobody can tell the difference.
@@ -238,6 +376,11 @@ One test changes every single byte of a file, one after the other, and wants an 
 Others cut the file at every position, repeat a nonce on purpose to show the leak, kill a program in
 the middle of a save, and start four programs that save at the same time.
 
-I also broke the code in 261 ways to see if the tests notice. They miss 48. In 30 of them, only the
-words of a message are different. The other 18 change a number that is a choice, such as the 16 MiB
-or the 10 seconds of waiting, or they make no difference that a user can see.
+Others open a real terminal, type passwords, arrow keys and Ctrl+C, and check that nothing secret is on
+the screen.
+
+I also broke the code to see if the tests notice. For the file and the operations I did this in 261
+ways, and the tests miss 48. In 30 of them, only the words of a message are different. The other 18
+change a number that is a choice, such as the 16 MiB or the 10 seconds of waiting, or they make no
+difference that a user can see. For the commands, the questions and the random passwords it was 316
+ways, and the tests miss 37. In 32 of them, only words of the help or of a message are different.

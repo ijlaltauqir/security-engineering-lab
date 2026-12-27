@@ -77,6 +77,12 @@ def _sync_folder(folder: Path) -> None:
         ) from None
 
 
+def refuse_existing_file(path: Path) -> None:
+    # lexists, because a link to a disk that is not plugged in is also a taken name.
+    if os.path.lexists(path):
+        raise StorageError("cannot create the vault: there is already a file with this name")
+
+
 def refuse_foreign_file(path: Path) -> None:
     """Raise an error if there is no file, or if it belongs to somebody else.
 

@@ -3,6 +3,46 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-27: 05 vaultlite, the commands and the random passwords
+
+**Built:** vaultlite is a program now. The commands are `create`, `add`, `get`, `list`, `delete` and
+`generate`. It asks for passwords and does not show what you type, and it can make random passwords.
+For scripts, `--stdin` gives the same answers from a pipe. The project has 287 tests. To change the
+master password and to make a backup are the next step.
+
+**Main idea:** a password is never an argument. The shell writes arguments into its history, and other
+users can see them in the list of programs. So `Terminal` in `prompts.py` asks with `getpass`, which
+turns the echo of the terminal off. The question goes to the terminal and not into the output. That is
+why `vaultlite get my.vault bank --only-password | wl-copy` copies the password and nothing else.
+
+**Security point:** `getpass` alone is not safe enough, so I tried it before I wrote the program. If it
+cannot hide the answer, it prints a warning and reads the password visibly. Here this is an error. An
+arrow key writes `\x1b[D` into the password, and nobody sees it. And of 5,000 letters, only 4,095
+arrive, because the terminal cuts the line and says nothing. In both cases the vault could store a
+wrong password without an error. Now both are refused.
+
+**A bug found in review:** there were four, and three of them were in my tests. The test for a full disk
+was green even without the line that finds this error, because this computer has the setting
+`PYTHONUNBUFFERED`. Now the test turns it off. The helper that types into a terminal waited for ever if
+the program asked something unexpected. Now it stops after 20 seconds. And I wrote that 45 of 100
+random passwords with 12 characters have exactly one digit. The exact calculation in the test said 47.
+The one in the program: a wrong `--username` was an error only after all passwords were typed. Now it
+is checked first.
+
+**Can you explain it?**
+1. Why is a password dangerous as an argument? And what is still in the history after
+   `vaultlite add my.vault mail --username iji`?
+2. A random password must have a digit. Why does `generate` throw the whole password away if there is
+   none, and not simply put one in? And why `secrets` and not `random`?
+3. Why must the number of lines be exactly right with `--stdin`? What could happen if the program
+   ignored the lines that it does not need?
+
+**Try it yourself:** in `generator.py`, take one character of each group, fill the rest from the whole
+alphabet, and mix them with `secrets.SystemRandom().shuffle`. This looks correct too. Which test
+fails? Make 20,000 passwords with 12 characters and count how many have exactly one digit, before and
+after your change. Then run `strace -e trace=ioctl,read vaultlite list my.vault` and find the line where
+the echo goes off.
+
 ## 2026-12-27: 05 vaultlite, the operations and a safe save
 
 **Built:** the vault has entries now. The five operations are `create`, `add`, `get`, `names` and

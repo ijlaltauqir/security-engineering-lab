@@ -6,16 +6,21 @@ no password and no entry stays in a variable of this module.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from vaultlite.container import DEFAULT_COST, cost_of, seal, unseal
 from vaultlite.entries import Entry, clean_name, decode, encode
-from vaultlite.errors import EntryError, StorageError
+from vaultlite.errors import EntryError
 from vaultlite.kdf import Cost
-from vaultlite.storage import locked, read_file, refuse_foreign_file, write_file
+from vaultlite.storage import (
+    locked,
+    read_file,
+    refuse_existing_file,
+    refuse_foreign_file,
+    write_file,
+)
 
 
 def create(path: Path, master: str, cost: Cost = DEFAULT_COST) -> None:
@@ -24,18 +29,20 @@ def create(path: Path, master: str, cost: Cost = DEFAULT_COST) -> None:
     # name is free and the write.
     sealed = seal(encode({}), master, cost)
     with locked(path):
-        if os.path.lexists(path):
-            raise StorageError("cannot create the vault: there is already a file with this name")
+        refuse_existing_file(path)
         write_file(path, sealed)
 
 
 def add(path: Path, master: str, name: str, entry: Entry) -> None:
     name = clean_name(name)
     with _changing(path, master) as entries:
-        if name in entries:
-            # To replace it would destroy a password, maybe the only copy.
-            raise EntryError("there is already an entry with this name")
+        _refuse_taken(entries, name)
         entries[name] = entry
+
+
+def check_free(path: Path, master: str, name: str) -> None:
+    """Raise the error that ``add`` would raise. It is only early news: ``add`` checks again."""
+    _refuse_taken(_read(path, master), clean_name(name))
 
 
 def get(path: Path, master: str, name: str) -> Entry:
@@ -77,6 +84,12 @@ def _changing(path: Path, master: str) -> Iterator[dict[str, Entry]]:
         yield entries
         # The same cost as before. A stronger vault must not become weaker with a save.
         write_file(path, seal(encode(entries), master, cost_of(sealed)))
+
+
+def _refuse_taken(entries: dict[str, Entry], name: str) -> None:
+    if name in entries:
+        # To replace it would destroy a password, maybe the only copy.
+        raise EntryError("there is already an entry with this name")
 
 
 def _existing(entries: dict[str, Entry], name: str) -> Entry:

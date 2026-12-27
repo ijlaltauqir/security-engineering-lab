@@ -9,6 +9,10 @@ class UnusablePassword(VaultError):
     """This text cannot be a password at all."""
 
 
+class PromptError(VaultError):
+    """The program could not ask for a password safely, or the answer cannot be used."""
+
+
 class WrongPassword(VaultError):
     """The password does not fit this file."""
 

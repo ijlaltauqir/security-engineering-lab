@@ -1,0 +1,286 @@
+import io
+import os
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+
+import pytest
+
+from vaultlite import Entry, add, cli, create, get
+from vaultlite.kdf import Cost
+
+CHEAP = Cost(memory_kib=19 * 1024, passes=2, lanes=1)
+MASTER = "my long master password"
+MAIL = Entry("tiger-lamp", "iji", "https://example.com", "pin 1234")
+
+
+@pytest.fixture
+def vault(tmp_path):
+    path = tmp_path / "my.vault"
+    create(path, MASTER, CHEAP)
+    add(path, MASTER, "mail", MAIL)
+    return path
+
+
+@pytest.fixture
+def run(monkeypatch, capsys):
+    """Run a command with --stdin, and return the exit code, the output and the errors."""
+    monkeypatch.setattr(cli, "create", partial(create, cost=CHEAP))
+
+    def _run(*arguments, lines=(MASTER,), stdin=("--stdin",)):
+        data = "".join(f"{line}\n" for line in lines)
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data.encode()), "utf-8"))
+        code = cli.main([*map(str, arguments), *stdin])
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    return _run
+
+
+def refuse_to_ask(question):
+    pytest.fail(f"the program asked: {question}")
+
+
+# --- What each command does
+
+
+def test_a_whole_life(run, tmp_path):
+    path = tmp_path / "new.vault"
+    code, out, _ = run("create", path)
+    assert code == 0
+    assert "nobody can open it" in out
+    assert run("list", path) == (0, "", "vaultlite: the vault is empty\n")
+    added = run("add", path, "mail", "--username", "iji", lines=[MASTER, "tiger-lamp"])
+    assert added == (0, "Added 'mail'\n", "")
+    assert run("add", path, " Zoo", lines=[MASTER, "lion"])[:2] == (0, "Added 'Zoo'\n")
+    assert run("list", path) == (0, "mail\nZoo\n", "")
+    assert get(path, MASTER, "mail") == Entry("tiger-lamp", "iji")
+    assert run("delete", path, "mail") == (0, "Deleted 'mail'\n", "")
+    assert run("list", path) == (0, "Zoo\n", "")
+
+
+def test_add_stores_everything_in_its_own_field(run, vault):
+    options = ["--note", "--url", "https://example.com/a", "--username", "u"]
+    code, *_ = run("add", vault, "a", *options, lines=[MASTER, " p ", "n"])
+    assert code == 0
+    assert get(vault, MASTER, "a") == Entry(" p ", "u", "https://example.com/a", "n")
+
+
+def test_get_shows_secrets_only_on_request(run, vault):
+    assert run("get", vault, "mail") == (
+        0,
+        "username  iji\n"
+        "url       https://example.com\n"
+        "password  (hidden, --show prints it)\n"
+        "note      (hidden, --show prints it)\n",
+        "",
+    )
+    assert run("get", vault, "mail", "--show")[1] == (
+        "username  iji\nurl       https://example.com\npassword  tiger-lamp\nnote      pin 1234\n"
+    )
+
+
+def test_get_leaves_out_what_is_empty(run, vault):
+    add(vault, MASTER, "a", Entry("x"))
+    assert run("get", vault, "a")[1] == "password  (hidden, --show prints it)\n"
+
+
+@pytest.mark.parametrize("password", ["tiger-lamp", " \u00e9\U0001f600 ", "a\nb\x1b[2J"], ids=ascii)
+def test_only_password_is_exact_in_a_pipe(run, vault, password):
+    add(vault, MASTER, "a", Entry(password))
+    # No line break at the end: pasted into a website, it would press Enter.
+    assert run("get", vault, "a", "--only-password") == (0, password, "")
+
+
+@pytest.mark.parametrize("option", ["--show", "--only-password"])
+def test_terminal_never_obeys_the_content(run, vault, option, monkeypatch):
+    # This text would delete the screen and change the title of the window.
+    add(vault, MASTER, "a", Entry("x\x1b[2J\x1b]0;hi\x07\u202ey", note="n\r\x9b2J\nb"))
+    monkeypatch.setattr("_pytest.capture.CaptureIO.isatty", lambda _: True, raising=False)
+    code, out, _ = run("get", vault, "a", option)
+    assert code == 0
+    assert r"x\x1b[2J\x1b]0;hi\x07\u202ey" in out
+    assert all(c == "\n" or c.isprintable() for c in out)
+    if option == "--show":
+        assert r"n\r\x9b2J\nb" in out
+
+
+def test_generated_password_is_stored_and_not_shown(run, vault):
+    code, out, err = run("add", vault, "a", "--generate")
+    password = get(vault, MASTER, "a").password
+    assert (code, len(password)) == (0, 20)
+    assert password not in out + err
+    run("add", vault, "b", "--generate", "--length", "30", "--no-symbols")
+    password = get(vault, MASTER, "b").password
+    assert len(password) == 30
+    assert password.isalnum()
+
+
+def test_generate(run):
+    passwords = {run("generate", stdin=())[1] for _ in range(5)}
+    assert [len(password) for password in passwords] == [20] * 5
+    assert not any(password.endswith("\n") for password in passwords)
+    code, out, _ = run("generate", "--length", "12", "--no-symbols", stdin=())
+    assert (code, len(out), out.isalnum()) == (0, 12, True)
+    assert len(run("generate", "--length", "128", stdin=())[1]) == 128
+
+
+# --- Refused
+
+
+@pytest.mark.parametrize(
+    ("arguments", "lines", "code", "reason"),
+    [
+        (["list"], ["wrong"], 4, "wrong password"),
+        (["list"], [""], 2, "the password is empty"),
+        (["get", "a"], [MASTER], 1, "no entry"),
+        (["delete", "a"], [MASTER], 1, "no entry"),
+        (["add", "mail"], [MASTER, "new"], 1, "already an entry"),
+        (["add", "mail", "--generate"], [MASTER], 1, "already an entry"),
+        (["add", "a"], ["wrong", "new"], 4, "wrong password"),
+        (["add", "a"], [MASTER], 2, "1 line(s) and not 2"),
+        (["add", "a"], [MASTER, ""], 2, "at least 1 character"),
+        (["add", "a", "--generate"], [MASTER, "new"], 2, "2 line(s) and not 1"),
+        (["add", "a", "--generate", "--note"], [MASTER], 2, "1 line(s) and not 2"),
+        (["add", "a", "--length", "20"], [MASTER, "new"], 2, "only for --generate"),
+        (["add", "a", "--no-symbols"], [MASTER, "new"], 2, "only for --generate"),
+        (["create"], [MASTER], 3, "already a file"),
+    ],
+)
+def test_error_changes_nothing(run, vault, arguments, lines, code, reason):
+    before = vault.stat().st_ino, vault.read_bytes()
+    command, *rest = arguments
+    found, out, err = run(command, vault, *rest, lines=lines)
+    assert (found, out) == (code, "")
+    assert err.startswith("vaultlite: ")
+    assert reason in err
+    assert (vault.stat().st_ino, vault.read_bytes()) == before
+
+
+@pytest.mark.parametrize("command", [["list"], ["get", "mail"], ["add", "a"], ["delete", "mail"]])
+@pytest.mark.parametrize("content", [None, b"", b"x" * 200])
+def test_nobody_types_the_password_for_a_file_that_is_no_vault(
+    run, tmp_path, monkeypatch, command, content
+):
+    monkeypatch.setattr("getpass.getpass", refuse_to_ask)
+    path = tmp_path / "typo.vault"
+    if content is not None:
+        path.write_bytes(content)
+    code, _, err = run(command[0], path, *command[1:], stdin=())
+    assert code == 3
+    assert "No such file" in err or "not a vaultlite file" in err
+
+
+def test_create_does_not_ask_if_the_name_is_taken(run, vault, monkeypatch):
+    monkeypatch.setattr("getpass.getpass", refuse_to_ask)
+    assert run("create", vault, stdin=())[0] == 3
+
+
+@pytest.mark.parametrize(("length", "code"), [(14, 2), (15, 0)])
+def test_master_password_has_a_minimum_length(run, tmp_path, length, code):
+    path = tmp_path / "new.vault"
+    found, _, err = run("create", path, lines=["m" * length])
+    assert found == code
+    assert ("at least 15" in err) == bool(code)
+    assert path.exists() == (code == 0)
+
+
+def test_short_master_password_of_another_program_still_opens(run, tmp_path):
+    path = tmp_path / "old.vault"
+    create(path, "short", CHEAP)
+    assert run("list", path, lines=["short"])[0] == 0
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["add", "VAULT", "a", "tiger-lamp"],
+        ["add", "VAULT", "a", "--password", "tiger-lamp"],
+        ["add", "VAULT", "a", "--password=tiger-lamp"],
+        ["get", "VAULT", "mail", "--master", "tiger-lamp"],
+        ["list", "VAULT", "tiger-lamp"],
+        ["generate", "tiger-lamp"],
+    ],
+)
+def test_password_as_an_argument_is_refused_and_not_repeated(run, vault, arguments):
+    before = vault.read_bytes()
+    code, out, err = run(*[vault if a == "VAULT" else a for a in arguments], stdin=())
+    assert code == 2
+    assert "change it" in err
+    assert "tiger" not in out + err
+    assert vault.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        [],
+        ["add", "x.vault"],
+        ["get", "x.vault", ""],
+        ["get", "x.vault", "a\nb"],
+        ["get", "x.vault", "a", "--show", "--only-password"],
+        ["get", "x.vault", "a", "--sho"],
+        ["add", "x.vault", "a", "--username", "a\nb"],
+        ["add", "x.vault", "a", "--url", "a\x1b[2J"],
+        ["add", "x.vault", "a", "--url", "\udcff"],  # an argument with a broken byte
+        ["generate", "--length", "11"],
+        ["generate", "--length", "129"],
+        ["generate", "--length", "\u0662\u0660"],
+        ["generate", "--length", "9" * 5000],
+    ],
+    ids=lambda arguments: ascii(arguments)[:60],
+)
+def test_usage_errors(run, arguments, monkeypatch):
+    monkeypatch.setattr("getpass.getpass", refuse_to_ask)
+    try:
+        code, out, _ = run(*arguments, stdin=())
+    except SystemExit as stopped:
+        code, out = stopped.code, ""
+    assert (code, out) == (2, "")
+
+
+def test_errors_never_have_a_password(run, vault):
+    secret = "tiger-\u202e"
+    _, out, err = run("add", vault, "a", lines=[MASTER, secret])
+    assert err != ""
+    for text in (MASTER, "tiger"):
+        assert text not in out + err
+
+
+# --- The real program
+
+
+def test_name_that_the_terminal_does_not_know(vault):
+    add(vault, MASTER, "\U0001f600", Entry("x"))
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "vaultlite", "list", vault, "--stdin"],
+        input=MASTER.encode(),
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "ascii"},
+        check=True,
+    )
+    assert result.stdout == b"mail\n\\U0001f600\n"
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
+@pytest.mark.parametrize("option", ["--show", "--only-password"])
+def test_output_that_cannot_be_written_is_an_error(vault, option):
+    with open("/dev/full", "wb") as full:
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "vaultlite", "get", vault, "mail", option, "--stdin"],
+            input=MASTER.encode(),
+            stdout=full,
+            stderr=subprocess.PIPE,
+            # With this variable, Python writes at once and hides a missing flush.
+            env={**os.environ, "PYTHONUNBUFFERED": ""},
+            check=False,
+        )
+    assert result.returncode == 3
+    assert result.stderr == b"vaultlite: cannot write the output: No space left on device\n"
+
+
+def test_installed_command():
+    program = Path(sys.executable).with_name("vaultlite")
+    result = subprocess.run([program, "--version"], capture_output=True, check=True)  # noqa: S603
+    assert result.stdout == b"0.1.0\n"
