@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import BinaryIO
 
 from netsentry.capture import BadPacket, CaptureError, read_frames
@@ -25,6 +26,8 @@ class Summary:
     # The first of the bad and unread ones. A file can have millions of them.
     problems: list[tuple[int, str]] = field(default_factory=list)
     stopped: str | None = None  # why the rest of the file was not read
+    first: datetime | None = None  # the time of the oldest and the newest packet
+    last: datetime | None = None
 
     @property
     def complete(self) -> bool:
@@ -54,6 +57,9 @@ def read_packets(stream: BinaryIO, summary: Summary) -> Iterator[Packet | ArpMes
             if isinstance(packet, Skipped):
                 summary.skipped[packet] += 1
                 continue
+            # Not simply the first and the last one in the file. The clock can be set back.
+            summary.first = min(summary.first or packet.time, packet.time)
+            summary.last = max(summary.last or packet.time, packet.time)
             yield packet
     except CaptureError as error:
         summary.stopped = str(error)

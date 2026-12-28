@@ -23,6 +23,7 @@ def files(tmp_path, monkeypatch):
     Path("tunnel.pcapng").write_bytes(captures.pcapng(captures.tunnel()))
     Path("beacon.pcapng").write_bytes(captures.pcapng(captures.beacon()))
     Path("passwords.pcapng").write_bytes(captures.pcapng(captures.passwords()))
+    Path("incident.pcapng").write_bytes(captures.pcapng(captures.incident()))
     Path("hostile.pcapng").write_bytes(captures.hostile())
 
 
@@ -343,6 +344,41 @@ def test_all_kinds_of_attack_in_one_capture(run):
     assert summary_of(err) == [3, 1, 1, 1, 3]
 
 
+@pytest.mark.parametrize(
+    ("name", "code"), [("demo", 0), ("scans", 1), ("incident", 1), ("hostile", 3)]
+)
+def test_every_format_has_the_same_exit_code_and_summary(run, name, code):
+    lines, *others = (
+        run(f"--format={format}", f"{name}.pcapng", command="detect")
+        for format in ("lines", "json", "html")
+    )
+    assert lines == run(f"{name}.pcapng", command="detect")  # it is the default
+    alerts = [json.loads(line) for line in lines[1].splitlines()]
+    assert json.loads(others[0][1])["alerts"] == alerts
+    assert others[1][1].startswith("<!DOCTYPE html>")
+    assert others[1][1].count("<article") == len(alerts)
+    for other in others:
+        # A script reads the code, and a person reads the summary, also if the page is in a file.
+        assert (other[0], other[2]) == (code, lines[2])
+
+
+@pytest.mark.parametrize("name", ["scans.pcapng", "hostile.pcapng", "missing.pcapng"])
+def test_a_closed_standard_error_does_not_change_the_result(run, monkeypatch, name):
+    # This is 2>&- in a shell. In Python, sys.stderr is None then, and print(file=None) writes to
+    # standard output.
+    code, out, err = run(name, command="detect")
+    assert err
+    monkeypatch.setattr("sys.stderr", None)
+    assert run(name, command="detect") == (code, out, "")
+
+
+def test_the_report_names_the_capture(run):
+    data = Path("demo.pcapng").read_bytes()
+    for name, shown in (("-", "standard input"), ("demo.pcapng", "demo.pcapng")):
+        _, out, _ = run("--format=json", name, stdin=data, command="detect")
+        assert json.loads(out)["capture"] == shown
+
+
 def test_flows_does_not_show_arp(run):
     code, out, err = run("spoofing.pcapng")
     assert code == cli.EXIT_OK
@@ -504,7 +540,7 @@ def test_many_bad_packets_give_a_short_message(run):
     ("data", "message"),
     [
         (b"", "not a pcap"),
-        (b"text", "not a pcap"),
+        (b"text", "no packet could be read: this is not a pcap"),
         (b"\x1f\x8b\x08", "Unpack it first"),
         (captures.pcap([]), "no IP or ARP packets"),
         (captures.pcap([(0, captures.ethernet(b"\0" * 28, 0x88CC))]), "no IP or ARP packets"),
@@ -526,7 +562,16 @@ def test_a_file_that_cannot_be_opened(run, name):
 
 @pytest.mark.parametrize(
     "arguments",
-    [[], ["flows"], ["flows", "a", "b"], ["flow", "a"], ["detect"], ["detect", "a", "b"]],
+    [
+        [],
+        ["flows"],
+        ["flows", "a", "b"],
+        ["flow", "a"],
+        ["detect"],
+        ["detect", "a", "b"],
+        ["detect", "--format=xml", "demo.pcapng"],
+        ["flows", "--format=html", "demo.pcapng"],
+    ],
 )
 def test_usage_errors(arguments):
     with pytest.raises(SystemExit) as error:
@@ -552,11 +597,21 @@ def test_the_examples_in_the_readme_are_real(run):
         assert shown == out + err
 
 
-def start(name, stdout, command="flows"):
+def test_the_json_report_in_the_readme_is_real(run):
+    # There, jq prints two parts of the report, each one in a line.
+    command = "$ netsentry detect --format json incident.pcapng 2>/dev/null"
+    text = README.read_text().split(f"{command} | jq -c '.complete, .found'\n")[1]
+    shown = text.split("```")[0]
+    _, out, _ = run("--format=json", "incident.pcapng", command="detect")
+    report = json.loads(out)
+    assert list(map(json.loads, shown.splitlines())) == [report["complete"], report["found"]]
+
+
+def start(name, stdout, command="flows", *options):
     # With this variable Python never keeps output back, and a missing flush stays unseen.
     env = {key: value for key, value in os.environ.items() if key != "PYTHONUNBUFFERED"}
     return subprocess.Popen(  # noqa: S603  the command is fixed
-        [sys.executable, "-m", "netsentry", command, name],
+        [sys.executable, "-m", "netsentry", command, *options, name],
         stdout=stdout,
         stderr=subprocess.PIPE,
         text=True,
@@ -581,12 +636,19 @@ def test_a_closed_pipe_is_not_a_success():
 
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
 @pytest.mark.parametrize(
-    ("command", "name"),
-    [("flows", "demo"), ("detect", "scans"), ("detect", "beacon"), ("detect", "passwords")],
+    ("name", "command"),
+    [
+        ("demo", ["flows"]),
+        ("scans", ["detect"]),
+        ("beacon", ["detect"]),
+        ("passwords", ["detect"]),
+        ("demo", ["detect", "--format=json"]),
+        ("demo", ["detect", "--format=html"]),
+    ],
 )
-def test_a_full_disk_is_not_a_success(command, name):
+def test_a_full_disk_is_not_a_success(name, command):
     with open("/dev/full", "wb") as full:
-        process = start(f"{name}.pcapng", full, command)
+        process = start(f"{name}.pcapng", full, *command)
         _, errors = process.communicate(timeout=20)
     assert process.returncode == cli.EXIT_INCOMPLETE
     assert "No space left" in errors

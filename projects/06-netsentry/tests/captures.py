@@ -3,7 +3,7 @@
 This file does not use netsentry. If the tests built packets with the same code that reads
 them, one wrong idea could be on both sides, and no test would notice.
 
-    python tests/captures.py     writes seven .pcapng files into the current folder
+    python tests/captures.py     writes eight .pcapng files into the current folder
 """
 
 import base64
@@ -346,6 +346,22 @@ def passwords():
     ]
 
 
+def later(seconds, frames):
+    return [(at + seconds, frame) for at, frame in frames]
+
+
+def incident():
+    """All of them, one after the other, as in one long attack of 40 minutes."""
+    frames = [
+        *later(60, scans()),
+        *later(300, spoofing()),
+        *later(335, passwords()),
+        *later(420, beacon()),
+        *later(1500, tunnel()),
+    ]
+    return sorted(frames, key=lambda frame: frame[0])
+
+
 def hostile():
     """Tricks that hide something, or that make a reader see something false."""
     syn, fake = tcp(40000, 22, SYN), tcp(22, 40000, SYN)
@@ -379,5 +395,6 @@ if __name__ == "__main__":
     Path("tunnel.pcapng").write_bytes(pcapng(tunnel()))
     Path("beacon.pcapng").write_bytes(pcapng(beacon()))
     Path("passwords.pcapng").write_bytes(pcapng(passwords()))
+    Path("incident.pcapng").write_bytes(pcapng(incident()))
     Path("hostile.pcapng").write_bytes(hostile())
-    print("wrote demo, scans, spoofing, tunnel, beacon, passwords and hostile (.pcapng)")
+    print("wrote demo, scans, spoofing, tunnel, beacon, passwords, incident and hostile (.pcapng)")

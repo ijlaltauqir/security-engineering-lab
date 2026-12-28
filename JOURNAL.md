@@ -3,6 +3,61 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-28: 06 netsentry, the report and the false alerts
+
+**Built:** `netsentry detect --format html` makes one page with a timeline: one bar for each alert, from its start to
+its end, and the details below. `--format json` gives one object that also says if the whole capture was read. And I
+measured how many alerts are false. This was the last step, so netsentry is done. It has 779 tests now.
+
+**Main idea:** a tool that gives an alert for everything finds every attack, and nobody reads it. So the question is
+not only "does it find the attack?", but also "is it quiet when there is none?" `tests/office.py` makes a working
+day in code: 20 honest people for 8 hours. `tests/measure.py` does this for 100 different days:
+
+- Only people: no alert on 100 days. With an attack hidden in the same traffic: all 9 alerts on every day.
+- One good mail program that looks every 5 minutes: a false alert on every day. The same for a monitoring system and a
+  virus scanner that asks with DNS names. A second router gives one on 99 of the 100 days.
+
+So the rules are right about "this is regular", but this is not the same as "this is evil". With 20 such mail programs
+there are 20 false alerts a day, and a real beacon is rare. In a job, the next step would be a list of known servers.
+
+**Security point:** the report shows text that an attacker wrote, such as a DNS name with `<script>` in it. There are
+two defences. `tag` in `webpage.py` escapes everything that it did not build itself. And the Content-Security-Policy
+forbids all scripts. I tested both in a real browser: with the escaping turned off, the policy still stopped every
+script. With both turned off, the script did run. So I know that the test can fail.
+
+A second point: the page shows at most 100 alerts of each kind. It takes the heaviest ones, and not the first ones.
+If not, an attacker could cause 100 small alerts first, and hide the big one behind them.
+
+**"0 of 100" is not "never".** If 3% of all days had a false alert, there would still be a chance of 5% to see none in
+100 days (0.97 multiplied 100 times). So I can only say "most likely below 3%". And I made the traffic, so there is
+only in it what I thought of. To see if my days are too easy, I made the limits smaller. Then normal people do
+cause alerts, for example 17.5 a day with 10 of 20 pauses. The beacon limit has the least room: with 14 and not 16,
+12 of 100 days have a false alert.
+
+**A bug found by accident:** I closed standard error with `2>&-`, and the JSON was broken. In Python, `sys.stderr` is
+`None` then, and `print(file=None)` writes to standard output. So my summary was in the middle of the JSON. It is
+repaired here. loghunter has the same bug, and the other tools print in the same way. I did not change them in this
+session.
+
+**Two more mistakes, in the page:** the time scale was above the names and not above the bars, so every bar was at the
+wrong time. The tests were all fine, and I saw it only in the picture. And long lists are cut after 10 lines, but
+the list of problems was cut too. Its last line is "stopped after packet 61", the most important one.
+
+Then I broke the code of the report in 467 small ways. At first the tests noticed 382. One of the missing ones was the
+time scale again, so I wrote tests for it. Now they notice 414. The others are mostly the words of a sentence.
+
+**Can you explain it?**
+1. The mail program is not an attack, and the alert is still right about what it says. What would you do with such an
+   alert in a real company, and why not just delete the rule?
+2. Why does the page need the escaping and the Content-Security-Policy, if each one alone stops the script?
+3. A friend measures 10 days, sees no false alert, and says "my tool has a rate of 0%". What do you tell him?
+
+**Try it yourself:** run `python tests/captures.py`, then
+`netsentry detect --format html incident.pcapng > report.html`, and open the page. Hold the mouse over a bar. Then run
+`python tests/measure.py 3`. Now change `lognormvariate(0, 1)` in `tests/office.py` to `lognormvariate(0, 0.3)`, so that
+all pauses of a person are nearly the same, and run it again. How many false beacons are there now, and why? At last,
+write `else part for part` and not `else escape(part) for part` in `webpage.py`. Which tests fail?
+
 ## 2026-12-28: 06 netsentry, beacons and cleartext passwords
 
 **Built:** `netsentry detect` now finds beacons: a program that calls its master at regular times, for example once a

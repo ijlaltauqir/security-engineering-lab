@@ -4,12 +4,20 @@ Reads a recording of network traffic and finds port scans, ARP spoofing, DNS tun
 call an attacker at regular times, and passwords that are sent without encryption. It works offline:
 it only reads files, and it never listens on a network or sends anything.
 
-**In progress.** All detections are there. An HTML report with a timeline, and a measured rate of
-false alerts, are the last step in the [roadmap](../../ROADMAP.md).
-
 ```console
 $ python tests/captures.py
-wrote demo, scans, spoofing, tunnel, beacon, passwords and hostile (.pcapng)
+wrote demo, scans, spoofing, tunnel, beacon, passwords, incident and hostile (.pcapng)
+$ netsentry detect --format html incident.pcapng > report.html
+```
+
+![The HTML report: a summary, then a timeline with one bar for each alert, then the details](docs/report.png)
+
+This made attack takes 40 minutes. Somebody looks for open ports, a device says that it is the router and
+reads passwords, a program calls its master every minute, and at the end a file goes out in DNS names.
+
+By default, every alert is one line of JSON:
+
+```console
 $ netsentry detect scans.pcapng
 {"alert": "port_scan", "technique": "T1046", "rules": ["vertical"], "source": "203.0.113.7", "source_addresses": 1, "first": "2026-01-01T00:00:07+00:00", "last": "2026-01-01T00:00:09.400000+00:00", "probes": {"syn": 25}, "most_ports": {"host": "198.51.100.20", "ports": 25}, "most_hosts": {"port": 20, "hosts": 1}, "open": [{"host": "198.51.100.20", "port": 22}, {"host": "198.51.100.20", "port": 25}], "open_total": 2}
 {"alert": "port_scan", "technique": "T1046", "rules": ["horizontal"], "source": "192.0.2.66", "source_addresses": 1, "first": "2026-01-01T00:00:20.100000+00:00", "last": "2026-01-01T00:00:23+00:00", "probes": {"syn": 30}, "most_ports": {"host": "192.0.2.101", "ports": 1}, "most_hosts": {"port": 445, "hosts": 30}, "open": [{"host": "192.0.2.107", "port": 445}], "open_total": 1}
@@ -30,6 +38,93 @@ Three scans, and each one is one line:
 
 A client is in this capture too. He talked to 40 computers, more than any scanner, and gets no
 alert. He really talked to them.
+
+## Reports
+
+| `--format` | For | Notes |
+|---|---|---|
+| `lines` | Other programs, such as `jq` | The default. One alert in each line |
+| `json` | Keeping it, or sending it to a system | One object. It also says if the whole capture was read, and what it cannot show |
+| `html` | Reading it, or sending it to a person | One page without scripts. It loads nothing, so it also works offline |
+
+```console
+$ netsentry detect --format json incident.pcapng 2>/dev/null | jq -c '.complete, .found'
+true
+{"port_scan":3,"arp_spoofing":1,"dns_tunnel":1,"beacon":1,"cleartext_password":3}
+```
+
+All three have the same field names and the same exit code. The page shows at most 100 alerts of each kind, the
+heaviest ones, and says how many are missing. It is in the order of time, because one attack is often the first
+step of the next one. Each bar goes from `first` to `last`. If a part
+of the capture could not be read, the page has a red border and does not begin with `No alert`, but with:
+
+```text
+INCOMPLETE: a part of the capture could not be read. An attack may be missing
+```
+
+| Field of `json` | Meaning |
+|---|---|
+| `complete` | `false`: a part could not be read, so an attack can be missing |
+| `problems`, `stopped` | The first 10 packets that could not be read, and why the rest of the file was not read |
+| `first`, `last` | The time of the oldest and of the newest packet (UTC) |
+| `packets`, `flows` | What happened to all packets |
+| `notes` | What this capture cannot show, such as spoofing if there is no ARP in it |
+| `found`, `alerts` | How many alerts of each kind, and all of them |
+
+## How many alerts are false?
+
+A tool that gives an alert for everything finds every attack, and nobody reads its alerts. So I made working days
+in code ([`tests/office.py`](tests/office.py)): 20 people open websites for 8 hours, about 200,000 packets in
+each day. Some servers do not answer, guests come and go, advertisements have random names, and old websites
+have no encryption. Everybody is honest, so every alert is false. Then the same day again, with the attack from
+above hidden in it:
+
+```console
+$ python tests/measure.py 100
+20 people, 8 hours             days with an alert  alerts for each day
+only people                    0 of 100            none
+people, and the attack         100 of 100          port scans 3, ARP spoofing 1, DNS tunnels 1, beacons 1, cleartext passwords 3
+
+one good program, 8 hours      days with an alert  alerts for each day
+mail_program                   100 of 100          beacons 1
+hourly_update                  0 of 100            none
+monitoring                     100 of 100          port scans 1, beacons 30
+virus_scanner                  100 of 100          DNS tunnels 1
+forgotten_password             100 of 100          cleartext passwords 1
+second_router                  99 of 100           ARP spoofing 0.99
+broken_ipv6                    99 of 100           port scans 0.99
+
+only people, smaller limits    days with an alert  alerts for each day
+port scans, 10 ports or hosts  4 of 100            alerts 0.04
+port scans, 5 ports or hosts   100 of 100          alerts 22.5
+DNS tunnels, 250 bytes         0 of 100            none
+DNS tunnels, 100 bytes         100 of 100          alerts 1
+beacons, 14 of 20 pauses       12 of 100           alerts 0.12
+beacons, 12 of 20 pauses       92 of 100           alerts 2.16
+beacons, 10 of 20 pauses       100 of 100          alerts 17.5
+```
+
+**People cause no false alerts here, but good programs do, nearly every day.** This is the important part. If all 20
+people have a mail program that looks every 5 minutes, there are 20 false alerts a day, and a real beacon is
+rare. The rule says "this is regular", and not "this is evil". So look at each server once, and leave
+out the ones that you know:
+
+```bash
+netsentry detect my.pcap | jq -c 'select(.alert != "beacon" or .server != "203.0.113.25")'
+```
+
+How to read these numbers:
+
+- **0 of 100 is not "never".** If 3% of all such days had a false alert, there would still be a chance of 5% to see
+  none in 100 days. So the true rate is most likely below 3%, and more cannot be said.
+- **The last table shows that the days are not too easy.** With smaller limits, normal people do cause alerts. The
+  limits for DNS and scans have a lot of room. The one for beacons has less: with 14 of 20 pauses and not 16, 12 of
+  100 days have a false alert.
+- `second_router` was missed on one day. The router had been silent for more than 5 minutes, and without the traffic of
+  the people nobody knew that it is a router. Together with the people, it is an alert on this day too.
+- **I made this traffic, so it has only what I thought of.** I chose all numbers in it, such as 25 seconds for the
+  typical pause between two pages. A real network has programs that I do not know. The limits were chosen before this
+  measurement, and I did not change them after it.
 
 ## Port scans
 
@@ -343,6 +438,7 @@ pip install -e ".[dev]"
 sudo tcpdump -i eth0 -w my.pcap          # stop it with Ctrl+C. Only in your own network!
 netsentry detect my.pcap
 netsentry detect --gateway 192.0.2.1=02:00:00:00:00:01 my.pcap    # you know your router
+netsentry detect --format html my.pcap > report.html    # then open it in a browser
 zcat old.pcap.gz | netsentry detect -    # a packed file
 netsentry detect my.pcap | jq -c 'select(.domain != "example.net")'    # you know this domain
 netsentry detect my.pcap | jq -c 'select(.alert == "beacon" and .answered == 0)'    # calls a dead server
@@ -367,8 +463,7 @@ One line of `flows` has these fields:
 | `flags` | Every TCP flag that was seen in this direction. Only TCP has it |
 
 After a pause of 5 minutes, the same addresses and ports are a new flow. For TCP, so is a new `SYN` with a new
-number. Flows and alerts go to
-standard output and the summary to standard error.
+number. Flows, alerts and reports go to standard output, and the summary to standard error.
 
 | Exit code | Meaning |
 |---|---|
@@ -403,6 +498,10 @@ found are still printed.
    scan costs the same as the first one.
 9. **Detect beacons** (`beacons.py`). `find_beacons` takes the start of every connection from the flows, and
    `_is_regular` compares 20 pauses.
+10. **Report** (`detect.py`, `alerts.py`, `report.py`, `webpage.py`). `detect` runs all steps and returns one
+    `Report`. Every alert in it is a dictionary, and all three formats are made from the same ones. In the HTML page,
+    `tag` builds each element and escapes everything that it did not build itself, and `place` calculates where a
+    bar begins and how long it is.
 
 I scanned a server between two virtual network cards with nmap 7.94, and recorded it:
 
@@ -475,6 +574,12 @@ For beacons, eight programs called a server at the same time, for 7 minutes:
 | Downloads a file every 1.5 seconds | 286 | No alert, because it is too fast |
 | Opens one server like a person, with short and long pauses | 33 | No alert |
 
+For the report, I recorded a client and a server for 140 seconds: 16 downloads at random times, a program that calls
+every 6 seconds, one `nmap -sS`, and one login with a password. The page has three alerts, and the scan and
+the login are at the times that I wrote down. Then I put HTML with a script into every text of an alert, and opened the page in Chromium.
+Nothing ran. I also turned off the escaping, as if I had forgotten it. Then the Content-Security-Policy blocked
+every script, style and picture. Without the policy too, the script did run, so this test can really fail.
+
 For the flows, I recorded real traffic in the same way: downloads, pings, large packets in
 fragments, and five kinds of `nmap` scan. netsentry and Wireshark's `tshark` read the same
 addresses, ports, flags, sizes and times in every packet that netsentry accepts. The same is true
@@ -485,7 +590,8 @@ scan where every packet is a new flow: 1,000,000 of them took 21 seconds and 1.2
 with a new device in every message took 21 seconds and 1 GB, until it stopped at the limit. 1,000,000
 normal DNS questions took 15 seconds and 19 MB. A flood of new domains with very long names took 9 seconds and
 1.3 GB, until it stopped at the limit. 1,000,000 web requests with a password took 30 seconds and 21 MB, and
-1,000,000 calls of one beacon took 21 seconds and 1 GB.
+1,000,000 calls of one beacon took 21 seconds and 1 GB. With 20,000 false MAC addresses, the JSON has 15 MB, but the
+page only 110 KB.
 
 ## Security decisions
 
@@ -532,7 +638,12 @@ normal DNS questions took 15 seconds and 19 MB. A flood of new domains with very
 | A wrong `--gateway` stops the program | If it was ignored, you would think that your router is protected |
 | At most 500,000 devices, addresses and questions | An attacker can invent a new one for every message |
 | Every network card in a file has its own clock and type | With the clock of the first one, a packet can be 50,000 years in the future |
-| Output is only JSON, and errors never quote the capture | Nothing from a packet can reach the terminal as a command |
+| In the terminal, output is only JSON, and errors never quote the capture | Nothing from a packet can reach the terminal as a command |
+| In the page, all text is escaped, and a Content-Security-Policy forbids scripts and everything from outside | An attacker can ask for a DNS name with `<script>` in it. Two defences, because one can have a mistake |
+| The page shows at most 100 alerts of each kind, the heaviest ones, and says how many are missing | If it showed the first 100, an attacker could cause 100 small ones and hide behind them |
+| The first line of a report never says "No alert" if a part could not be read | Somebody reads this page next week, and never saw the exit code |
+| `json` is one object and not one line per alert | If the disk is full, half of it is not valid JSON. Half of the lines looks like a small result |
+| If standard error is closed (`2>&-`), the summary is not printed | Python would write it into the JSON. This happened to me |
 
 ### Why not dpkt
 
@@ -554,6 +665,13 @@ hide. What netsentry needs from these headers is small, so it reads them itself.
 - **An alert is a reason to look, not a proof.** A monitoring system that opens and closes a port on
   25 servers does the same as a scanner. A program with many dead addresses, such as BitTorrent, can
   also look like one, and so can an office with broken IPv6, because its /64 is one source.
+- **The rate of false alerts is measured in traffic that I made**, and not in a real network. See above.
+- **The timeline shows when, and not how bad.** Nothing says which alerts belong together. A bar is at least 0.5% of the
+  width, so a short alert looks longer than it was. If one packet has a wrong time, years away, all bars are in one
+  place. The exact times are in the details.
+- The heaviest alerts can be false ones too. If the page says that some are not shown, look into the JSON.
+- **A report has private data in it**: who talked to whom, names of domains, the beginning of user names. Treat it like
+  the capture.
 - **The source can be false.** The sender writes his own address, so somebody can be blamed for a scan
   that he did not do. Be most careful with `unseen`: there, only the other side says that a question
   existed. Do not block addresses automatically because of these alerts.
@@ -651,5 +769,7 @@ exactly at the limit, and with tricks that make it look small: names without ent
 changing case, a new address or a new subdomain for every question. For beacons, each limit is tested
 exactly, and random calls of four speeds give no alert. For passwords, each kind of login is cut at every
 byte into two packets, and sent in the wrong order. 3,000 damaged logins do not stop the program, and no result
-has a password in it. What it cannot see has tests too, so this page stays true. The
-examples on this page are compared with the real output.
+has a password in it. For the page, 500 random and 12 hostile texts are put into every place of a report, and its
+elements must stay the same. The first of the 100 days is measured again in each run, and compared with the tables
+above. What it cannot see has tests too, so this page stays true. The examples on this page are compared with the
+real output.
