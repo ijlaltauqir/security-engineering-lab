@@ -3,6 +3,57 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-29: 07 honeytrap, a false SSH server
+
+**Built:** `honeytrap run --ssh 2222` opens an SSH server that is not real. `root` with the password `123456` can log
+in. After this there is a false shell, and everything that somebody types is recorded. There are three new events:
+`login`, `command` and `forward`. The last one means that a client wanted a tunnel through this computer. There are 407
+tests now, before there were 287.
+
+**Main idea:** I did not write the encryption. The package `asyncssh` does it. But it wants a socket, and then it
+would read as much as it likes, and no limit of `connection.py` would count. So it gets a false socket. `socketpair()` in
+`sshtrap.py` makes two ends that are connected, like a cable. asyncssh has one end, and two small functions copy
+the bytes between the other end and the `Connection`. So asyncssh does not know that there are limits, and I did not
+have to change it.
+
+The shell is only a table in `shell.py`. A command is a key in it, and nothing is ever started. If a command is
+not in the table, there is no answer at all. For a program, this looks like success, so it goes on.
+
+**Security point:** a big package can do more than you want. asyncssh allows agent forwarding if you say nothing, and
+this opens a socket on the computer. It also accepts compressed data, and 16 KB of this can become 16 MB. Both are off in
+`OPTIONS`. And it catches every error in my functions, also "the log is full". In one place it says nothing about it, and the
+honeypot would go on without a log. So `Visitor.record` keeps this error, and `ssh()` raises it again.
+
+**Three mistakes, found with measuring:**
+
+- One client could stop all others for **8.6 seconds**, with one packet. My false terminal sent each key back in its own
+  packet, and each packet must be encrypted. Now everything that comes together is answered together, and it
+  is 8 ms. I found this only because a test failed when the computer was busy. It was easy to say "the test is
+  slow", but the test was right.
+- The limit of 16 KB was too small for a person. One key is 1 byte, but a packet of 36 bytes. After 390 keys, it would be
+  over. Now the network has a limit of its own, 4 times bigger, and the log has the old one.
+- First I used the line editor of asyncssh. If somebody wrote half a command and left, it was lost. My own one
+  is 20 lines long, and keeps it. It also keeps a line that was cancelled with Ctrl+C.
+
+I tried it with `ssh`, `sftp`, `scp`, `hydra`, `nmap` and `paramiko`. `nmap` says that it is OpenSSH on Ubuntu. Then
+24,000 damaged connections, and a flood of 310,767 in 20 seconds. Somebody else could still log in, in 36 ms at
+most. At last, I broke the new code in 295 small ways, and the tests notice 274.
+
+**What does not work:** a password with a control character, or one that is not UTF-8, is not in the log. asyncssh ends the
+connection before it asks my program. This is in the Limits.
+
+**Can you explain it?**
+1. "First the evidence" was the rule for HTTP. Why is most of what an SSH client sends not in the event `data`, and why
+   is this not a problem?
+2. Why does only one password work? What would `hydra` show if every password was right?
+3. A client that opens a tunnel does not attack this computer. Who is attacked then, and why is it still my problem?
+
+**Try it yourself:** run `honeytrap run --log events.jsonl --ssh 2222`. In a second terminal, run
+`ssh -p 2222 root@127.0.0.1` with the password `123456`. Type `id`, then `rm -rf /` and Ctrl+C, then half a command, and
+close the window. What is in the log? `jq -ac 'select(.event == "command") | .command' events.jsonl`. At last, delete
+the line `"agent_forwarding": False` in `sshtrap.py`, and run `pytest tests/test_sshtrap.py`. Two tests fail. Put it back,
+and write `pass` and not `self.failure = error` in `record`. Why does only 1 of the 4 tests for a broken log fail?
+
 ## 2026-12-28: 07 honeytrap, a false web server
 
 **Built:** `honeytrap run --http 8080` opens a web server that is not real. It has a login page where every login

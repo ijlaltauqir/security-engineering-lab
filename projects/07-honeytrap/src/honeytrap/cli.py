@@ -18,6 +18,7 @@ from honeytrap.eventlog import EventLog, LogFailed
 from honeytrap.httptrap import http
 from honeytrap.server import Honeypot, Listener, Trap, listen
 from honeytrap.silent import silent
+from honeytrap.sshtrap import ssh
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -25,9 +26,12 @@ EXIT_FAILED = 3
 
 # For the log, the listeners and Python itself.
 SPARE_FILES = 50
+# The socket of the client. The SSH trap also needs a pair of its own.
+FILES_FOR_A_CLIENT = {http: 1, silent: 1, ssh: 3}
 
 TRAPS: dict[str, tuple[Trap, str]] = {
     "http": (http, "a port with a false web server"),
+    "ssh": (ssh, "a port with a false SSH server"),
     "tcp": (silent, "a port that never answers"),
 }
 
@@ -120,10 +124,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     # Better now than in the middle of an attack, when the files run out.
     files, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if files != resource.RLIM_INFINITY and files < limits.connections + SPARE_FILES:
+    needed = limits.connections * max(FILES_FOR_A_CLIENT[trap] for trap, _ in wanted) + SPARE_FILES
+    if files != resource.RLIM_INFINITY and files < needed:
         say(
-            f"{limits.connections} connections need {limits.connections + SPARE_FILES} open "
-            f"files, but the limit is {files}. Use fewer connections, or raise it with ulimit -n"
+            f"{limits.connections} connections need {needed} open files, but the limit is "
+            f"{files}. Use fewer connections, or raise it with ulimit -n"
         )
         return EXIT_USAGE
 

@@ -187,7 +187,7 @@ class Honeypot:
                 "disconnect",
                 reason=reason,
                 seconds=round(loop.time() - start, 3),
-                received=len(connection.data),
+                received=connection.received,
             )
 
     async def _report_status(self) -> None:

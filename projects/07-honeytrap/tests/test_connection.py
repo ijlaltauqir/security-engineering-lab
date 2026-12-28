@@ -65,6 +65,17 @@ def test_stops_at_the_maximum_and_leaves_the_rest(pair, log):
     assert ours.recv(100) == b"89"
 
 
+def test_what_a_trap_removes_is_still_counted(pair, log):
+    # The SSH trap removes what is encrypted. The log must still say how much came.
+    ours, client = pair
+    client.sendall(b"0123456789")
+    connection = Connection(ours, "192.0.2.7", log, Limits(received_bytes=8))
+    assert read(connection) == b"01234567"
+    del connection.data[2:]
+    assert read(connection) == b"89"  # there is room again
+    assert (connection.data, connection.received) == (b"0189", 10)
+
+
 def test_a_client_that_sends_nothing_is_ended(pair, log):
     connection = Connection(pair[0], "192.0.2.7", log, Limits(idle_seconds=0.1))
     start = time.monotonic()
@@ -109,16 +120,27 @@ def test_the_answer_arrives_and_the_client_can_still_send(pair, log):
     assert read(connection) == b"but why?"
 
 
-def test_a_client_that_does_not_take_the_answer_is_ended(pair, log):
+def test_more_than_one_answer(pair, log):
+    ours, client = pair
+    connection = Connection(ours, "192.0.2.7", log, Limits())
+    asyncio.run(connection.send(b"one "))
+    asyncio.run(connection.send(b"two"))
+    assert client.recv(100) == b"one two"
+
+
+@pytest.mark.parametrize("method", ["send", "send_last"])
+def test_a_client_that_does_not_take_the_answer_is_ended(pair, log, method):
     connection = Connection(pair[0], "192.0.2.7", log, Limits(idle_seconds=0.1))
     with pytest.raises(Ended, match=r"^idle$"):
-        asyncio.run(connection.send_last(b"x" * 10_000_000))
+        asyncio.run(getattr(connection, method)(b"x" * 10_000_000))
 
 
-def test_a_client_that_is_gone_before_the_answer(pair, log):
+@pytest.mark.parametrize("method", ["send", "send_last"])
+def test_a_client_that_is_gone_before_the_answer(pair, log, method):
     pair[1].close()
+    connection = Connection(pair[0], "192.0.2.7", log, Limits())
     with pytest.raises(Ended, match=r"^lost$"):
-        asyncio.run(Connection(pair[0], "192.0.2.7", log, Limits()).send_last(b"answer"))
+        asyncio.run(getattr(connection, method)(b"answer"))
 
 
 def test_every_event_has_the_id_and_the_source(pair, log, tmp_path):

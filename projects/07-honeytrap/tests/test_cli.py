@@ -108,22 +108,25 @@ def test_only_this_computer_can_connect_by_default(tmp_path, start):
     assert listeners[0]["port"] != listeners[1]["port"]
 
 
-def test_both_traps_at_the_same_time(tmp_path, start):
+def test_all_traps_at_the_same_time(tmp_path, start):
     log = tmp_path / "events.jsonl"
-    program = start("--log", log, "--tcp", 0, "--http", 0)
+    program = start("--log", log, "--tcp", 0, "--ssh", 0, "--http", 0)
     with socket.create_connection(("127.0.0.1", program.port("http"))) as client:
         client.sendall(b"GET /robots.txt HTTP/1.1\r\n\r\n")
         assert client.recv(100).startswith(b"HTTP/1.1 200 OK\r\n")
+    with socket.create_connection(("127.0.0.1", program.port("ssh"))) as client:
+        assert client.recv(100).startswith(b"SSH-2.0-OpenSSH_")
     with socket.create_connection(("127.0.0.1", program.port())) as client:
         client.sendall(b"hello")
     end = time.monotonic() + 10
-    while log.read_text().count("disconnect") < 2:
+    while log.read_text().count("disconnect") < 3:
         assert time.monotonic() < end
         time.sleep(0.01)
     program.process.terminate()
     program.end()
     assert [event["trap"] for event in events(log) if event["event"] == "connect"] == [
         "http",
+        "ssh",
         "silent",
     ]
 
@@ -133,7 +136,7 @@ def test_without_a_port_there_is_nothing_to_do(tmp_path, capsys):
     with pytest.raises(SystemExit) as stop:
         cli.main(["run", "--log", str(log)])
     assert stop.value.code == 2
-    assert "Give at least one port with --http or --tcp" in capsys.readouterr().err
+    assert "Give at least one port with --http or --ssh or --tcp" in capsys.readouterr().err
     assert not log.exists()
 
 
@@ -209,6 +212,15 @@ def test_more_connections_than_the_system_allows(main, tmp_path, capsys, monkeyp
     assert main() == 0
 
 
+def test_the_ssh_trap_needs_more_files(main, capsys, monkeypatch):
+    # The socket of the client, and a pair of its own. Without this, the files run out in an attack.
+    monkeypatch.setattr(cli.resource, "getrlimit", lambda _: (649, 4096))
+    assert main("--ssh", "0") == 2
+    assert "200 connections need 650 open files, but the limit is 649" in capsys.readouterr().err
+    monkeypatch.setattr(cli.resource, "getrlimit", lambda _: (650, 4096))
+    assert main("--ssh", "0") == 0
+
+
 @pytest.mark.parametrize(
     ("host", "warned"),
     [("127.0.0.1", False), ("::1", False), ("0.0.0.0", True), ("192.0.2.7", True), ("::", True)],  # noqa: S104
@@ -231,6 +243,7 @@ def test_the_size_of_the_log_is_in_mb(main, monkeypatch):
     [
         ("--tcp", 65535),
         ("--http", 65535),
+        ("--ssh", 65535),
         ("--max-connections", 10_000),
         ("--max-per-address", 10_000),
         ("--max-per-minute", 1_000_000),
