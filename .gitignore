@@ -18,3 +18,5 @@ build/
 # real network traffic is personal data
 *.pcap
 *.pcapng
+# the log of a honeypot has addresses and passwords of real people
+events*.jsonl

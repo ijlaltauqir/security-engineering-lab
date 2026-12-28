@@ -3,6 +3,54 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-28: 07 honeytrap, the core of a honeypot
+
+**Built:** a new project. `honeytrap run` opens ports that nobody should use, and writes down who comes and what they
+send. The first trap is very simple: it never answers. This step is about the core that all traps will use: limits
+for every client, and a log with one line of JSON for each event. There are 96 tests.
+
+**Main idea:** a normal server trusts its clients a little. Here, every client is an enemy, so everything has a
+limit: how many are connected, how many from one address, how long, and how many bytes. A trap gets a `Connection`
+from `connection.py` and never the socket. It can only call `read()`, and `read()` checks the limits. So when I write
+the HTTP trap next, I cannot forget one.
+
+Two time limits are necessary. A client that sends one byte every half second is never idle, but it holds a place
+for ever. This attack is called Slowloris. `idle_seconds` does not stop it, `total_seconds` does.
+
+**Security point:** what happens if the log cannot be written? Then the honeypot is only an open port, and nobody
+notices. So it stops, with exit code 3. All tasks are in one `TaskGroup` in `server.py`: if one fails, all others are
+cancelled. For an error in a trap this would be wrong, because an attacker who finds a bug would have an off switch. So
+`_serve` catches these errors, and only this one client is ended.
+
+**A mistake found with a real flood:** first, I only limited how many connections are open at the same time. Then I
+let 4 clients connect again and again, with short connections and random bytes. They wrote 250 MB of log in a second. The
+log can have 1,000 MB, so it was full after 4 seconds, and the honeypot stopped. Now there is also a limit for new
+connections in a minute, and one address needs almost 3 hours for this. With 100 addresses it still works in 2
+minutes. This is in the Limits.
+
+**Something I did not know about asyncio:** `await` does not always give the other tasks a turn. If the next client is
+already waiting, `sock_accept()` is ready at once. With 50 clients in the queue, the first one was served only after all
+50 were accepted. In a flood, no timeout would ever end. I tested this before I wrote the server, and one line
+prevents it: `await asyncio.sleep(0)`.
+
+**A bug found by a test:** the program said "silent trap on port 2222" before it was ready for a signal. If somebody
+stopped it at this moment, there was no `stopped` event, and it looked like a crash.
+
+I broke the code in 222 small ways. At first the tests noticed 181. One of the missing ones was serious: with it, an
+address could get more places than allowed after it closed one connection. Now they notice 205. The test for IPv6
+does not run on the computer where I worked, because it has no IPv6. It runs only in CI.
+
+**Can you explain it?**
+1. Why does the honeypot stop when the log is full? Why not delete the oldest lines, as many programs do?
+2. A refused client is counted, but there is no line for it in the log. Why? And how do you still find its address?
+3. Why is an IPv6 network with 2^64 addresses only one client for `owner()`?
+
+**Try it yourself:** run `honeytrap run --log events.jsonl --tcp 2222 --max-seconds 10`. In a second terminal, run
+`ssh -p 2222 root@127.0.0.1` and look at what `ssh` said before you typed anything:
+`jq -ac 'select(.event == "data")' events.jsonl`. Then be the slow client:
+`while sleep 1; do printf x; done | nc 127.0.0.1 2222`. Which `reason` is in the log? At last, delete the line
+`await asyncio.sleep(0)` in `server.py` and run `pytest`. Which test fails?
+
 ## 2026-12-28: 06 netsentry, the report and the false alerts
 
 **Built:** `netsentry detect --format html` makes one page with a timeline: one bar for each alert, from its start to
