@@ -177,11 +177,17 @@ class Honeypot:
             self._open[client] -= 1
             if not self._open[client]:
                 del self._open[client]  # or the memory would keep every address for ever
+            # One event at the end, however the end comes. With one event for each read(), a
+            # client that sends single bytes would make 200 bytes of log from each of them.
+            if connection.data:
+                # In latin-1, every byte is one character. So nothing is lost, and the text in it
+                # can be read. data.encode("latin-1") gives the bytes back.
+                connection.record("data", data=connection.data.decode("latin-1"))
             connection.record(
                 "disconnect",
                 reason=reason,
                 seconds=round(loop.time() - start, 3),
-                received=connection.received,
+                received=len(connection.data),
             )
 
     async def _report_status(self) -> None:

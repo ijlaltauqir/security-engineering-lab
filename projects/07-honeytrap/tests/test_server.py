@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gc
 import json
 import os
 import resource
@@ -253,6 +254,19 @@ def test_an_error_in_a_trap_ends_only_this_client(log):
     assert live.failure is None
 
 
+def test_what_a_client_sent_is_kept_also_if_the_trap_has_a_bug(log):
+    async def broken(connection):
+        await connection.read()
+        raise ValueError
+
+    with Live(log, trap=broken) as live, live.connect() as client:
+        client.sendall(b"the attack")
+        assert is_closed(client)
+    names = [event["event"] for event in live.events()]
+    assert names == ["started", "connect", "error", "data", "disconnect", "stopped"]
+    assert live.events("data")[0]["data"] == "the attack"
+
+
 def test_the_total_time_also_holds_for_a_trap_that_hangs(log):
     async def hanging(connection):
         await asyncio.sleep(3600)
@@ -266,6 +280,9 @@ def test_no_free_file_descriptors_is_only_a_pause(log):
     with Live(log) as live:
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         client = socket.socket()
+        # Python closes files that earlier tests have forgotten, but at any time. If this happens
+        # after the next lines, there is a free file descriptor again, and the test fails.
+        gc.collect()
         used = os.open("/dev/null", os.O_RDONLY)
         os.close(used)
         resource.setrlimit(resource.RLIMIT_NOFILE, (used, hard))  # what is open stays open

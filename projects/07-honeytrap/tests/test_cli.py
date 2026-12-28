@@ -28,9 +28,9 @@ class Program:
             text=True,
         )
 
-    def port(self) -> int:
+    def port(self, trap: str = "silent") -> int:
         for line in self.process.stderr:
-            if match := re.search(r"silent trap on \S+ port (\d+)", line):
+            if match := re.search(rf"{trap} trap on \S+ port (\d+)", line):
                 return int(match[1])
         raise AssertionError("it did not start")
 
@@ -106,6 +106,35 @@ def test_only_this_computer_can_connect_by_default(tmp_path, start):
     listeners = events(log)[0]["listeners"]
     assert [listener["address"] for listener in listeners] == ["127.0.0.1", "127.0.0.1"]
     assert listeners[0]["port"] != listeners[1]["port"]
+
+
+def test_both_traps_at_the_same_time(tmp_path, start):
+    log = tmp_path / "events.jsonl"
+    program = start("--log", log, "--tcp", 0, "--http", 0)
+    with socket.create_connection(("127.0.0.1", program.port("http"))) as client:
+        client.sendall(b"GET /robots.txt HTTP/1.1\r\n\r\n")
+        assert client.recv(100).startswith(b"HTTP/1.1 200 OK\r\n")
+    with socket.create_connection(("127.0.0.1", program.port())) as client:
+        client.sendall(b"hello")
+    end = time.monotonic() + 10
+    while log.read_text().count("disconnect") < 2:
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    program.process.terminate()
+    program.end()
+    assert [event["trap"] for event in events(log) if event["event"] == "connect"] == [
+        "http",
+        "silent",
+    ]
+
+
+def test_without_a_port_there_is_nothing_to_do(tmp_path, capsys):
+    log = tmp_path / "events.jsonl"
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["run", "--log", str(log)])
+    assert stop.value.code == 2
+    assert "Give at least one port with --http or --tcp" in capsys.readouterr().err
+    assert not log.exists()
 
 
 def test_every_limit_can_be_set(tmp_path, start):
@@ -201,6 +230,7 @@ def test_the_size_of_the_log_is_in_mb(main, monkeypatch):
     ("option", "highest"),
     [
         ("--tcp", 65535),
+        ("--http", 65535),
         ("--max-connections", 10_000),
         ("--max-per-address", 10_000),
         ("--max-per-minute", 1_000_000),
@@ -238,6 +268,7 @@ def test_the_readme_has_the_real_defaults():
         [],
         ["run", "--tcp", "2222"],  # no log
         ["run", "--log", "x"],  # no port
+        ["run", "--log", "x", "--http", "http"],
         ["run", "--log", "x", "--tcp", "65536"],
         ["run", "--log", "x", "--tcp", "-1"],
         ["run", "--log", "x", "--tcp", "٢٢"],  # digits, but not ours

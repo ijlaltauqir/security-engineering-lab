@@ -15,7 +15,8 @@ from pathlib import Path
 from honeytrap import __version__
 from honeytrap.connection import Limits
 from honeytrap.eventlog import EventLog, LogFailed
-from honeytrap.server import Honeypot, Listener, listen
+from honeytrap.httptrap import http
+from honeytrap.server import Honeypot, Listener, Trap, listen
 from honeytrap.silent import silent
 
 EXIT_OK = 0
@@ -24,6 +25,11 @@ EXIT_FAILED = 3
 
 # For the log, the listeners and Python itself.
 SPARE_FILES = 50
+
+TRAPS: dict[str, tuple[Trap, str]] = {
+    "http": (http, "a port with a false web server"),
+    "tcp": (silent, "a port that never answers"),
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,8 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         allow_abbrev=False,
     )
-    required = run.add_argument_group("required")
-    required.add_argument(
+    run.add_argument(
         "--log",
         type=Path,
         required=True,
@@ -53,15 +58,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="add the events to this file, one line of JSON for each",
     )
-    required.add_argument(
-        "--tcp",
-        type=whole_number(0, 65535),
-        action="append",
-        required=True,
-        metavar="PORT",
-        default=argparse.SUPPRESS,
-        help="a port that never answers. Use it again for more ports. 0 means any free port",
+    ports = run.add_argument_group(
+        "ports", "At least one. Use an option again for more ports. 0 means any free port."
     )
+    for name, (_, purpose) in TRAPS.items():
+        ports.add_argument(
+            f"--{name}",
+            type=whole_number(0, 65535),
+            action="append",
+            metavar="PORT",
+            default=argparse.SUPPRESS,
+            help=purpose,
+        )
     # Not a name, because a name can have more than one address, or suddenly another one.
     run.add_argument(
         "--host",
@@ -96,7 +104,12 @@ def whole_number(low: int, high: int) -> Callable[[str], int]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    wanted = [(trap, port) for name, (trap, _) in TRAPS.items() for port in getattr(args, name, [])]
+    if not wanted:
+        options = " or ".join(f"--{name}" for name in TRAPS)
+        parser.error(f"nothing to do. Give at least one port with {options}")
     limits = Limits(
         connections=args.max_connections,
         per_address=args.max_per_address,
@@ -116,9 +129,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     listeners: list[Listener] = []
     try:
-        for port in args.tcp:
+        for trap, port in wanted:
             try:
-                listeners.append(listen(args.host, port, silent))
+                listeners.append(listen(args.host, port, trap))
             except OSError as error:
                 say(f"cannot listen on {args.host} port {port}: {error.strerror}")
                 return EXIT_FAILED

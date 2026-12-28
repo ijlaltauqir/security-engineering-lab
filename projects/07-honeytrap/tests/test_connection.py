@@ -35,7 +35,7 @@ def test_reads_what_the_client_sends(pair, log):
     assert read(connection) == b"hello"
     client.sendall(b"\x00\xff")
     assert read(connection) == b"\x00\xff"
-    assert connection.received == 7
+    assert connection.data == b"hello\x00\xff"
 
 
 def test_never_takes_more_at_once_than_one_block(pair, log):
@@ -97,6 +97,28 @@ def test_a_timeout_of_the_network_is_not_called_idle(pair, log, monkeypatch):
 
     with pytest.raises(Ended, match=r"^lost$"):
         asyncio.run(attempt())
+
+
+def test_the_answer_arrives_and_the_client_can_still_send(pair, log):
+    ours, client = pair
+    connection = Connection(ours, "192.0.2.7", log, Limits())
+    asyncio.run(connection.send_last(b"answer"))
+    assert client.recv(100) == b"answer"
+    assert client.recv(100) == b""  # no more will come
+    client.sendall(b"but why?")
+    assert read(connection) == b"but why?"
+
+
+def test_a_client_that_does_not_take_the_answer_is_ended(pair, log):
+    connection = Connection(pair[0], "192.0.2.7", log, Limits(idle_seconds=0.1))
+    with pytest.raises(Ended, match=r"^idle$"):
+        asyncio.run(connection.send_last(b"x" * 10_000_000))
+
+
+def test_a_client_that_is_gone_before_the_answer(pair, log):
+    pair[1].close()
+    with pytest.raises(Ended, match=r"^lost$"):
+        asyncio.run(Connection(pair[0], "192.0.2.7", log, Limits()).send_last(b"answer"))
 
 
 def test_every_event_has_the_id_and_the_source(pair, log, tmp_path):

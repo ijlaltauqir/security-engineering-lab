@@ -71,7 +71,7 @@ Low-interaction honeypot. Python asyncio, Docker.
 Teaches: attacker behaviour, isolation, treating all input as hostile. Listens on localhost unless told otherwise.
 
 - [x] Async server core with connection limits, timeouts, size caps and JSON-lines event log.
-- [ ] HTTP trap: fake login and common probe paths. Never executes or reflects input.
+- [x] HTTP trap: fake login and common probe paths. Never executes or reflects input.
 - [ ] SSH trap with `asyncssh`: records credentials and commands and gives canned replies. No real shell exists.
 - [ ] Store events in SQLite and group them into sessions with tags for common tools.
 - [ ] Read-only dashboard with escaping and a strict Content-Security-Policy.

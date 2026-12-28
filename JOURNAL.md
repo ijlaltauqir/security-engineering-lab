@@ -3,6 +3,59 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-28: 07 honeytrap, a false web server
+
+**Built:** `honeytrap run --http 8080` opens a web server that is not real. It has a login page where every login
+fails, and some files that attackers like, such as `/.env`. A new event `request` says what a client wanted, and with
+which user name and password. There are 287 tests now, before there were 96.
+
+**Main idea:** a request can only *choose* an answer, and never change one. All answers are in `decoys.py`, written
+before the first attacker comes. So there is nothing to execute, no file to open, and no text of the attacker in the
+page. I did not have to escape anything, because nothing comes back. This is safer than a good filter.
+
+**The false password:** the file `/.env` has a password in it, and every address gets another one. If 192.0.2.7 reads
+the file, and later 198.51.100.9 tries this password, the two belong together. The server does not have to remember
+anything: the password is an HMAC of the address with a random key, so the same address always gets the same one. The
+log has it in the field `bait`.
+
+**Security point:** first the evidence, then the explanation. My code that reads HTTP can have a mistake, because
+attackers send strange things. So the `Connection` keeps every byte, and the server writes them into the event `data`,
+also if the trap has a bug. `request` is only for a quick look.
+
+**Three mistakes, found with real tools:**
+
+- I wanted to catch many passwords, so every address with `/admin` or `/login` in it had the login page. Then I used
+  `nmap`, and it found 323 admin folders, and also Cisco, Citrix and McAfee on the same server. Nobody believes this.
+  Now only 10 pages exist, and `nmap` finds 7 of them. "What did they want?" and "what is there?" are two functions
+  now, `classify` and `answer_for`.
+- With `curl` and a body in chunks, the log had the password `y\n0\n\n`, but it was `y`. And it depended on how the
+  network cut the packets. Now such a body is only in `data`. No answer is better than a wrong one.
+- One of my new tests failed sometimes, in 1 of 12 runs. The program was in the middle of a long line, and the test
+  read half of it. A line is an event only when its newline is there. I need this again when the log goes into SQLite.
+
+`hydra` tried 16 logins, and all 16 are in the log. Then came a flood: 480,575 connections in 20 seconds. 480 were
+answered, and somebody else still got the page in less than 1 ms. At last, I broke the new code in 360 small ways, and
+the tests notice 349. The other 11 change nothing important, for example a key of 33 bytes and not 32.
+
+An older test also failed, in about 1 of 40 runs. It needs the next free file number, and Python closed an old file
+at this moment. It is repaired, and 110 runs after this were all fine.
+
+Before the commit, my own `secretsniff` stopped me. It found the false password in the README and in a test. They are
+harmless, but a tool cannot know this. So I changed the two places, and did not switch off the rule.
+
+**Can you explain it?**
+1. This code is public. Why would the false password be a bad idea with only `sha256(address)`, without a key?
+2. Why is a 404 for `/admin/admin.php` better than a login page, if the goal is to catch passwords?
+3. The trap writes the `request` into the log first, and sends the answer after that. What could go wrong the other way
+   around?
+
+**Try it yourself:** run `honeytrap run --log events.jsonl --http 8080`. In a second terminal, run
+`curl --interface 127.0.0.2 http://127.0.0.1:8080/.env`, and the same with `127.0.0.3`. Are the passwords the same? Then
+use the first password from the second address:
+`curl --interface 127.0.0.3 -d 'username=shop&password=...' http://127.0.0.1:8080/login`. Find out who gave it to whom,
+with the last `jq` command in "The HTTP trap" in the README. At last, write `before` and not `max(0, before - 3)` in
+`httptrap.py`, and run `pytest tests/test_httptrap.py`. The head can be cut in 4 places. Why do only 2 of them fail?
+
 ## 2026-12-28: 07 honeytrap, the core of a honeypot
 
 **Built:** a new project. `honeytrap run` opens ports that nobody should use, and writes down who comes and what they

@@ -35,7 +35,8 @@ class Live:
     ) -> None:
         self.path = log
         self.listener = listen(ip_address(host), 0, trap)
-        self.honeypot = Honeypot(EventLog(log, max_log), limits or Limits(), status_seconds)
+        self._log = EventLog(log, max_log)
+        self.honeypot = Honeypot(self._log, limits or Limits(), status_seconds)
         self.failure: BaseException | None = None
         self._loop = asyncio.new_event_loop()
         self._stop = asyncio.Event()
@@ -49,6 +50,7 @@ class Live:
         finally:
             self._loop.close()
             self.listener.socket.close()
+            self._log.close()
 
     def __enter__(self) -> Live:
         self._thread.start()
@@ -72,7 +74,9 @@ class Live:
         return socket.create_connection(address, PATIENCE, source_address=(source, 0))
 
     def events(self, *names: str) -> list[Event]:
-        found = [json.loads(line) for line in self.path.read_text().splitlines()]
+        # The server can be in the middle of a long line. It is not an event before its newline.
+        *lines, _ = self.path.read_text().split("\n")
+        found = [json.loads(line) for line in lines]
         return [event for event in found if not names or event["event"] in names]
 
     def wait_for(self, name: str, number: int = 1) -> list[Event]:

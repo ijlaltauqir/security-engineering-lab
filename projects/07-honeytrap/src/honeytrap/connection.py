@@ -1,6 +1,6 @@
 """One client, and the limits that hold whatever the client does.
 
-A trap never gets the socket. It can only call read(), so it cannot forget a limit.
+A trap never gets the socket. It can only call read() and send_last(), so it cannot forget a limit.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ class Connection:
         # Random and not 1, 2, 3, because the same log is used again after a restart.
         self.id = secrets.token_hex(8)
         self.source = source
-        self.received = 0
+        self.data = bytearray()  # all that the client has sent. The server writes it to the log
         self._socket = sock
         self._log = log
         self._limits = limits
@@ -44,7 +44,7 @@ class Connection:
 
     async def read(self) -> bytes:
         """Wait for the next bytes. There is always at least one, or it raises Ended."""
-        room = self._limits.received_bytes - self.received
+        room = self._limits.received_bytes - len(self.data)
         if room == 0:
             raise Ended("size")
         loop = asyncio.get_running_loop()
@@ -57,5 +57,16 @@ class Connection:
             raise Ended("idle" if timer.expired() else "lost") from error
         if not data:
             raise Ended("client")
-        self.received += len(data)
+        self.data += data
         return data
+
+    async def send_last(self, answer: bytes) -> None:
+        """Send the only answer, and say that no more will come. The client can still send."""
+        loop = asyncio.get_running_loop()
+        try:
+            # A client that does not take the answer would hold its place, like one that is silent.
+            async with asyncio.timeout(self._limits.idle_seconds) as timer:
+                await loop.sock_sendall(self._socket, answer)
+            self._socket.shutdown(socket.SHUT_WR)
+        except OSError as error:
+            raise Ended("idle" if timer.expired() else "lost") from error
