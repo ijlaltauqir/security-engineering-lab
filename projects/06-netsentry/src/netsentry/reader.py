@@ -18,16 +18,24 @@ class Summary:
     packets: int = 0
     in_flows: int = 0
     arp: int = 0
+    dns: int = 0  # packets with a message to a DNS server. They are in flows too
+    unread_dns: int = 0
     skipped: Counter[Skipped] = field(default_factory=Counter)
     bad: int = 0
-    # Only the first ones, because a file can have millions of bad packets.
+    # The first bad packets and unread DNS messages. A file can have millions of them.
     problems: list[tuple[int, str]] = field(default_factory=list)
     stopped: str | None = None  # why the rest of the file was not read
 
     @property
     def complete(self) -> bool:
         # A capture without any IP or ARP packet is most likely the wrong file.
-        return self.in_flows + self.arp > 0 and not self.bad and self.stopped is None
+        found_something = self.in_flows + self.arp > 0
+        return found_something and not self.problems and self.stopped is None
+
+    def add_problem(self, reason: str) -> None:
+        """The newest packet could not be read. The caller counts it."""
+        if len(self.problems) < MAX_PROBLEMS_KEPT:
+            self.problems.append((self.packets, reason))
 
 
 def read_packets(stream: BinaryIO, summary: Summary) -> Iterator[Packet | ArpMessage]:
@@ -41,8 +49,7 @@ def read_packets(stream: BinaryIO, summary: Summary) -> Iterator[Packet | ArpMes
                 packet = decode(frame)
             except BadPacket as reason:
                 summary.bad += 1
-                if len(summary.problems) < MAX_PROBLEMS_KEPT:
-                    summary.problems.append((summary.packets, str(reason)))
+                summary.add_problem(str(reason))
                 continue
             if isinstance(packet, Skipped):
                 summary.skipped[packet] += 1

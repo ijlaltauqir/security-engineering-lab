@@ -3,6 +3,62 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-28: 06 netsentry, DNS tunnels
+
+**Built:** `netsentry detect` now finds DNS tunnels too: a program that writes a stolen file into the names of
+DNS questions, piece by piece, such as `<piece 1>.example.com`. It also finds programs that use port 53 for
+something that is not DNS, such as a VPN. One domain is one alert. The project has 531 tests now.
+
+**Main idea:** the roadmap said label length, entropy and number of questions. I did not make three limits,
+because an attacker can stay below each one. I multiply them, and the result is one number: bytes. The function
+is `data_in` in `tunnels.py`: letters times entropy, divided by 8. Entropy says how many bits one letter
+carries. `DnsWatch` adds this up for each client and domain, and 1,000 bytes in 5 minutes are an alert. The new
+file `dns.py` only reads the names.
+
+I was surprised how good this number is. I sent a file of 600,000 bytes through two real tunnel programs. For
+`iodine` the alert said 612,586 bytes, and for `dns2tcp` 623,168.
+
+**Security point:** limit what the attacker wants, and not how he looks. He can use short names, words, or
+upper and lower case. But he wants to get his bytes out, and these are what is counted. The other half is to know
+who hears the question. For `a.b.example.co.uk` this is the owner of `example.co.uk`. I allow such endings only
+from a fixed list. If the code guessed them, an attacker could buy a domain that looks like an ending, and
+every question would count for a new "domain".
+
+A message on port 53 that nobody can read gives exit code 3, also without an alert. "0 tunnels" would be a lie.
+
+It does not find a slow tunnel, a tunnel over many domains, orders that come back in the answers, or DNS
+inside HTTPS. This is in the Limits, and most of it has tests.
+
+**A mistake found with real traffic:** my first limit was 2,000 bytes. All my own tests were fine. Then I
+recorded iodine while it only connects and waits, and there was no alert: it needs only 1,400 bytes for
+this. So I counted how many names a browser would need, and now the limit is 1,000.
+
+A second one was in my test, and not in the code. I wanted to show that normal traffic gives no alert, and it gave
+none. But the DNS server in my test network was set up wrong, and it did not answer one question. "No alert"
+proved nothing. I repeated it and checked first that all 3,000 answers came. Now it is a real result.
+
+A third one was a real hole, and I found it when I read my own code again. Over TCP, one packet can have several
+questions. If a client sends the packet in two fragments, the first one can look good, or empty, and the rest is
+hidden. My code said nothing about it. Now a TCP packet that is not whole always gives exit code 3.
+
+Then I broke `dns.py` and `tunnels.py` in small ways again. This showed two real gaps in the tests, and I closed them.
+At the end the tests noticed 250 of 259 changes. The other 9 change nothing that matters, such as the words of a
+message.
+
+**Can you explain it?**
+1. The computer of the victim may talk only to the DNS server of the company. Why does the attacker still get
+   the data?
+2. A name with 32 random hex letters has an entropy near 4 bits per letter. How many bytes can it carry? And why
+   does the name `aaaaaaaa` still count as 1 byte?
+3. The file comes in and does not go out. Why is the number in the alert much too small then, and why is there an
+   alert anyway?
+
+**Try it yourself:** run `python tests/captures.py` and `netsentry detect tunnel.pcapng`. Then record your own
+computer for five minutes with `sudo tcpdump -i any -w my.pcap port 53`, open some websites, and run
+`netsentry detect my.pcap`. If it says that there is no DNS, your browser hides it in HTTPS. At last, delete the
+two lines that begin with `if message.name in talk.names` in `tunnels.py`. Which two tests fail, and which normal
+program would give an alert now?
+
 ## 2026-12-28: 06 netsentry, ARP spoofing
 
 **Built:** `netsentry detect` now finds ARP spoofing too: a device that says "I have the address of the

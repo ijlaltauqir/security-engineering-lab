@@ -116,6 +116,30 @@ def test_a_first_fragment_that_ends_inside_the_tcp_options_has_no_data():
     assert packet.data == 0
 
 
+@pytest.mark.parametrize("look_at", [look4, look6])
+def test_the_payload_is_what_the_program_sent(look_at):
+    options = b"\1" * 12
+    packet = look_at(TCP, tcp(1, 2, ACK, options + b"hello", words=8))
+    assert (packet.payload, packet.is_cut) == (b"hello", False)
+    # The frame is short, so the network card filled it up with zeros.
+    assert look_at(TCP, tcp(1, 2, ACK)).payload == look_at(UDP, udp(1, 2)).payload == b""
+    # In UDP the length is written twice. The second one says where the message ends.
+    assert look_at(UDP, udp(1, 2, b"hello, world", length=8 + 5)).payload == b"hello"
+
+
+@pytest.mark.parametrize(("protocol", "build"), [(TCP, tcp), (UDP, udp)])
+def test_a_payload_that_is_not_whole_says_so(protocol, build):
+    fields = (1, 2, ACK) if protocol == TCP else (1, 2)
+    whole = ethernet(ipv4(CLIENT, SERVER, protocol, build(*fields, b"x" * 500)))
+    assert not look(whole).is_cut
+    short = look(whole[:100], length=len(whole))  # tcpdump -s 100
+    assert short.is_cut
+    assert 0 < len(short.payload) < 500
+    first = look4(protocol, build(*fields, b"x" * 500)[:80], more=True)  # the first fragment
+    assert first.is_cut
+    assert 0 < len(first.payload) < 80
+
+
 def test_only_tcp_has_data_and_questions():
     # Without flags, a UDP packet must not look like a NULL scan.
     packet = look4(UDP, udp(1, 2, b"hello"))
@@ -132,6 +156,7 @@ def test_udp_over_ipv6():
         destination_port=53,
         size=56,
         next_hop=CLIENT_MAC,
+        payload=b"question",
     )
 
 

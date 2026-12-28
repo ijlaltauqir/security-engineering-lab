@@ -1,20 +1,22 @@
 # netsentry
 
-Reads a recording of network traffic and finds port scans and ARP spoofing in it. It works
-offline: it only reads files, and it never listens on a network or sends anything.
+Reads a recording of network traffic and finds port scans, ARP spoofing and DNS tunnels in it. It
+works offline: it only reads files, and it never listens on a network or sends anything.
 
-**In progress.** Today it finds scans and false routers, and refuses packets that it cannot
-trust. DNS tunnels and more are the next steps in the [roadmap](../../ROADMAP.md).
+**In progress.** Today it finds scans, false routers and data that is hidden in DNS, and refuses
+packets that it cannot trust. Beaconing and passwords in cleartext are the next steps in the
+[roadmap](../../ROADMAP.md).
 
 ```console
 $ python tests/captures.py
-wrote demo.pcapng, scans.pcapng, spoofing.pcapng and hostile.pcapng
+wrote demo.pcapng, scans.pcapng, spoofing.pcapng, tunnel.pcapng and hostile.pcapng
 $ netsentry detect scans.pcapng
 {"alert": "port_scan", "technique": "T1046", "rules": ["vertical"], "source": "203.0.113.7", "source_addresses": 1, "first": "2026-01-01T00:00:07+00:00", "last": "2026-01-01T00:00:09.400000+00:00", "probes": {"syn": 25}, "most_ports": {"host": "198.51.100.20", "ports": 25}, "most_hosts": {"port": 20, "hosts": 1}, "open": [{"host": "198.51.100.20", "port": 22}, {"host": "198.51.100.20", "port": 25}], "open_total": 2}
 {"alert": "port_scan", "technique": "T1046", "rules": ["horizontal"], "source": "192.0.2.66", "source_addresses": 1, "first": "2026-01-01T00:00:20.100000+00:00", "last": "2026-01-01T00:00:23+00:00", "probes": {"syn": 30}, "most_ports": {"host": "192.0.2.101", "ports": 1}, "most_hosts": {"port": 445, "hosts": 30}, "open": [{"host": "192.0.2.107", "port": 445}], "open_total": 1}
 {"alert": "port_scan", "technique": "T1046", "rules": ["strange_flags"], "source": "203.0.113.99", "source_addresses": 1, "first": "2026-01-01T00:00:30.022000+00:00", "last": "2026-01-01T00:00:33.389000+00:00", "probes": {"xmas": 3}, "most_ports": {"host": "198.51.100.20", "ports": 3}, "most_hosts": {"port": 22, "hosts": 1}, "open": [], "open_total": 0}
-netsentry: port scans 3, ARP spoofing 0
+netsentry: port scans 3, ARP spoofing 0, DNS tunnels 0
 netsentry: no ARP in this capture, so nobody can see spoofing
+netsentry: no DNS in this capture, so nobody can see tunnels
 netsentry: packets 450, in 98 flows 450, ARP 0, not IP 0, later fragments 0, bad 0
 ```
 
@@ -80,7 +82,8 @@ He reads them and hands them on, and the victim does not notice it.
 ```console
 $ netsentry detect spoofing.pcapng
 {"alert": "arp_spoofing", "technique": "T1557.002", "rules": ["gateway", "two_owners", "unasked"], "suspect": "02:00:00:00:00:66", "sent_by": ["02:00:00:00:00:66"], "first": "2026-01-01T00:00:20.500000+00:00", "last": "2026-01-01T00:00:48.501000+00:00", "gets_traffic": true, "addresses": [{"address": "192.0.2.1", "rules": ["gateway", "two_owners", "unasked"], "owners": ["02:00:00:00:00:01"], "claims": 15, "unasked": 15, "told": ["192.0.2.10"]}, {"address": "192.0.2.10", "rules": ["two_owners", "unasked"], "owners": ["02:00:00:00:00:10"], "claims": 15, "unasked": 13, "told": ["192.0.2.1"]}], "addresses_total": 2}
-netsentry: port scans 0, ARP spoofing 1
+netsentry: port scans 0, ARP spoofing 1, DNS tunnels 0
+netsentry: no DNS in this capture, so nobody can see tunnels
 netsentry: packets 142, in 12 flows 108, ARP 34, not IP 0, later fragments 0, bad 0
 ```
 
@@ -128,6 +131,63 @@ Take the MAC address from the label of the router, and not from `arp -a`: during
 **Who of the two is the liar?** This is only a good guess. It takes the one with more answers that nobody
 asked for, then the one that fights about more addresses, and then the one that came later. "The
 later one" alone would be wrong: if you start the capture during the attack, the liar is there first.
+
+## DNS tunnels
+
+Nearly every network lets DNS out, also when everything else is blocked. If I own `example.com`, my
+server gets every question for a name that ends with `example.com`. So a program can cut a stolen
+file into pieces, and ask for `<piece 1>.example.com`, `<piece 2>.example.com` and so on. The DNS
+server of the victim itself carries them out. The answers can bring orders back.
+
+In this capture, a client looks up 60 normal names, and a program on it sends 5,000 secret bytes out:
+
+```console
+$ netsentry detect tunnel.pcapng
+{"alert": "dns_tunnel", "technique": "T1071.004", "rules": ["names"], "domain": "example.com", "sources": ["192.0.2.10"], "servers": ["192.0.2.53"], "first": "2026-01-01T00:00:10.500000+00:00", "last": "2026-01-01T00:00:55.500000+00:00", "messages": 46, "bytes": 4925, "longest_label": 60, "entropy": 4.99, "example": "ekzc3zieojbt2lse73mlnobvpzcm2mjjsa5mdvcvs6ref7prd6hswgrz6pb6.neyrini5zpwua7r6nnqfxgpigbw5u5ekmhqctkfd6qk3ajfbi3hq3gfjryop.tglgd6lhxwx56dttg5baye7y6xka63haphi3tbzxn4d3zoasq764rqby.t.example.com"}
+netsentry: port scans 0, ARP spoofing 0, DNS tunnels 1
+netsentry: no ARP in this capture, so nobody can see spoofing
+netsentry: packets 106, in 2 flows 106, ARP 0, not IP 0, later fragments 0, bad 0
+```
+
+46 questions, and they could carry 4,925 bytes. The 60 normal names are not in the alert.
+
+**How it decides.** Long names, random names and many names are all signs of a tunnel, but each one alone
+is weak. An attacker can use short names, or words from a dictionary, or only a few names. So netsentry
+has no limit for each sign. It multiplies them, and the result is what the attacker really wants: bytes.
+
+```text
+bytes in one name = letters before the domain x entropy / 8
+```
+
+Entropy says how many bits one letter carries: 0 for `aaaaaaaa`, 4 for random hex, 5 for random base32. The
+domain itself does not count, because it is always the same. Then all **different** names of one client for one
+domain are added up, in a window of 5 minutes that slides over the capture. The same name again says
+nothing new, so it does not count.
+
+| Rule | Broken when | MITRE ATT&CK |
+|---|---|---|
+| `names` | One client told one domain 1,000 bytes in 5 minutes | [T1071.004](https://attack.mitre.org/techniques/T1071/004/) DNS |
+| `not_dns` | One client sent 10,000 bytes to port 53 of one server, and they are not DNS | [T1571](https://attack.mitre.org/techniques/T1571/) Non-Standard Port |
+
+1,000 bytes are about 10 long names or 200 short ones. This number is a choice between two mistakes. The
+tunnel program `iodine` needs 1,400 bytes only to connect. And a browser would need about 150 different
+names of one domain in 5 minutes, such as `d3k9x0q2m7v1ab.example.net`. The idea to measure
+information, and not to look for a known tool, is from
+[Paxson and others, USENIX Security 2013](https://www.usenix.org/conference/usenixsecurity13/technical-sessions/presentation/paxson).
+The second rule is for programs that use port 53 only because the firewall lets it through, such as a VPN.
+
+**One domain is one alert**, with all clients that broke the limit.
+
+| Field | Meaning |
+|---|---|
+| `domain` | What somebody can own: `example.com`, or `example.com.pk`. `null` if it is not DNS |
+| `sources` | The first 100 addresses that used the tunnel |
+| `servers` | The first 100 DNS servers that they asked. If this is not your own one, look there first |
+| `first`, `last` | The time of the first and the last message (UTC) |
+| `messages`, `bytes` | How many, and how much they could carry. This is an estimate |
+| `longest_label` | The longest part between two dots. 63 is the maximum in DNS |
+| `entropy` | Bits per letter over all names together. About 4 is hex, 5 is base32, 6 is base64 |
+| `example` | The name with the most data. A strange byte is written as a number, such as `\\046` |
 
 ## Flows
 
@@ -184,6 +244,7 @@ sudo tcpdump -i eth0 -w my.pcap          # stop it with Ctrl+C. Only in your own
 netsentry detect my.pcap
 netsentry detect --gateway 192.0.2.1=02:00:00:00:00:01 my.pcap    # you know your router
 zcat old.pcap.gz | netsentry detect -    # a packed file
+netsentry detect my.pcap | jq -c 'select(.domain != "example.net")'    # you know this domain
 netsentry flows my.pcap | jq -c 'select(.received.packets == 0)'    # questions without an answer
 ```
 
@@ -212,7 +273,7 @@ standard output and the summary to standard error.
 | 0 | The whole capture was understood. With `detect`: and there is no attack |
 | 1 | `detect` found an attack |
 | 2 | Usage error |
-| 3 | A part could not be read or trusted, or there was no IP or ARP packet |
+| 3 | A part could not be read or trusted, or there was no IP or ARP packet. With `detect`: or a message to port 53 is not DNS |
 
 Code 3 wins over code 1, because then the list of attacks may be too short. The attacks that were
 found are still printed.
@@ -229,7 +290,10 @@ found are still printed.
 5. **Listen to ARP** (`arp.py`). `ArpWatch` sees every packet on its way to the flows. It remembers
    who said "this is my address" and when, who asked, and who gets packets for whom. Who is the liar
    is decided at the end, when everything is known.
-6. **Detect scans** (`scans.py`). `kind_of_probe` decides for each flow if it is only a question. Then a
+6. **Listen to DNS** (`dns.py` and `tunnels.py`). `read_name` reads the name in a question. `split_name`
+   cuts it into the domain and the part that the client chose. `DnsWatch` keeps one `Talk` for each client
+   and domain, with all names of the last 5 minutes and their sum.
+7. **Detect scans** (`scans.py`). `kind_of_probe` decides for each flow if it is only a question. Then a
    `Window` moves over the probes of each source and keeps running totals, so the last port of a
    scan costs the same as the first one.
 
@@ -260,6 +324,25 @@ addresses. I recorded it at the victim, in the switch, and with `tcpdump -i any`
 | A second router takes the address, and this is no attack | One alert, without `unasked`. With both MAC addresses in `--gateway`: none |
 | All of these with `tcpdump -i any` | The same alerts, but without `gateway`, and `gets_traffic` is `null` |
 
+For DNS, I used two real tunnel programs, `iodine` 0.7.0 and `dns2tcp` 0.5.2, in a small virtual network with
+a client, a DNS server (dnsmasq or unbound) and a computer of the attacker:
+
+| Traffic | Result |
+|---|---|
+| A file of 600,000 bytes goes out | One alert after 20 questions. `bytes` says 612,586 (iodine) and 623,168 (dns2tcp) |
+| The same file comes in | One alert, but `bytes` is only 25,741 and 10,934. The file is in the answers, and nobody counts them |
+| iodine only connects, and then does nothing | One alert, while it connects |
+| dns2tcp only connects, and then does nothing | One alert after 99 seconds |
+| iodine talks to its own server directly. Then it does not use DNS any more, only the port | `not_dns`, and exit code 3 |
+| The same, but only 20 pings | No alert, but exit code 3 |
+| 3,000 normal lookups of 300 names, before and behind a DNS server that changes the case (`NEwS.SItE51.exAMPLe`) | No alert. The largest sum is 110 of 1,000 bytes |
+| `nmap -sL` looks up the names of 256 addresses | No alert |
+| `nmap -sL` looks up the names of 4,096 addresses | One alert, see Limits |
+
+In all 26,587 messages of these recordings and in 100,000 damaged ones, netsentry and the library
+dnspython read the same names. The only difference: in an "update" message, dnspython does not call the name
+a question.
+
 For the flows, I recorded real traffic in the same way: downloads, pings, large packets in
 fragments, and five kinds of `nmap` scan. netsentry and Wireshark's `tshark` read the same
 addresses, ports, flags, sizes and times in every packet that netsentry accepts. The same is true
@@ -267,7 +350,9 @@ for 4,000 made packets, half of them IPv6.
 
 A capture with 1,000,000 packets (720 MB) took 8 seconds and 16 MB of memory. The worst case is a
 scan where every packet is a new flow: 1,000,000 of them took 21 seconds and 1.2 GB. An ARP flood
-with a new device in every message took 21 seconds and 1 GB, until it stopped at the limit.
+with a new device in every message took 21 seconds and 1 GB, until it stopped at the limit. 1,000,000
+normal DNS questions took 15 seconds and 19 MB. A flood of new domains with very long names took 9 seconds and
+1.3 GB, until it stopped at the limit.
 
 ## Security decisions
 
@@ -289,7 +374,18 @@ with a new device in every message took 21 seconds and 1 GB, until it stopped at
 | "The first one is right" is not used to find the liar | If the capture began during the attack, this would blame the real router |
 | A question with a false address counts like an answer | Linux also learns from questions, I tried this too. So an attacker does not need answers |
 | Both hardware types of ARP (1 and 6) are read, and an unknown kind of message is a bad packet | Linux believes both, I tried it. An attacker could hide behind the one that is skipped |
-| `detect` says it if there was no ARP in the capture | "ARP spoofing 0" must not sound like "I looked, and there was nothing" |
+| `detect` says it if there was no ARP or no DNS in the capture | "ARP spoofing 0" must not sound like "I looked, and there was nothing" |
+| The bytes in the names are the limit, not the length, the entropy or the number alone | An attacker can make each one small. But all three together are his stolen file, and he does not want to make this small |
+| Every new name counts at least 1 byte | `a`, `aa`, `aaa` has no entropy, but the number of letters can be the message |
+| The domain is compared in lower case, but the names are not | DNS does not care about case. With `ExAmPlE.com` a tunnel could look like many domains. But in the names of dns2tcp, `a` and `A` are different data |
+| Only endings that are in the Public Suffix List, such as `co.uk`, have a longer domain | With a guess like "`com` and two letters", the owner of such a domain gets a new "domain" for every question |
+| An IPv6 client is a /64 network here too | It can use a new address for every question |
+| A message to port 53 that is not DNS gives exit code 3 | "0 tunnels" is a lie if nobody could read the messages |
+| A cut message is never called "not DNS" | The capture is guilty, and not the client |
+| A cut TCP packet to port 53 is never "read", also if there is a good question in it | More questions can be in the part that is missing, for example in a second fragment |
+| No pointer in a question is followed | A pointer that points to itself never ends. In a question there is nothing to point to |
+| At most 200,000 names in 5 minutes | An attacker can invent as many as he wants, and each one needs memory |
+| A name in an alert has only letters, digits and `-_+/=`. All others are written as numbers | The attacker chooses every byte. It could be a command for your terminal, or a dot that makes one name look like another |
 | A wrong `--gateway` stops the program | If it was ignored, you would think that your router is protected |
 | At most 500,000 devices, addresses and questions | An attacker can invent a new one for every message |
 | Every network card in a file has its own clock and type | With the clock of the first one, a packet can be 50,000 years in the future |
@@ -338,6 +434,27 @@ hide. What netsentry needs from these headers is small, so it reads them itself.
   `jq 'select(.gets_traffic)'` you see the one who really gets packets.
 - ARP is only for IPv4. The same attack in IPv6 (NDP) is not found, and also not a false router from
   DHCP, a router advertisement or an ICMP redirect.
+- **DNS: a normal program can look the same.** Some virus scanners ask for the hash of a file as a name. A
+  mail server asks a blocklist for every sender. Some advertisements have a new random name on every page,
+  and 50 such pages in 5 minutes are enough. So are 600 reverse lookups in one /16 network. Look at `domain`,
+  and leave it out with `jq` if you know it.
+- **DNS: record at the clients, not behind your DNS server.** Behind it, all clients look like one, and the
+  sum of a whole office can break the limit.
+- **DNS: a slow tunnel is not found.** 900 bytes in 5 minutes are 260 KB in a day, and this is enough for
+  many passwords. The same is true for a tunnel over many domains, or from many IPv4 addresses.
+- DNS: for names with only 2 to 4 letters, the estimate is up to 4 times too low, because entropy needs
+  more letters to see something. So a tunnel with tiny names can carry more than 1,000 bytes.
+- **DNS: only the names are read**, and not the answers. A program that asks for one name all the time and
+  gets a new order in each answer is not found.
+- **DNS: a client that talks to a server of the attacker directly has more places to hide**: names without a
+  common domain, or data after the question. Your firewall can stop this. Allow port 53 only to your own
+  DNS server.
+- DNS inside HTTPS or TLS (DoH, DoT) is encrypted, and DNS on another port than 53 is not looked at.
+- DNS: over TCP, a long message is split into several packets, and only the first one can be read. The others
+  count as "not DNS". This gives exit code 3, and an alert only after 10,000 bytes.
+- DNS: the list of endings such as `co.uk` is short. If yours is missing, several domains are one alert.
+  `example` shows the right one.
+- `example` can have a piece of the stolen data in it. Be careful who can read your alerts.
 - **It does not put fragments together.** They are counted, but nobody looks into them.
 - **It does not check checksums, or options inside a header.** The receiver throws such a packet
   away, but netsentry counts it. An attacker can use this to add packets that never arrived. In
@@ -366,5 +483,7 @@ example addresses only, and it does not use any code from netsentry. The tests c
 byte, and damage packets and files in 23,000 random ways. None may stop the program, and every
 packet must still be counted. The scans are tested exactly at each limit, and together with tricks
 that hide them or blame the victim. For ARP, 2,000 random steps of an honest network give no alert,
-and one lie at any point, soon after a message of the real owner, is found. What it cannot see has tests too, so this page stays true. The
+and one lie at any point, soon after a message of the real owner, is found. For DNS, a tunnel is tested
+exactly at the limit, and with tricks that make it look small: names without entropy, a domain in
+changing case, a new address or a new subdomain for every question. What it cannot see has tests too, so this page stays true. The
 examples on this page are compared with the real output.

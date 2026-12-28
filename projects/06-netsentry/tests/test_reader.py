@@ -21,12 +21,14 @@ from captures import (
     section,
     spoofing,
     tcp,
+    tunnel,
 )
 
 from netsentry.arp import ArpWatch
 from netsentry.flows import collect_flows
 from netsentry.packets import Skipped
 from netsentry.reader import MAX_PROBLEMS_KEPT, Summary, read_packets
+from netsentry.tunnels import DnsWatch
 
 GOOD = ethernet(ipv4(CLIENT, SERVER, TCP, tcp(1, 2, SYN)))
 FRAGMENT = ethernet(ipv4(CLIENT, SERVER, TCP, b"rest", fragment=1480))
@@ -36,9 +38,11 @@ BAD = ethernet(ipv4(CLIENT, SERVER, TCP, tcp(1, 2, SYN), length=999))
 
 def read(data):
     summary = Summary()
-    watch = ArpWatch(summary)
-    flows = collect_flows(watch.follow(read_packets(io.BytesIO(data), summary)), summary)
-    watch.find_spoofing()  # must not stop the program either
+    arp, dns = ArpWatch(summary), DnsWatch(summary)
+    packets = read_packets(io.BytesIO(data), summary)
+    flows = collect_flows(dns.follow(arp.follow(packets)), summary)
+    arp.find_spoofing()  # must not stop the program either
+    dns.find_tunnels()
     return flows, summary
 
 
@@ -98,7 +102,7 @@ def test_no_trick_in_the_hostile_file_is_believed():
 
 def test_random_damage_to_the_file_never_stops_the_program():
     chance = random.Random(6)  # noqa: S311  not for secrets
-    files = [pcap(demo()), pcapng(demo()), pcap(spoofing()), hostile()]
+    files = [pcap(demo()), pcapng(demo()), pcap(spoofing()), pcap(tunnel()), hostile()]
     complete = 0
     for _ in range(3000):
         data = bytearray(chance.choice(files))

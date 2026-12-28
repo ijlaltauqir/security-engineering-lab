@@ -20,10 +20,12 @@ from typing import BinaryIO
 from netsentry import __version__
 from netsentry.arp import TECHNIQUE as ARP_TECHNIQUE
 from netsentry.arp import ArpWatch, Lie, Spoofing
+from netsentry.dns import show_name
 from netsentry.flows import Flow, Traffic, collect_flows
 from netsentry.packets import FLAGS, Skipped
 from netsentry.reader import Summary, read_packets
 from netsentry.scans import TECHNIQUE, Scan, Target, find_scans
+from netsentry.tunnels import DnsWatch, Tunnel, entropy
 
 EXIT_OK = 0
 EXIT_ATTACK = 1
@@ -49,7 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     for name, purpose in (
-        ("detect", "find port scans and ARP spoofing, and print every attack as one line of JSON"),
+        (
+            "detect",
+            "find port scans, ARP spoofing and DNS tunnels, and print every attack as one line "
+            "of JSON",
+        ),
         ("flows", "print every conversation as one line of JSON"),
     ):
         command = commands.add_parser(
@@ -91,18 +97,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     gateways: defaultdict[IPv4Address, set[bytes]] = defaultdict(set)
     for address, mac in args.gateway if detect else []:
         gateways[address].add(mac)
-    watch = ArpWatch(summary, gateways)
+    arp = ArpWatch(summary, gateways)
+    dns = DnsWatch(summary)
     try:
         with open_capture(args.capture) as stream:
-            flows = collect_flows(watch.follow(read_packets(stream, summary)), summary)
+            packets = arp.follow(read_packets(stream, summary))
+            flows = collect_flows(dns.follow(packets) if detect else packets, summary)
     except OSError as error:
         return fail(f"cannot read {args.capture!r}: {error.strerror}", EXIT_INCOMPLETE)
     scans = find_scans(flows) if detect else []
-    spoofing = watch.find_spoofing() if detect else []
+    spoofing = arp.find_spoofing() if detect else []
+    tunnels = dns.find_tunnels() if detect else []
     try:
         if detect:
             print_json(map(scan_as_dict, scans))
             print_json(map(spoofing_as_dict, spoofing))
+            print_json(map(tunnel_as_dict, tunnels))
         else:
             print_json(map(flow_as_dict, flows))
     except OSError as error:
@@ -112,13 +122,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return fail(f"cannot write the result: {error.strerror}", EXIT_INCOMPLETE)
     if detect:
         print(
-            f"netsentry: port scans {len(scans):,}, ARP spoofing {len(spoofing):,}",
+            f"netsentry: port scans {len(scans):,}, ARP spoofing {len(spoofing):,}, "
+            f"DNS tunnels {len(tunnels):,}",
             file=sys.stderr,
         )
+        # "0 attacks" must not sound like "I looked, and there was nothing".
         if not summary.arp:
-            # "0 attacks" must not sound like "I looked, and there was nothing".
             print("netsentry: no ARP in this capture, so nobody can see spoofing", file=sys.stderr)
-    return report(summary, len(flows)) or (EXIT_ATTACK if scans or spoofing else EXIT_OK)
+        if not summary.dns:
+            print("netsentry: no DNS in this capture, so nobody can see tunnels", file=sys.stderr)
+    found = scans or spoofing or tunnels
+    return report(summary, len(flows)) or (EXIT_ATTACK if found else EXIT_OK)
 
 
 def open_capture(name: str) -> AbstractContextManager[BinaryIO]:
@@ -187,6 +201,26 @@ def lie_as_dict(lie: Lie) -> dict[str, object]:
     }
 
 
+def tunnel_as_dict(tunnel: Tunnel) -> dict[str, object]:
+    # Something that is not DNS has no names.
+    name = tunnel.example.name
+    return {
+        "alert": "dns_tunnel",
+        "technique": tunnel.rule.technique,
+        "rules": [tunnel.rule],
+        "domain": None if name is None else show_name(tunnel.topic),
+        "sources": list(map(str, tunnel.sources)),
+        "servers": list(map(str, tunnel.servers)),
+        "first": tunnel.first.isoformat(),
+        "last": tunnel.last.isoformat(),
+        "messages": tunnel.messages,
+        "bytes": tunnel.data,
+        "longest_label": None if name is None else tunnel.longest_label,
+        "entropy": None if name is None else round(entropy(tunnel.characters), 2),
+        "example": None if name is None else show_name(name),
+    }
+
+
 def flow_as_dict(flow: Flow) -> dict[str, object]:
     return {
         "protocol": flow.protocol,
@@ -220,14 +254,15 @@ def report(summary: Summary, flows: int) -> int:
     )
     if summary.complete:
         return EXIT_OK
-    if not summary.bad and summary.stopped is None:
+    if not summary.problems and summary.stopped is None:
         return fail("no IP or ARP packets. Is this the right capture?", EXIT_INCOMPLETE)
     if not summary.packets:
         return fail(f"no packet could be read: {summary.stopped}", EXIT_INCOMPLETE)
     lines = ["the result is incomplete:"]
     lines += [f"  packet {number}: {reason}" for number, reason in summary.problems]
-    if summary.bad > len(summary.problems):
-        lines.append(f"  and {summary.bad - len(summary.problems):,} more bad packets")
+    more = summary.bad + summary.unread_dns - len(summary.problems)
+    if more:
+        lines.append(f"  and {more:,} more bad packets")
     if summary.stopped is not None:
         lines.append(f"  stopped after packet {summary.packets:,}: {summary.stopped}")
     return fail("\n".join(lines), EXIT_INCOMPLETE)

@@ -87,6 +87,8 @@ class Packet:
     is_question: bool = False  # wants to begin something with TCP
     is_answer: bool = False  # surely sent by the side that did not begin
     next_hop: bytes | None = None  # the MAC address that this packet was handed to
+    payload: bytes = b""  # what the program sent. Only TCP and UDP
+    is_cut: bool = False  # the end is in another fragment, or was not saved
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,6 +302,8 @@ def _decode_tcp(time: datetime, ip: IpPacket, next_hop: bytes | None) -> Packet:
         is_question=not flags & RST_ACK,
         is_answer=accepted or refused,
         next_hop=next_hop,
+        payload=ip.content[header:],
+        is_cut=not ip.whole,
     )
 
 
@@ -307,8 +311,18 @@ def _decode_udp(time: datetime, ip: IpPacket, next_hop: bytes | None) -> Packet:
     _check_header("UDP", UDP_HEADER, ip)
     source_port, destination_port, length = UDP_HEADER.unpack_from(ip.content)
     _check_length("UDP", UDP_HEADER, ip, length)
-    ends = ip.source, source_port, ip.destination, destination_port
-    return Packet(time, "udp", *ends, ip.size, next_hop=next_hop)
+    return Packet(
+        time,
+        "udp",
+        ip.source,
+        source_port,
+        ip.destination,
+        destination_port,
+        ip.size,
+        next_hop=next_hop,
+        payload=ip.content[UDP_HEADER.size : length],
+        is_cut=not ip.whole,
+    )
 
 
 def _check_header(name: str, header: struct.Struct, ip: IpPacket) -> None:

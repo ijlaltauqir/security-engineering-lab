@@ -20,6 +20,7 @@ def files(tmp_path, monkeypatch):
     Path("demo.pcapng").write_bytes(captures.pcapng(captures.demo()))
     Path("scans.pcapng").write_bytes(captures.pcapng(captures.scans()))
     Path("spoofing.pcapng").write_bytes(captures.pcapng(captures.spoofing()))
+    Path("tunnel.pcapng").write_bytes(captures.pcapng(captures.tunnel()))
     Path("hostile.pcapng").write_bytes(captures.hostile())
 
 
@@ -102,7 +103,7 @@ def test_detect_prints_one_line_for_each_scan(run):
         "open_total": 1,
     }
     assert [scan["rules"] for scan in scans] == [["vertical"], ["horizontal"], ["strange_flags"]]
-    assert err.startswith("netsentry: port scans 3, ARP spoofing 0\nnetsentry: no ARP in ")
+    assert err.startswith("netsentry: port scans 3, ARP spoofing 0, DNS tunnels 0\n")
 
 
 def test_flows_does_not_judge(run):
@@ -114,7 +115,7 @@ def test_flows_does_not_judge(run):
 def test_detect_without_an_attack(run):
     code, out, err = run("demo.pcapng", command="detect")
     assert (code, out) == (cli.EXIT_OK, "")
-    assert err.startswith("netsentry: port scans 0, ARP spoofing 0\n")
+    assert err.startswith("netsentry: port scans 0, ARP spoofing 0, DNS tunnels 0\n")
 
 
 def test_detect_prints_one_line_for_each_liar(run):
@@ -149,16 +150,100 @@ def test_detect_prints_one_line_for_each_liar(run):
         ],
         "addresses_total": 2,
     }
-    assert err.startswith("netsentry: port scans 0, ARP spoofing 1\nnetsentry: packets 142,")
+    assert err.startswith("netsentry: port scans 0, ARP spoofing 1, DNS tunnels 0\n")
 
 
-def test_two_kinds_of_attack_in_one_capture(run):
-    data = captures.pcap(captures.scans() + captures.spoofing())
+def test_detect_prints_one_line_for_each_tunnel(run):
+    code, out, err = run("tunnel.pcapng", command="detect")
+    assert code == cli.EXIT_ATTACK
+    alert = json.loads(out)
+    example = alert.pop("example")
+    assert example.endswith(".t.example.com")
+    assert len(example) == 192
+    assert alert == {
+        "alert": "dns_tunnel",
+        "technique": "T1071.004",
+        "rules": ["names"],
+        "domain": "example.com",
+        "sources": ["192.0.2.10"],
+        "servers": ["192.0.2.53"],
+        "first": "2026-01-01T00:00:10.500000+00:00",
+        "last": "2026-01-01T00:00:55.500000+00:00",
+        "messages": 46,
+        "bytes": 4925,
+        "longest_label": 60,
+        "entropy": 4.99,
+    }
+    assert err.startswith("netsentry: port scans 0, ARP spoofing 0, DNS tunnels 1\n")
+
+
+def test_something_else_on_the_port_of_dns(run):
+    frames = [frame for at in range(12) for frame in captures.say(b"\xff" * 1000, at=at)]
+    code, out, err = run("-", stdin=captures.pcap(frames), command="detect")
+    # Nobody can read these messages, so there can be more in them than this one alert.
+    assert code == cli.EXIT_INCOMPLETE
+    assert json.loads(out) == {
+        "alert": "dns_tunnel",
+        "technique": "T1571",
+        "rules": ["not_dns"],
+        "domain": None,
+        "sources": ["192.0.2.10"],
+        "servers": ["192.0.2.53"],
+        "first": "2026-01-01T00:00:00+00:00",
+        "last": "2026-01-01T00:00:11+00:00",
+        "messages": 12,
+        "bytes": 12_000,
+        "longest_label": None,
+        "entropy": None,
+        "example": None,
+    }
+    assert "  packet 1: port 53, but a DNS message without exactly one question\n" in err
+    assert "  and 2 more bad packets\n" in err
+
+
+def test_one_message_that_is_not_dns_is_not_a_pass(run):
+    data = captures.pcap(captures.say(b"hello"))
+    code, out, err = run("-", stdin=data, command="detect")
+    assert (code, out) == (cli.EXIT_INCOMPLETE, "")
+    assert "  packet 1: port 53, but the DNS header is not complete\n" in err
+    assert "more bad packets" not in err
+    assert "stopped" not in err
+    # flows only shows who talks with whom. For this, nobody has to read the message.
+    assert run("-", stdin=data, command="flows")[0] == cli.EXIT_OK
+
+
+def test_a_name_cannot_write_to_the_terminal(run):
+    # The attacker chooses every byte, and this one would delete the screen.
+    evil = b"\x1b[2J\n\x7f\x9b<script>"
+    names = [(b"%d" % i + evil, evil, b"com") for i in range(300)]
+    frames = [frame for name in names for frame in captures.ask(name)]
+    code, out, _ = run("-", stdin=captures.pcap(frames), command="detect")
+    assert code == cli.EXIT_ATTACK
+    assert len(out.splitlines()) == 1
+    assert out.rstrip("\n").isprintable()
+    text = r"\027\0912j\010\127\155\060script\062"  # a domain is always in lower case
+    assert json.loads(out)["domain"] == text + ".com"
+    assert "<" not in out
+
+
+def test_a_big_network_gives_a_short_alert(run):
+    frames = []
+    for number in range(150):
+        ends = {"client": "192.0.2.10", "server": f"198.51.100.{number}"}
+        frames += captures.ask(f"{number}.{'0123456789abcdef' * 3}.example.com", **ends)
+    _, out, _ = run("-", stdin=captures.pcap(frames), command="detect")
+    alert = json.loads(out)
+    assert alert["messages"] == 150
+    assert alert["servers"] == [f"198.51.100.{number}" for number in range(100)]
+
+
+def test_all_kinds_of_attack_in_one_capture(run):
+    data = captures.pcap(captures.scans() + captures.spoofing() + captures.tunnel())
     code, out, err = run("-", stdin=data, command="detect")
     assert code == cli.EXIT_ATTACK
     alerts = [json.loads(line)["alert"] for line in out.splitlines()]
-    assert alerts == ["port_scan"] * 3 + ["arp_spoofing"]
-    assert err.startswith("netsentry: port scans 3, ARP spoofing 1\n")
+    assert alerts == ["port_scan"] * 3 + ["arp_spoofing", "dns_tunnel"]
+    assert err.startswith("netsentry: port scans 3, ARP spoofing 1, DNS tunnels 1\n")
 
 
 def test_flows_does_not_show_arp(run):
@@ -168,10 +253,16 @@ def test_flows_does_not_show_arp(run):
     assert "in 12 flows 108, ARP 34, not IP 0" in err
 
 
-def test_a_capture_without_arp_says_that_it_proves_nothing(run):
-    note = "nobody can see spoofing"
-    assert note in run("scans.pcapng", command="detect")[2]
-    assert note not in run("spoofing.pcapng", command="detect")[2]
+def test_a_capture_without_arp_or_dns_says_that_it_proves_nothing(run):
+    no_arp = "netsentry: no ARP in this capture, so nobody can see spoofing\n"
+    no_dns = "netsentry: no DNS in this capture, so nobody can see tunnels\n"
+    for name, notes in (
+        ("scans", [no_arp, no_dns]),
+        ("spoofing", [no_dns]),
+        ("tunnel", [no_arp]),
+    ):
+        _, _, err = run(f"{name}.pcapng", command="detect")
+        assert [note for note in (no_arp, no_dns) if note in err] == notes
 
 
 def one_lie(router=captures.ROUTER):
@@ -353,6 +444,7 @@ def test_the_examples_in_the_readme_are_real(run):
         ("flows", "demo.pcapng"),
         ("detect", "scans.pcapng"),
         ("detect", "spoofing.pcapng"),
+        ("detect", "tunnel.pcapng"),
         ("flows", "hostile.pcapng"),
     }
     for command, name, shown in examples:
@@ -389,7 +481,8 @@ def test_a_closed_pipe_is_not_a_success():
 
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
 @pytest.mark.parametrize(
-    ("command", "name"), [("flows", "demo"), ("detect", "scans"), ("detect", "spoofing")]
+    ("command", "name"),
+    [("flows", "demo"), ("detect", "scans"), ("detect", "spoofing"), ("detect", "tunnel")],
 )
 def test_a_full_disk_is_not_a_success(command, name):
     with open("/dev/full", "wb") as full:

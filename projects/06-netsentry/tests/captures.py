@@ -3,9 +3,11 @@
 This file does not use netsentry. If the tests built packets with the same code that reads
 them, one wrong idea could be on both sides, and no test would notice.
 
-    python tests/captures.py     writes four .pcapng files into the current folder
+    python tests/captures.py     writes five .pcapng files into the current folder
 """
 
+import base64
+import random
 import struct
 from ipaddress import ip_address
 from pathlib import Path
@@ -34,6 +36,39 @@ def tcp(sport, dport, flags, data=b"", words=5, seq=1000):
 def udp(sport, dport, data=b"", length=None):
     length = 8 + len(data) if length is None else length
     return struct.pack(">HHHH", sport, dport, length, 0) + data
+
+
+def dns(name, *, answer=False):
+    """A DNS question for the address of a name, or the answer to it."""
+    labels = name if isinstance(name, tuple) else name.encode().split(b".")
+    text = b"".join(bytes([len(label)]) + label for label in labels) + b"\0"
+    message = struct.pack(">HHHHHH", 7, 0x8180 if answer else 0x0100, 1, answer, 0, 0)
+    message += text + struct.pack(">HH", 1, 1)
+    if answer:
+        # 0xC00C means "the name that is at byte 12", so that it is not written twice.
+        message += struct.pack(">HHHIH", 0xC00C, 1, 1, 60, 4) + ip_address(SERVER).packed
+    return message
+
+
+def say(message, *, at=0.0, client=CLIENT, server=RESOLVER, sport=50000):
+    """Send any bytes to the port of DNS."""
+    build = ipv6 if ":" in client else ipv4
+    return [(at, ethernet(build(client, server, UDP, udp(sport, 53, message))))]
+
+
+def ask(name, **fields):
+    """Send one question to a DNS server."""
+    return say(dns(name), **fields)
+
+
+def carry(data, domain="t.example.com", size=110):
+    """Write data into names of a domain, as the tunnel programs do."""
+    names = []
+    for start in range(0, len(data), size):
+        text = base64.b32encode(data[start : start + size]).decode().rstrip("=").lower()
+        labels = [text[at : at + 60] for at in range(0, len(text), 60)]
+        names.append(".".join([*labels, domain]))
+    return names
 
 
 def ipv4(
@@ -186,8 +221,8 @@ def demo():
         return ethernet(ipv4(server, CLIENT, protocol, content))
 
     return [
-        (0.0, out(udp(50001, 53, b"q" * 29), UDP, RESOLVER)),
-        (0.012, back(udp(53, 50001, b"a" * 45), UDP, RESOLVER)),
+        (0.0, out(udp(50001, 53, dns("example.com")), UDP, RESOLVER)),
+        (0.012, back(udp(53, 50001, dns("example.com", answer=True)), UDP, RESOLVER)),
         (0.02, out(tcp(50002, 443, SYN))),
         (0.05, back(tcp(443, 50002, SYN | ACK))),
         (0.051, out(tcp(50002, 443, ACK))),
@@ -236,6 +271,17 @@ def spoofing():
     return sorted(frames, key=lambda frame: frame[0])
 
 
+def tunnel():
+    """A client looks up 60 normal names, and a program on it sends 5,000 secret bytes out."""
+    frames = []
+    for number in range(60):
+        frames += ask(f"img{number}.cdn.example.net", at=number)
+    secret = random.Random(1).randbytes(5000)  # noqa: S311  it only has to look random
+    for number, name in enumerate(carry(secret)):
+        frames += ask(name, at=10.5 + number, sport=50001)
+    return sorted(frames, key=lambda frame: frame[0])
+
+
 def hostile():
     """Tricks that hide something, or that make a reader see something false."""
     syn, fake = tcp(40000, 22, SYN), tcp(22, 40000, SYN)
@@ -266,5 +312,6 @@ if __name__ == "__main__":
     Path("demo.pcapng").write_bytes(pcapng(demo()))
     Path("scans.pcapng").write_bytes(pcapng(scans()))
     Path("spoofing.pcapng").write_bytes(pcapng(spoofing()))
+    Path("tunnel.pcapng").write_bytes(pcapng(tunnel()))
     Path("hostile.pcapng").write_bytes(hostile())
-    print("wrote demo.pcapng, scans.pcapng, spoofing.pcapng and hostile.pcapng")
+    print("wrote demo.pcapng, scans.pcapng, spoofing.pcapng, tunnel.pcapng and hostile.pcapng")
