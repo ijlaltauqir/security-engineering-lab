@@ -84,6 +84,7 @@ class Packet:
     size: int  # with the IP header, but without the Ethernet header
     flags: int = 0  # of TCP
     data: int = 0  # bytes after the TCP header
+    sequence: int = 0  # the number of the first of these bytes, or of the SYN
     is_question: bool = False  # wants to begin something with TCP
     is_answer: bool = False  # surely sent by the side that did not begin
     next_hop: bytes | None = None  # the MAC address that this packet was handed to
@@ -298,6 +299,7 @@ def _decode_tcp(time: datetime, ip: IpPacket, next_hop: bytes | None) -> Packet:
         ip.size,
         flags,
         data=max(0, ip.length - header),  # 0 if the header goes on in the next fragment
+        sequence=sequence,
         # In a conversation, every packet has ACK. Without it, somebody knocks at the door.
         is_question=not flags & RST_ACK,
         is_answer=accepted or refused,

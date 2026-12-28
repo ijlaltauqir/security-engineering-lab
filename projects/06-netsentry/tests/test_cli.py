@@ -21,6 +21,8 @@ def files(tmp_path, monkeypatch):
     Path("scans.pcapng").write_bytes(captures.pcapng(captures.scans()))
     Path("spoofing.pcapng").write_bytes(captures.pcapng(captures.spoofing()))
     Path("tunnel.pcapng").write_bytes(captures.pcapng(captures.tunnel()))
+    Path("beacon.pcapng").write_bytes(captures.pcapng(captures.beacon()))
+    Path("passwords.pcapng").write_bytes(captures.pcapng(captures.passwords()))
     Path("hostile.pcapng").write_bytes(captures.hostile())
 
 
@@ -33,6 +35,13 @@ def run(monkeypatch, capsys):
         return code, captured.out, captured.err
 
     return _run
+
+
+def summary_of(err):
+    """How many scans, liars, tunnels, beacons and services with a cleartext password."""
+    kinds = "port scans", "ARP spoofing", "DNS tunnels", "beacons", "cleartext passwords"
+    pattern = "netsentry: " + ", ".join(rf"{kind} ([\d,]+)" for kind in kinds)
+    return list(map(int, re.fullmatch(pattern, err.splitlines()[0]).groups()))
 
 
 def test_flows_are_json_lines_and_the_summary_is_separate(run):
@@ -103,7 +112,7 @@ def test_detect_prints_one_line_for_each_scan(run):
         "open_total": 1,
     }
     assert [scan["rules"] for scan in scans] == [["vertical"], ["horizontal"], ["strange_flags"]]
-    assert err.startswith("netsentry: port scans 3, ARP spoofing 0, DNS tunnels 0\n")
+    assert summary_of(err) == [3, 0, 0, 0, 0]
 
 
 def test_flows_does_not_judge(run):
@@ -115,7 +124,7 @@ def test_flows_does_not_judge(run):
 def test_detect_without_an_attack(run):
     code, out, err = run("demo.pcapng", command="detect")
     assert (code, out) == (cli.EXIT_OK, "")
-    assert err.startswith("netsentry: port scans 0, ARP spoofing 0, DNS tunnels 0\n")
+    assert summary_of(err) == [0, 0, 0, 0, 0]
 
 
 def test_detect_prints_one_line_for_each_liar(run):
@@ -150,7 +159,7 @@ def test_detect_prints_one_line_for_each_liar(run):
         ],
         "addresses_total": 2,
     }
-    assert err.startswith("netsentry: port scans 0, ARP spoofing 1, DNS tunnels 0\n")
+    assert summary_of(err) == [0, 1, 0, 0, 0]
 
 
 def test_detect_prints_one_line_for_each_tunnel(run):
@@ -174,7 +183,93 @@ def test_detect_prints_one_line_for_each_tunnel(run):
         "longest_label": 60,
         "entropy": 4.99,
     }
-    assert err.startswith("netsentry: port scans 0, ARP spoofing 0, DNS tunnels 1\n")
+    assert summary_of(err) == [0, 0, 1, 0, 0]
+
+
+def test_detect_prints_one_line_for_each_beacon(run):
+    code, out, err = run("beacon.pcapng", command="detect")
+    assert code == cli.EXIT_ATTACK
+    assert json.loads(out) == {
+        "alert": "beacon",
+        "technique": "T1071",
+        "rules": ["regular"],
+        "source": "192.0.2.10",
+        "server": "203.0.113.7",
+        "port": 443,
+        "first": "2026-01-01T00:00:05+00:00",
+        "last": "2026-01-01T00:27:15.140915+00:00",
+        "interval": 55.5,
+        "connections": 30,
+        "answered": 30,
+    }
+    assert summary_of(err) == [0, 0, 0, 1, 0]
+
+
+def test_a_beacon_to_a_server_that_does_not_answer_always(run):
+    frames = []
+    for number in range(30):
+        ends = captures.CLIENT, captures.ATTACKER, 443
+        frames += captures.connect(*ends, at=60 * number, sport=number, answered=number < 7)
+    _, out, _ = run("-", stdin=captures.pcap(frames), command="detect")
+    alert = json.loads(out)
+    assert (alert["connections"], alert["answered"]) == (30, 7)
+
+
+def test_detect_prints_one_line_for_each_service_with_a_password(run):
+    code, out, err = run("passwords.pcapng", command="detect")
+    assert code == cli.EXIT_ATTACK
+    alerts = [json.loads(line) for line in out.splitlines()]
+    assert alerts[0] == {
+        "alert": "cleartext_password",
+        "technique": "T1040",
+        "rules": ["basic"],
+        "sources": ["192.0.2.10"],
+        "server": "192.0.2.1",
+        "port": 80,
+        "first": "2026-01-01T00:00:00.030000+00:00",
+        "last": "2026-01-01T00:00:00.040000+00:00",
+        "logins": 2,
+        "users": ["ad***"],
+    }
+    assert [alert["rules"] for alert in alerts] == [["basic"], ["form"], ["ftp"]]
+    assert summary_of(err) == [0, 0, 0, 0, 3]
+
+
+@pytest.mark.parametrize("command", ["flows", "detect"])
+def test_no_part_of_a_password_is_ever_printed(run, command):
+    data = Path("passwords.pcapng").read_bytes()
+    # The second one is damaged, so there are error messages too.
+    for capture in (data, data[:-300]):
+        _, out, err = run("-", stdin=capture, command=command)
+        assert out
+        secret = captures.SECRET.decode()
+        for size in range(0, len(secret) - 4):
+            assert secret[size : size + 4] not in out + err
+
+
+def test_a_request_that_is_cut_is_not_a_pass(run):
+    frames = captures.send(b"GET / HTTP/1.1\r\n", b"Host: example.com\r\n", b"\r\n")
+    data = captures.pcap([frame for frame in frames if frame is not frames[4]])
+    code, out, err = run("-", stdin=data, command="detect")
+    assert (code, out) == (cli.EXIT_INCOMPLETE, "")
+    assert "  packet 4: a request is cut, so a password can be hidden\n" in err
+    assert run("-", stdin=data, command="flows")[0] == cli.EXIT_OK
+
+
+@pytest.mark.parametrize(
+    ("seconds", "message"),
+    [
+        (0, "this capture is too short to see beacons"),
+        (99, "this capture is too short to see beacons"),
+        (100, "this capture is long enough for beacons that call every 5 to 5 seconds"),
+        (86_400, "this capture is long enough for beacons that call every 5 to 4,320 seconds"),
+    ],
+)
+def test_the_summary_says_which_beacons_can_be_seen(run, seconds, message):
+    # "beacons 0" in a recording of one minute proves nothing.
+    first, last = captures.demo()[0], captures.demo()[-1]
+    data = captures.pcap([first, (first[0] + seconds, last[1])])
+    assert f"netsentry: {message}\n" in run("-", stdin=data, command="detect")[2]
 
 
 def test_something_else_on_the_port_of_dns(run):
@@ -238,12 +333,14 @@ def test_a_big_network_gives_a_short_alert(run):
 
 
 def test_all_kinds_of_attack_in_one_capture(run):
-    data = captures.pcap(captures.scans() + captures.spoofing() + captures.tunnel())
+    kinds = "scans", "spoofing", "tunnel", "beacon", "passwords"
+    data = captures.pcap([frame for kind in kinds for frame in getattr(captures, kind)()])
     code, out, err = run("-", stdin=data, command="detect")
     assert code == cli.EXIT_ATTACK
     alerts = [json.loads(line)["alert"] for line in out.splitlines()]
-    assert alerts == ["port_scan"] * 3 + ["arp_spoofing", "dns_tunnel"]
-    assert err.startswith("netsentry: port scans 3, ARP spoofing 1, DNS tunnels 1\n")
+    assert alerts[:6] == ["port_scan"] * 3 + ["arp_spoofing", "dns_tunnel", "beacon"]
+    assert alerts[6:] == ["cleartext_password"] * 3
+    assert summary_of(err) == [3, 1, 1, 1, 3]
 
 
 def test_flows_does_not_show_arp(run):
@@ -260,6 +357,7 @@ def test_a_capture_without_arp_or_dns_says_that_it_proves_nothing(run):
         ("scans", [no_arp, no_dns]),
         ("spoofing", [no_dns]),
         ("tunnel", [no_arp]),
+        ("beacon", [no_arp, no_dns]),
     ):
         _, _, err = run(f"{name}.pcapng", command="detect")
         assert [note for note in (no_arp, no_dns) if note in err] == notes
@@ -445,6 +543,8 @@ def test_the_examples_in_the_readme_are_real(run):
         ("detect", "scans.pcapng"),
         ("detect", "spoofing.pcapng"),
         ("detect", "tunnel.pcapng"),
+        ("detect", "beacon.pcapng"),
+        ("detect", "passwords.pcapng"),
         ("flows", "hostile.pcapng"),
     }
     for command, name, shown in examples:
@@ -482,7 +582,7 @@ def test_a_closed_pipe_is_not_a_success():
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
 @pytest.mark.parametrize(
     ("command", "name"),
-    [("flows", "demo"), ("detect", "scans"), ("detect", "spoofing"), ("detect", "tunnel")],
+    [("flows", "demo"), ("detect", "scans"), ("detect", "beacon"), ("detect", "passwords")],
 )
 def test_a_full_disk_is_not_a_success(command, name):
     with open("/dev/full", "wb") as full:

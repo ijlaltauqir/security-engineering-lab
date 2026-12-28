@@ -363,7 +363,7 @@ def test_every_message_that_is_not_dns_makes_the_result_incomplete():
     # Below the limit there is no alert, but nobody may think that all is well.
     watcher, summary, _ = watch(ask("example.com"), raw(1), raw(1, 5))
     assert watcher.find_tunnels() == []
-    assert (summary.dns, summary.unread_dns, summary.bad) == (3, 2, 0)
+    assert (summary.dns, summary.unread, summary.bad) == (3, 2, 0)
     assert summary.problems == [
         (2, "port 53, but a DNS message without exactly one question"),
         (3, "port 53, but the DNS header is not complete"),
@@ -377,7 +377,7 @@ def test_a_cut_message_is_not_called_a_vpn():
     frames = [(at / 10, whole[1][:70], len(whole[1])) for at in range(1000)]
     watcher, summary, _ = watch(frames)
     assert watcher.find_tunnels() == []
-    assert summary.unread_dns == 1000
+    assert summary.unread == 1000
     assert summary.problems[0] == (1, "a DNS message is cut, so a name can be hidden")
     assert not summary.complete
 
@@ -394,7 +394,7 @@ def test_a_question_that_is_hidden_in_the_second_fragment(protocol):
     first = ethernet(ipv4(CLIENT, RESOLVER, protocol, message[:header], more=True))
     rest = ethernet(ipv4(CLIENT, RESOLVER, protocol, message[header:], fragment=header))
     _, summary, _ = watch([(0, first), (0, rest)])
-    assert summary.unread_dns == 1
+    assert summary.unread == 1
     assert not summary.complete
 
 
@@ -404,14 +404,14 @@ def test_a_harmless_question_does_not_hide_the_ones_after_it():
     message = tcp(50000, 53, ACK, len(question).to_bytes(2) + question)
     first = ethernet(ipv4(CLIENT, RESOLVER, TCP, message, more=True))
     _, summary, _ = watch([(0, first)])
-    assert (summary.dns, summary.unread_dns) == (1, 1)
+    assert (summary.dns, summary.unread) == (1, 1)
     assert not summary.complete
 
 
 def test_a_cut_message_with_the_whole_name_is_fine():
     ((_, data),) = say(dns("www.example.com") + b"x" * 100)
     _, summary, _ = watch([(0, data[:-90], len(data))])
-    assert (summary.dns, summary.unread_dns) == (1, 0)
+    assert (summary.dns, summary.unread) == (1, 0)
     assert summary.complete
 
 
@@ -492,7 +492,7 @@ def test_only_messages_to_port_53_are_read():
         (0, ethernet(ipv4(CLIENT, RESOLVER, UDP, udp(50000, 53)))),  # an empty message
     ]
     _, summary, _ = watch(frames)
-    assert (summary.dns, summary.unread_dns) == (0, 0)
+    assert (summary.dns, summary.unread) == (0, 0)
 
 
 # What it cannot see. If one of these changes, the README must change too.

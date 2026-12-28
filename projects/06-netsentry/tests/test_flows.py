@@ -129,16 +129,56 @@ def test_protocols_without_ports():
 def test_what_each_side_wanted_is_kept():
     (flow,) = collect(
         packet(HERE, THERE, flags=ACK, data=5, at=0),
-        packet(HERE, THERE, flags=SYN, data=7, at=1, is_question=True),
+        packet(HERE, THERE, flags=SYN, data=7, at=1, is_question=True, sequence=9),
         packet(HERE, THERE, flags=FIN, at=2, is_question=True),
         packet(THERE, HERE, flags=RST | ACK, at=3),
     )
     # The first question and its own time, not the start of the flow.
-    assert flow.sent.question == Question(NOW + timedelta(seconds=1), SYN)
+    assert flow.sent.question == Question(NOW + timedelta(seconds=1), SYN, 9)
     assert (flow.sent.data, flow.received.data) == (12, 0)
     assert flow.received.question is None
     # This reset can be the end of an old connection.
     assert (flow.received.accepted, flow.received.refused) == (False, False)
+
+
+def syn(source, destination, sequence, at=0.0, flags=SYN):
+    return packet(source, destination, flags=flags, at=at, is_question=True, sequence=sequence)
+
+
+def test_a_new_connection_with_the_same_ports_is_a_new_flow():
+    # Without this, a program that always uses the same port has only one long flow.
+    flows = collect(
+        syn(HERE, THERE, 100, at=0),
+        packet(THERE, HERE, flags=SYN | ACK, at=1),
+        syn(HERE, THERE, 100, at=2),  # the same number: only sent again, because it was lost
+        syn(HERE, THERE, 200, at=60),
+        packet(THERE, HERE, flags=SYN | ACK, at=61),
+        syn(HERE, THERE, 200, at=62),
+        syn(HERE, THERE, 100, at=120),
+    )
+    assert [flow.sent.packets for flow in flows] == [2, 2, 1]
+    assert [flow.received.packets for flow in flows] == [1, 1, 0]
+    assert [flow.sent.question.sequence for flow in flows] == [100, 200, 100]
+
+
+def test_both_sides_can_open_a_connection():
+    # Each side has its own numbers, so a different number of the other side means nothing.
+    (flow,) = collect(syn(HERE, THERE, 100), syn(THERE, HERE, 200), syn(HERE, THERE, 100))
+    assert (flow.sent.question.sequence, flow.received.question.sequence) == (100, 200)
+    first, second = collect(syn(HERE, THERE, 1), syn(THERE, HERE, 2), syn(THERE, HERE, 3))
+    assert (ends(first), ends(second)) == ((HERE, THERE), (THERE, HERE))
+
+
+def test_only_a_syn_opens_a_connection():
+    # A new number is normal in every other packet. The first SYN of a flow is no second one.
+    (flow,) = collect(
+        packet(HERE, THERE, flags=ACK, sequence=5),
+        syn(HERE, THERE, 100),
+        syn(HERE, THERE, 300, flags=FIN),
+        packet(HERE, THERE, flags=ACK, sequence=400),
+        packet(HERE, THERE, flags=SYN | ACK, sequence=500),
+    )
+    assert flow.sent.packets == 5
 
 
 @pytest.mark.parametrize(

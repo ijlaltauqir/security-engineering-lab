@@ -1,22 +1,23 @@
 # netsentry
 
-Reads a recording of network traffic and finds port scans, ARP spoofing and DNS tunnels in it. It
-works offline: it only reads files, and it never listens on a network or sends anything.
+Reads a recording of network traffic and finds port scans, ARP spoofing, DNS tunnels, programs that
+call an attacker at regular times, and passwords that are sent without encryption. It works offline:
+it only reads files, and it never listens on a network or sends anything.
 
-**In progress.** Today it finds scans, false routers and data that is hidden in DNS, and refuses
-packets that it cannot trust. Beaconing and passwords in cleartext are the next steps in the
-[roadmap](../../ROADMAP.md).
+**In progress.** All detections are there. An HTML report with a timeline, and a measured rate of
+false alerts, are the last step in the [roadmap](../../ROADMAP.md).
 
 ```console
 $ python tests/captures.py
-wrote demo.pcapng, scans.pcapng, spoofing.pcapng, tunnel.pcapng and hostile.pcapng
+wrote demo, scans, spoofing, tunnel, beacon, passwords and hostile (.pcapng)
 $ netsentry detect scans.pcapng
 {"alert": "port_scan", "technique": "T1046", "rules": ["vertical"], "source": "203.0.113.7", "source_addresses": 1, "first": "2026-01-01T00:00:07+00:00", "last": "2026-01-01T00:00:09.400000+00:00", "probes": {"syn": 25}, "most_ports": {"host": "198.51.100.20", "ports": 25}, "most_hosts": {"port": 20, "hosts": 1}, "open": [{"host": "198.51.100.20", "port": 22}, {"host": "198.51.100.20", "port": 25}], "open_total": 2}
 {"alert": "port_scan", "technique": "T1046", "rules": ["horizontal"], "source": "192.0.2.66", "source_addresses": 1, "first": "2026-01-01T00:00:20.100000+00:00", "last": "2026-01-01T00:00:23+00:00", "probes": {"syn": 30}, "most_ports": {"host": "192.0.2.101", "ports": 1}, "most_hosts": {"port": 445, "hosts": 30}, "open": [{"host": "192.0.2.107", "port": 445}], "open_total": 1}
 {"alert": "port_scan", "technique": "T1046", "rules": ["strange_flags"], "source": "203.0.113.99", "source_addresses": 1, "first": "2026-01-01T00:00:30.022000+00:00", "last": "2026-01-01T00:00:33.389000+00:00", "probes": {"xmas": 3}, "most_ports": {"host": "198.51.100.20", "ports": 3}, "most_hosts": {"port": 22, "hosts": 1}, "open": [], "open_total": 0}
-netsentry: port scans 3, ARP spoofing 0, DNS tunnels 0
+netsentry: port scans 3, ARP spoofing 0, DNS tunnels 0, beacons 0, cleartext passwords 0
 netsentry: no ARP in this capture, so nobody can see spoofing
 netsentry: no DNS in this capture, so nobody can see tunnels
+netsentry: this capture is too short to see beacons
 netsentry: packets 450, in 98 flows 450, ARP 0, not IP 0, later fragments 0, bad 0
 ```
 
@@ -82,8 +83,9 @@ He reads them and hands them on, and the victim does not notice it.
 ```console
 $ netsentry detect spoofing.pcapng
 {"alert": "arp_spoofing", "technique": "T1557.002", "rules": ["gateway", "two_owners", "unasked"], "suspect": "02:00:00:00:00:66", "sent_by": ["02:00:00:00:00:66"], "first": "2026-01-01T00:00:20.500000+00:00", "last": "2026-01-01T00:00:48.501000+00:00", "gets_traffic": true, "addresses": [{"address": "192.0.2.1", "rules": ["gateway", "two_owners", "unasked"], "owners": ["02:00:00:00:00:01"], "claims": 15, "unasked": 15, "told": ["192.0.2.10"]}, {"address": "192.0.2.10", "rules": ["two_owners", "unasked"], "owners": ["02:00:00:00:00:10"], "claims": 15, "unasked": 13, "told": ["192.0.2.1"]}], "addresses_total": 2}
-netsentry: port scans 0, ARP spoofing 1, DNS tunnels 0
+netsentry: port scans 0, ARP spoofing 1, DNS tunnels 0, beacons 0, cleartext passwords 0
 netsentry: no DNS in this capture, so nobody can see tunnels
+netsentry: this capture is too short to see beacons
 netsentry: packets 142, in 12 flows 108, ARP 34, not IP 0, later fragments 0, bad 0
 ```
 
@@ -144,8 +146,9 @@ In this capture, a client looks up 60 normal names, and a program on it sends 5,
 ```console
 $ netsentry detect tunnel.pcapng
 {"alert": "dns_tunnel", "technique": "T1071.004", "rules": ["names"], "domain": "example.com", "sources": ["192.0.2.10"], "servers": ["192.0.2.53"], "first": "2026-01-01T00:00:10.500000+00:00", "last": "2026-01-01T00:00:55.500000+00:00", "messages": 46, "bytes": 4925, "longest_label": 60, "entropy": 4.99, "example": "ekzc3zieojbt2lse73mlnobvpzcm2mjjsa5mdvcvs6ref7prd6hswgrz6pb6.neyrini5zpwua7r6nnqfxgpigbw5u5ekmhqctkfd6qk3ajfbi3hq3gfjryop.tglgd6lhxwx56dttg5baye7y6xka63haphi3tbzxn4d3zoasq764rqby.t.example.com"}
-netsentry: port scans 0, ARP spoofing 0, DNS tunnels 1
+netsentry: port scans 0, ARP spoofing 0, DNS tunnels 1, beacons 0, cleartext passwords 0
 netsentry: no ARP in this capture, so nobody can see spoofing
+netsentry: this capture is too short to see beacons
 netsentry: packets 106, in 2 flows 106, ARP 0, not IP 0, later fragments 0, bad 0
 ```
 
@@ -188,6 +191,103 @@ The second rule is for programs that use port 53 only because the firewall lets 
 | `longest_label` | The longest part between two dots. 63 is the maximum in DNS |
 | `entropy` | Bits per letter over all names together. About 4 is hex, 5 is base32, 6 is base64 |
 | `example` | The name with the most data. A strange byte is written as a number, such as `\\046` |
+
+## Beacons
+
+A firewall stops connections that come from outside. So the program of an attacker, inside the network,
+calls him: "any orders for me?" Then it sleeps, and calls again. Such a regular call is a **beacon**. The
+connection is encrypted and looks like a website. But people open websites at random times, and a
+program does not.
+
+In this capture, a person opens one website 40 times, and a program calls its master 30 times. It sleeps
+50 to 60 seconds:
+
+```console
+$ netsentry detect beacon.pcapng
+{"alert": "beacon", "technique": "T1071", "rules": ["regular"], "source": "192.0.2.10", "server": "203.0.113.7", "port": 443, "first": "2026-01-01T00:00:05+00:00", "last": "2026-01-01T00:27:15.140915+00:00", "interval": 55.5, "connections": 30, "answered": 30}
+netsentry: port scans 0, ARP spoofing 0, DNS tunnels 0, beacons 1, cleartext passwords 0
+netsentry: no ARP in this capture, so nobody can see spoofing
+netsentry: no DNS in this capture, so nobody can see tunnels
+netsentry: this capture is long enough for beacons that call every 5 to 92 seconds
+netsentry: packets 630, in 70 flows 630, ARP 0, not IP 0, later fragments 0, bad 0
+```
+
+The person is not in the alert. This is [T1071](https://attack.mitre.org/techniques/T1071/) Application
+Layer Protocol in MITRE ATT&CK, which is part of Command and Control.
+
+**How it decides.** All connections from one client to one port of one server are put in a row. What
+counts is the pause between them. 20 pauses are compared with the middle one of them (the median):
+
+| Limit | Value | Why |
+|---|---|---|
+| Close to the middle one | At most 30% longer or shorter | Attackers sleep a random time on purpose. This finds a program that sleeps up to 50% less |
+| So many must be close | 16 of 20 | A call can be missing, or the user opened the same server too |
+| The middle pause | At least 5 seconds | A program that downloads one file after the other is also very regular |
+| One visit | Calls with less than 1 second between them | A program can open two connections each time |
+
+Then the window moves on by one pause. So a beacon is also found if it is only regular at night, when nobody
+uses the computer.
+
+These numbers are measured, with calls that I made in code. My first idea was the usual one: the median of the
+differences must be small. "16 of 20" finds a program that sleeps up to 50% less just as well, but it gives fewer
+false alerts:
+
+| 400 recordings each | 16 of 20 | Median of the differences |
+|---|---|---|
+| A program that sleeps up to 50% less, 21 calls | 92% found | 91% found |
+| The same, 61 calls | 100% found | 100% found |
+| Up to 70% less, 61 calls | 47% found | 90% found |
+| 1,000 calls at random times, on average every 0.5, 4, 7, 60 or 600 seconds | 0% false alerts | 0% to 19% false alerts |
+
+**A short capture cannot show a slow beacon.** For one call in an hour, 20 hours are needed. So `detect` always
+says which beacons it could see in this capture.
+
+| Field | Meaning |
+|---|---|
+| `source`, `server`, `port` | Who calls whom |
+| `first`, `last` | The time of the first and the last regular call (UTC) |
+| `interval` | The middle pause in seconds. If the program changed its sleep time, one of the two, and not a number between them |
+| `connections` | All connections between `first` and `last` |
+| `answered` | How many of them the server accepted. 0 means that the server is gone, but the program is still there |
+
+## Passwords without encryption
+
+HTTP and FTP send a password as it is. Everybody on the way can read it: a computer in the same Wi-Fi, a
+false router (see above), the provider. This is not an attack, but it makes the attack
+[T1040](https://attack.mitre.org/techniques/T1040/) Network Sniffing easy.
+
+```console
+$ netsentry detect passwords.pcapng
+{"alert": "cleartext_password", "technique": "T1040", "rules": ["basic"], "sources": ["192.0.2.10"], "server": "192.0.2.1", "port": 80, "first": "2026-01-01T00:00:00.030000+00:00", "last": "2026-01-01T00:00:00.040000+00:00", "logins": 2, "users": ["ad***"]}
+{"alert": "cleartext_password", "technique": "T1040", "rules": ["form"], "sources": ["192.0.2.10"], "server": "198.51.100.20", "port": 80, "first": "2026-01-01T00:00:05.040000+00:00", "last": "2026-01-01T00:00:05.040000+00:00", "logins": 1, "users": ["al***"]}
+{"alert": "cleartext_password", "technique": "T1040", "rules": ["ftp"], "sources": ["192.0.2.10"], "server": "198.51.100.20", "port": 21, "first": "2026-01-01T00:00:09.030000+00:00", "last": "2026-01-01T00:00:09.030000+00:00", "logins": 1, "users": ["al***"]}
+netsentry: port scans 0, ARP spoofing 0, DNS tunnels 0, beacons 0, cleartext passwords 3
+netsentry: no ARP in this capture, so nobody can see spoofing
+netsentry: no DNS in this capture, so nobody can see tunnels
+netsentry: this capture is too short to see beacons
+netsentry: packets 21, in 4 flows 21, ARP 0, not IP 0, later fragments 0, bad 0
+```
+
+The first one is the web page of a router, the second one a login form, and the third one an FTP server.
+**One server and port is one alert**, because there is one thing to do: turn on HTTPS or SFTP there, and
+then change the passwords.
+
+| Rule | How the password was sent |
+|---|---|
+| `basic` | In the header `Authorization: Basic` of HTTP. It looks like a secret code, but it is only Base64, and everybody can read this |
+| `form` | In a form or in JSON, in the body of an HTTP request |
+| `url` | In the address, such as `/login?password=...`. This is the worst place, because it is also in the history of the browser and in the log of the server |
+| `ftp` | With the commands `USER` and `PASS`. The mail protocol POP3 has the same ones |
+
+| Field | Meaning |
+|---|---|
+| `sources` | The first 100 addresses that sent a password |
+| `server`, `port` | Who got it |
+| `logins` | How many logins were sent. With `basic`, every request is one |
+| `users` | The first two letters of the first 100 user names |
+
+**The password is in no alert and in no error message.** The user name is only shown in part, because it can be
+a secret too: some services take a key as the user name, and people type their password into the wrong field.
 
 ## Flows
 
@@ -245,6 +345,7 @@ netsentry detect my.pcap
 netsentry detect --gateway 192.0.2.1=02:00:00:00:00:01 my.pcap    # you know your router
 zcat old.pcap.gz | netsentry detect -    # a packed file
 netsentry detect my.pcap | jq -c 'select(.domain != "example.net")'    # you know this domain
+netsentry detect my.pcap | jq -c 'select(.alert == "beacon" and .answered == 0)'    # calls a dead server
 netsentry flows my.pcap | jq -c 'select(.received.packets == 0)'    # questions without an answer
 ```
 
@@ -265,15 +366,16 @@ One line of `flows` has these fields:
 | `sent`, `received` | Traffic from the source, and back to it. `bytes` includes the IP header |
 | `flags` | Every TCP flag that was seen in this direction. Only TCP has it |
 
-After a pause of 5 minutes, the same addresses and ports are a new flow. Flows and alerts go to
+After a pause of 5 minutes, the same addresses and ports are a new flow. For TCP, so is a new `SYN` with a new
+number. Flows and alerts go to
 standard output and the summary to standard error.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | The whole capture was understood. With `detect`: and there is no attack |
-| 1 | `detect` found an attack |
+| 0 | The whole capture was understood. With `detect`: and there is nothing to report |
+| 1 | `detect` found an attack, or a password without encryption |
 | 2 | Usage error |
-| 3 | A part could not be read or trusted, or there was no IP or ARP packet. With `detect`: or a message to port 53 is not DNS |
+| 3 | A part could not be read or trusted, or there was no IP or ARP packet. With `detect`: or a message to port 53 is not DNS, or a part of a web request is missing |
 
 Code 3 wins over code 1, because then the list of attacks may be too short. The attacks that were
 found are still printed.
@@ -293,9 +395,14 @@ found are still printed.
 6. **Listen to DNS** (`dns.py` and `tunnels.py`). `read_name` reads the name in a question. `split_name`
    cuts it into the domain and the part that the client chose. `DnsWatch` keeps one `Talk` for each client
    and domain, with all names of the last 5 minutes and their sum.
-7. **Detect scans** (`scans.py`). `kind_of_probe` decides for each flow if it is only a question. Then a
+7. **Listen to HTTP and FTP** (`cleartext.py`). TCP cuts a request into packets, and the cut can be in the
+   middle of a password. So `Message` collects the pieces, and puts them in order by their TCP number. Then
+   `find_logins` looks for a password, but it returns only the rule and the user.
+8. **Detect scans** (`scans.py`). `kind_of_probe` decides for each flow if it is only a question. Then a
    `Window` moves over the probes of each source and keeps running totals, so the last port of a
    scan costs the same as the first one.
+9. **Detect beacons** (`beacons.py`). `find_beacons` takes the start of every connection from the flows, and
+   `_is_regular` compares 20 pauses.
 
 I scanned a server between two virtual network cards with nmap 7.94, and recorded it:
 
@@ -343,6 +450,31 @@ In all 26,587 messages of these recordings and in 100,000 damaged ones, netsentr
 dnspython read the same names. The only difference: in an "update" message, dnspython does not call the name
 a question.
 
+For passwords, I sent 11 logins with real programs (curl, wget, Python, the `ftp` command) to nginx and
+vsftpd, each one to another address or port. Two of them were made to be difficult: one has 6,000 bytes before
+the login, and one has the password in its second packet, after 11,000 bytes, in the fourth request of a connection.
+
+| Traffic | Result |
+|---|---|
+| 5 times Basic (one through a proxy), 2 forms, 1 JSON, 1 URL, 3 times FTP | All 11 found, with the right rule |
+| 40 downloads, 2 logins over HTTPS, a public FTP server, 2 uploads, a Digest login, a search for "reset password" | No alert |
+| Any of the passwords in the output | Never |
+
+Wireshark's `tshark` finds a password at the same 11 places, and at the public FTP server.
+
+For beacons, eight programs called a server at the same time, for 7 minutes:
+
+| Program | Calls | Result |
+|---|---|---|
+| Sleeps 8 seconds | 54 | Alert, `interval` is 8.0 |
+| Sleeps a random time from 6 to 12 seconds | 50 | Alert, 8.2 |
+| Always uses the same source port, every 7 seconds | 62 | Alert, 7.0. Before my fix in `flows.py`, this was one flow |
+| Calls a server that never answers, and Linux sends every `SYN` again | 24 | Alert, 18.0 with `answered` 0 |
+| Opens two connections each time | 86 | Alert, 10.0 |
+| Calls at random times, on average every 7 seconds | 47 | No alert |
+| Downloads a file every 1.5 seconds | 286 | No alert, because it is too fast |
+| Opens one server like a person, with short and long pauses | 33 | No alert |
+
 For the flows, I recorded real traffic in the same way: downloads, pings, large packets in
 fragments, and five kinds of `nmap` scan. netsentry and Wireshark's `tshark` read the same
 addresses, ports, flags, sizes and times in every packet that netsentry accepts. The same is true
@@ -352,7 +484,8 @@ A capture with 1,000,000 packets (720 MB) took 8 seconds and 16 MB of memory. Th
 scan where every packet is a new flow: 1,000,000 of them took 21 seconds and 1.2 GB. An ARP flood
 with a new device in every message took 21 seconds and 1 GB, until it stopped at the limit. 1,000,000
 normal DNS questions took 15 seconds and 19 MB. A flood of new domains with very long names took 9 seconds and
-1.3 GB, until it stopped at the limit.
+1.3 GB, until it stopped at the limit. 1,000,000 web requests with a password took 30 seconds and 21 MB, and
+1,000,000 calls of one beacon took 21 seconds and 1 GB.
 
 ## Security decisions
 
@@ -386,6 +519,16 @@ normal DNS questions took 15 seconds and 19 MB. A flood of new domains with very
 | No pointer in a question is followed | A pointer that points to itself never ends. In a question there is nothing to point to |
 | At most 200,000 names in 5 minutes | An attacker can invent as many as he wants, and each one needs memory |
 | A name in an alert has only letters, digits and `-_+/=`. All others are written as numbers | The attacker chooses every byte. It could be a command for your terminal, or a dot that makes one name look like another |
+| `find_logins` returns the rule and the user, but not the password. Errors do not have it either | The alerts go into tickets and logs. A tool that finds a password must not send it to more people |
+| Only two letters of a user name are shown | It can be a key, or a password in the wrong field. This is enough to find the account |
+| A field with a name like `userPassword` is never the user | It has "user" in it, and the first letters of the password would be in the alert |
+| HTTP and FTP are known by their first word, on every port | Many web pages of devices use port 8080 or 8000 |
+| A request with a missing piece gives exit code 3 | "0 passwords" is a lie if nobody could read the request. The same is true for ports 80 and 21, if the capture saved only the headers |
+| Only 16 KB of a request are kept, and 50,000 requests | A request can be a whole film. And pieces that overlap could fill the memory |
+| JSON is not parsed, only searched | A body with thousands of brackets stops the parser of Python |
+| A new `SYN` with a new number is a new flow. With the same number, it is not | A program that always uses the same source port would be one long flow, and no beacon. But a `SYN` that got no answer is sent again, and this is no new call |
+| Each IPv6 address is a client of its own here, not each /64 | A whole office is one /64. Its calls together would hide the beacon of one computer |
+| The summary says which beacons this capture can show | "beacons 0" in a recording of 5 minutes proves almost nothing |
 | A wrong `--gateway` stops the program | If it was ignored, you would think that your router is protected |
 | At most 500,000 devices, addresses and questions | An attacker can invent a new one for every message |
 | Every network card in a file has its own clock and type | With the clock of the first one, a packet can be 50,000 years in the future |
@@ -455,6 +598,26 @@ hide. What netsentry needs from these headers is small, so it reads them itself.
 - DNS: the list of endings such as `co.uk` is short. If yours is missing, several domains are one alert.
   `example` shows the right one.
 - `example` can have a piece of the stolen data in it. Be careful who can read your alerts.
+- **Beacons: many good programs are regular too**: updates, mail, monitoring, a weather widget. The alert says only
+  "this is a program, and not a person". Look who the server is, and leave it out with `jq` if you know it.
+- **Beacons: people can look regular by accident**, if most of their pauses are of a similar length. In my
+  measurement, this was 2% for a typical curve (log-normal), but 84% if no pause was under 5 seconds and most
+  were only a little longer.
+- **Beacons: it is easy to hide from this.** A sleep that is random by more than 60%, a new server or a new port
+  for each call, less than 21 calls, more than one call in 5 seconds, or many extra calls at random times.
+- **Beacons: one connection that stays open is not a beacon here**, also if a message goes over it every minute. UDP
+  (also HTTP/3), DNS and ICMP have no connections, and are not looked at.
+- Beacons: if a person uses the same server at the same time, his calls hide the program. This happens with
+  servers that have many websites, such as a CDN.
+- **Passwords: only logins with a password are found.** A cookie or a token (`Bearer`) without encryption is just as
+  bad, but there is no alert. The hash of a `Digest` login is not reported either. Telnet, SMTP, IMAP and
+  HTTP/2 without encryption are not read, and also not a form with files (`multipart`) or a body that is
+  packed or sent in chunks.
+- Passwords: a field is known by its name, such as `password` or `pwd`. With another name, such as `secret`, it is
+  not found. And `forgot_password=1` is an alert, although this is no password.
+- Passwords: if the first packet of a request is missing, nobody knows that the rest is a request. And after
+  16 KB, or if 50,000 newer requests came, the rest is not looked at.
+- `logins` does not say if the password was right.
 - **It does not put fragments together.** They are counted, but nobody looks into them.
 - **It does not check checksums, or options inside a header.** The receiver throws such a packet
   away, but netsentry counts it. An attacker can use this to add packets that never arrived. In
@@ -485,5 +648,8 @@ packet must still be counted. The scans are tested exactly at each limit, and to
 that hide them or blame the victim. For ARP, 2,000 random steps of an honest network give no alert,
 and one lie at any point, soon after a message of the real owner, is found. For DNS, a tunnel is tested
 exactly at the limit, and with tricks that make it look small: names without entropy, a domain in
-changing case, a new address or a new subdomain for every question. What it cannot see has tests too, so this page stays true. The
+changing case, a new address or a new subdomain for every question. For beacons, each limit is tested
+exactly, and random calls of four speeds give no alert. For passwords, each kind of login is cut at every
+byte into two packets, and sent in the wrong order. 3,000 damaged logins do not stop the program, and no result
+has a password in it. What it cannot see has tests too, so this page stays true. The
 examples on this page are compared with the real output.

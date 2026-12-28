@@ -70,8 +70,12 @@ def _byte_at(message: bytes, position: int) -> int:
 
 
 def show_name(name: Name) -> str:
-    """Write a name as text. A strange byte becomes a backslash and its number (RFC 1035, 5.1)."""
-    return ".".join("".join(map(_show_byte, label)) for label in name) or "."
+    return ".".join(map(show_text, name)) or "."
+
+
+def show_text(text: bytes) -> str:
+    """Write a strange byte as a backslash and its number (RFC 1035, 5.1)."""
+    return "".join(map(_show_byte, text))
 
 
 def _show_byte(byte: int) -> str:

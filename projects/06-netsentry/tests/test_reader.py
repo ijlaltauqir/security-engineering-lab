@@ -69,6 +69,13 @@ def test_a_bad_packet_block_also_has_a_number():
     assert [number for number, _ in summary.problems] == [2, 3]
 
 
+def test_a_problem_can_belong_to_an_earlier_packet():
+    summary = Summary(packets=9)
+    summary.add_problem("now")
+    summary.add_problem("before", number=0)
+    assert summary.problems == [(9, "now"), (0, "before")]
+
+
 def test_only_the_first_problems_are_kept():
     _, summary = read(pcap([(0, GOOD)] + [(0, BAD)] * 500))
     assert summary.bad == 500

@@ -3,6 +3,59 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-28: 06 netsentry, beacons and cleartext passwords
+
+**Built:** `netsentry detect` now finds beacons: a program that calls its master at regular times, for example once a
+minute, and asks for orders. It also finds passwords that are sent without encryption, in HTTP and FTP. The
+project has 692 tests now. Only the report is missing.
+
+**Main idea:** people open websites at random times, but a program sleeps and calls again. `find_beacons` in
+`beacons.py` looks only at the pauses between the calls. If 16 of 20 pauses are close to the middle one, it is a
+beacon. Close means at most 30% longer or shorter, because attackers sleep a random time on purpose.
+
+For passwords, `cleartext.py` has another problem: TCP cuts a request into packets, and the cut can be in the middle
+of a password. `Message` puts the pieces in the right order with the numbers that TCP gives to every byte.
+
+**Security point:** a tool that finds a secret must not send it to more people. Alerts go into tickets and logs. So
+`find_logins` returns who sent a password and how, but not the password. The user name is only `al***`,
+because some services take a secret key as the user name.
+
+And "0" must be honest. A recording of 5 minutes cannot show a program that calls once an hour, so `detect` now says
+which beacons it could see. If a piece of a request is missing, the exit code is 3.
+
+It is easy to hide from the beacon search: sleep a completely random time, or use a new server for each call. Tokens
+and cookies without encryption are not found. This is in the Limits, and most of it has tests.
+
+**A mistake found with numbers:** first I wanted to use the usual formula, the median of the differences. Then I made
+random calls in code, 400 recordings for each speed. For some speeds, up to 19% of them were a "beacon"! With "16
+of 20" it was none, and it finds a program that sleeps up to 50% less just as well.
+
+**A bug found by a test:** a form can have a field with the name `userPassword`. My code looked for a field with "user"
+in its name, took this one, and the alert showed the first two letters of the password. Now a password field is
+never the user.
+
+A third one was in my test, and it is the same mistake as last time. I sent two logins over HTTPS, and there was
+no alert. Good? No: `curl` used a proxy, and the two logins were never in the recording. I saw it only
+because a beacon to port 443 was missing too. I did both again, and looked first if the packets are there. Now all 11
+logins and all 5 regular programs are found, and normal traffic gives no alert.
+
+I also had to change `flows.py`. A program that always uses the same source port was one long flow, and so
+no beacon. Now a new `SYN` with a new number begins a new flow. Then I broke the new code in 269 small ways, and the
+tests noticed 242. The others are mostly type hints and exact limits.
+
+**Can you explain it?**
+1. The connection of a beacon is encrypted. What can netsentry still see, and why is this enough?
+2. A server is gone, and the computer sends every `SYN` again after 1, 3 and 7 seconds. How does netsentry know that
+   these are not new calls?
+3. `Authorization: Basic YWxpY2U6eA==` looks like a secret code. Why does it not protect the password? And what does
+   protect it?
+
+**Try it yourself:** start `python -m http.server 8000 --bind 127.0.0.1`, and in a second terminal
+`sudo tcpdump -i lo -w my.pcap port 8000`. In a third one, run
+`for i in $(seq 25); do curl -s -o /dev/null -u me:test http://127.0.0.1:8000; sleep 6; done`. Stop tcpdump, and
+run `netsentry detect my.pcap`. You get two alerts. Now use `sleep $((RANDOM % 30))` and more calls: is it still a
+beacon? At last, delete `or _opens_again(packet, flow)` in `flows.py`. Which five tests fail, and why?
+
 ## 2026-12-28: 06 netsentry, DNS tunnels
 
 **Built:** `netsentry detect` now finds DNS tunnels too: a program that writes a stolen file into the names of

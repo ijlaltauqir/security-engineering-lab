@@ -66,6 +66,7 @@ def test_tcp():
         destination_port=443,
         size=40,  # without the zeros that fill up the frame
         flags=SYN | ACK,
+        sequence=1000,
         is_answer=True,
         next_hop=CLIENT_MAC,
     )

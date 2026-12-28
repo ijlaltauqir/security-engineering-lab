@@ -3,7 +3,7 @@
 This file does not use netsentry. If the tests built packets with the same code that reads
 them, one wrong idea could be on both sides, and no test would notice.
 
-    python tests/captures.py     writes five .pcapng files into the current folder
+    python tests/captures.py     writes seven .pcapng files into the current folder
 """
 
 import base64
@@ -151,6 +151,38 @@ def talk(client, server, port, *, at=0.0, sport=50000, sent=b"GET /", received=b
     return [(at + step / 100, frame) for step, frame in enumerate(frames)]
 
 
+def connect(client, server, port, *, at=0.0, sport=50000, seq=1000, answered=True):
+    """Only the beginning of a connection."""
+    frames = [(at, segment(client, server, sport, port, SYN, seq=seq))]
+    if answered:
+        frames.append((at + 0.01, segment(server, client, port, sport, SYN | ACK)))
+        frames.append((at + 0.02, segment(client, server, sport, port, ACK, seq=seq + 1)))
+    return frames
+
+
+def send(*pieces, at=0.0, client=CLIENT, server=SERVER, port=80, sport=50000, seq=1000):
+    """A connection where the client sends these pieces, each one in its own packet."""
+    frames = connect(client, server, port, at=at, sport=sport, seq=seq)
+    seq += 1  # the SYN counts like one byte
+    for number, piece in enumerate(pieces):
+        frame = segment(client, server, sport, port, PSH | ACK, piece, seq=seq % 2**32)
+        frames.append((at + 0.03 + number / 100, frame))
+        seq += len(piece)
+    return frames
+
+
+def web(line, *headers, body=b""):
+    """An HTTP request."""
+    head = [line + b" HTTP/1.1", b"Host: example.com", *headers]
+    if body:
+        head.append(b"Content-Length: %d" % len(body))
+    return b"\r\n".join(head) + b"\r\n\r\n" + body
+
+
+def basic(user, password):
+    return b"Authorization: Basic " + base64.b64encode(user + b":" + password)
+
+
 def handed_to(hop, frames, client=CLIENT, client_mac=CLIENT_MAC):
     """The same IPv4 packets, but the client gives them to this device, and gets them from it."""
     result = []
@@ -282,6 +314,38 @@ def tunnel():
     return sorted(frames, key=lambda frame: frame[0])
 
 
+def beacon():
+    """A person opens a website 40 times, and a program calls its master every 50 to 60 seconds."""
+    chance = random.Random(2)  # noqa: S311  not for a secret
+    frames = []
+    at = 0.0
+    for number in range(40):
+        frames += talk(CLIENT, SERVER, 443, at=at, sport=50000 + number)
+        at += chance.expovariate(1 / 40)
+    at = 5.0
+    for number in range(30):
+        frames += talk(CLIENT, ATTACKER, 443, at=at, sport=51000 + number)
+        at += chance.uniform(50, 60)
+    return sorted(frames, key=lambda frame: frame[0])
+
+
+SECRET = b"never-show-this"
+
+
+def passwords():
+    """The same password goes to a router, to a website and to an FTP server."""
+    form = b"Content-Type: application/x-www-form-urlencoded"
+    page = web(b"GET /status", basic(b"admin", SECRET))
+    login = web(b"POST /login", form, body=b"user=alice&password=" + SECRET)
+    head, body = login[:-20], login[-20:]  # the cut is in the middle of the password field
+    return [
+        *send(page, page, server=ROUTER),
+        *send(web(b"GET /"), head, body, at=5, sport=50001),
+        *send(b"USER alice\r\n", b"PASS " + SECRET + b"\r\n", at=9, port=21, sport=50002),
+        *send(b"USER anonymous\r\n", b"PASS me@example.com\r\n", at=12, port=21, sport=50003),
+    ]
+
+
 def hostile():
     """Tricks that hide something, or that make a reader see something false."""
     syn, fake = tcp(40000, 22, SYN), tcp(22, 40000, SYN)
@@ -313,5 +377,7 @@ if __name__ == "__main__":
     Path("scans.pcapng").write_bytes(pcapng(scans()))
     Path("spoofing.pcapng").write_bytes(pcapng(spoofing()))
     Path("tunnel.pcapng").write_bytes(pcapng(tunnel()))
+    Path("beacon.pcapng").write_bytes(pcapng(beacon()))
+    Path("passwords.pcapng").write_bytes(pcapng(passwords()))
     Path("hostile.pcapng").write_bytes(hostile())
-    print("wrote demo.pcapng, scans.pcapng, spoofing.pcapng, tunnel.pcapng and hostile.pcapng")
+    print("wrote demo, scans, spoofing, tunnel, beacon, passwords and hostile (.pcapng)")

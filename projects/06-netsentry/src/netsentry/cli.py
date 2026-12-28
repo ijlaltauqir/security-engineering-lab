@@ -15,11 +15,17 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from ipaddress import IPv4Address
+from itertools import chain
 from typing import BinaryIO
 
 from netsentry import __version__
 from netsentry.arp import TECHNIQUE as ARP_TECHNIQUE
 from netsentry.arp import ArpWatch, Lie, Spoofing
+from netsentry.beacons import TECHNIQUE as BEACON_TECHNIQUE
+from netsentry.beacons import Beacon, find_beacons, longest_interval
+from netsentry.beacons import Limits as BeaconLimits
+from netsentry.cleartext import TECHNIQUE as CLEARTEXT_TECHNIQUE
+from netsentry.cleartext import CleartextWatch, Service
 from netsentry.dns import show_name
 from netsentry.flows import Flow, Traffic, collect_flows
 from netsentry.packets import FLAGS, Skipped
@@ -43,8 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="netsentry",
         description="Find attacks in packet captures. It only reads files, never the network.",
         epilog="Exit codes: 0 the whole capture was understood and no attack was found, "
-        "1 attack found, 2 usage error, 3 a part of the capture could not be read or trusted. "
-        "3 wins over 1.",
+        "1 an attack or a password without encryption was found, 2 usage error, 3 a part of the "
+        "capture could not be read or trusted. 3 wins over 1.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -53,8 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, purpose in (
         (
             "detect",
-            "find port scans, ARP spoofing and DNS tunnels, and print every attack as one line "
-            "of JSON",
+            "find port scans, ARP spoofing, DNS tunnels, beacons and passwords without "
+            "encryption, and print each of them as one line of JSON",
         ),
         ("flows", "print every conversation as one line of JSON"),
     ):
@@ -99,40 +105,57 @@ def main(argv: Sequence[str] | None = None) -> int:
         gateways[address].add(mac)
     arp = ArpWatch(summary, gateways)
     dns = DnsWatch(summary)
+    cleartext = CleartextWatch(summary)
     try:
         with open_capture(args.capture) as stream:
             packets = arp.follow(read_packets(stream, summary))
-            flows = collect_flows(dns.follow(packets) if detect else packets, summary)
+            if detect:
+                packets = cleartext.follow(dns.follow(packets))
+            flows = collect_flows(packets, summary)
     except OSError as error:
         return fail(f"cannot read {args.capture!r}: {error.strerror}", EXIT_INCOMPLETE)
-    scans = find_scans(flows) if detect else []
-    spoofing = arp.find_spoofing() if detect else []
-    tunnels = dns.find_tunnels() if detect else []
+
+    alerts: dict[str, list[dict[str, object]]] = {}
+    if detect:
+        alerts = {
+            "port scans": list(map(scan_as_dict, find_scans(flows))),
+            "ARP spoofing": list(map(spoofing_as_dict, arp.find_spoofing())),
+            "DNS tunnels": list(map(tunnel_as_dict, dns.find_tunnels())),
+            "beacons": list(map(beacon_as_dict, find_beacons(flows))),
+            "cleartext passwords": list(map(service_as_dict, cleartext.find_services())),
+        }
     try:
-        if detect:
-            print_json(map(scan_as_dict, scans))
-            print_json(map(spoofing_as_dict, spoofing))
-            print_json(map(tunnel_as_dict, tunnels))
-        else:
-            print_json(map(flow_as_dict, flows))
+        print_json(chain(*alerts.values()) if detect else map(flow_as_dict, flows))
     except OSError as error:
         # Python writes what is left in its buffer when it exits. If the output is the
         # problem, that would fail again, so the rest goes to /dev/null.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return fail(f"cannot write the result: {error.strerror}", EXIT_INCOMPLETE)
     if detect:
-        print(
-            f"netsentry: port scans {len(scans):,}, ARP spoofing {len(spoofing):,}, "
-            f"DNS tunnels {len(tunnels):,}",
-            file=sys.stderr,
-        )
-        # "0 attacks" must not sound like "I looked, and there was nothing".
-        if not summary.arp:
-            print("netsentry: no ARP in this capture, so nobody can see spoofing", file=sys.stderr)
-        if not summary.dns:
-            print("netsentry: no DNS in this capture, so nobody can see tunnels", file=sys.stderr)
-    found = scans or spoofing or tunnels
+        counts = ", ".join(f"{name} {len(found):,}" for name, found in alerts.items())
+        print(f"netsentry: {counts}", file=sys.stderr)
+        explain_silence(summary, flows)
+    found = any(alerts.values())
     return report(summary, len(flows)) or (EXIT_ATTACK if found else EXIT_OK)
+
+
+def explain_silence(summary: Summary, flows: Sequence[Flow]) -> None:
+    """Say what this capture cannot show. "0" must not sound like "I looked, and it is fine"."""
+    if not summary.arp:
+        print("netsentry: no ARP in this capture, so nobody can see spoofing", file=sys.stderr)
+    if not summary.dns:
+        print("netsentry: no DNS in this capture, so nobody can see tunnels", file=sys.stderr)
+    if flows:
+        duration = max(flow.end for flow in flows) - min(flow.start for flow in flows)
+        slowest = longest_interval(duration)
+        if slowest < BeaconLimits.shortest:
+            print("netsentry: this capture is too short to see beacons", file=sys.stderr)
+        else:
+            print(
+                "netsentry: this capture is long enough for beacons that call every "
+                f"{BeaconLimits.shortest:.0f} to {slowest:,.0f} seconds",
+                file=sys.stderr,
+            )
 
 
 def open_capture(name: str) -> AbstractContextManager[BinaryIO]:
@@ -221,6 +244,38 @@ def tunnel_as_dict(tunnel: Tunnel) -> dict[str, object]:
     }
 
 
+def beacon_as_dict(beacon: Beacon) -> dict[str, object]:
+    client, server, port = beacon.line
+    return {
+        "alert": "beacon",
+        "technique": BEACON_TECHNIQUE,
+        "rules": ["regular"],
+        "source": str(client),
+        "server": str(server),
+        "port": port,
+        "first": beacon.calls[0].time.isoformat(),
+        "last": beacon.calls[-1].time.isoformat(),
+        "interval": round(beacon.interval, 1),
+        "connections": len(beacon.calls),
+        "answered": sum(call.answered for call in beacon.calls),
+    }
+
+
+def service_as_dict(service: Service) -> dict[str, object]:
+    return {
+        "alert": "cleartext_password",
+        "technique": CLEARTEXT_TECHNIQUE,
+        "rules": sorted(service.rules),
+        "sources": list(map(str, service.clients)),
+        "server": str(service.server),
+        "port": service.port,
+        "first": service.first.isoformat(),
+        "last": service.last.isoformat(),
+        "logins": service.logins,
+        "users": list(service.users),
+    }
+
+
 def flow_as_dict(flow: Flow) -> dict[str, object]:
     return {
         "protocol": flow.protocol,
@@ -260,7 +315,7 @@ def report(summary: Summary, flows: int) -> int:
         return fail(f"no packet could be read: {summary.stopped}", EXIT_INCOMPLETE)
     lines = ["the result is incomplete:"]
     lines += [f"  packet {number}: {reason}" for number, reason in summary.problems]
-    more = summary.bad + summary.unread_dns - len(summary.problems)
+    more = summary.bad + summary.unread - len(summary.problems)
     if more:
         lines.append(f"  and {more:,} more bad packets")
     if summary.stopped is not None:

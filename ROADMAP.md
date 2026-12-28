@@ -62,7 +62,7 @@ Teaches: TCP/IP in practice, protocol abuse, detection tuning.
 - [x] Detect SYN, FIN, NULL and Xmas scans, both vertical and horizontal.
 - [x] Detect ARP spoofing and rogue gateway changes.
 - [x] Detect DNS tunnelling from label length, entropy and query volume per domain.
-- [ ] Detect beaconing from regular connection timing, and cleartext credentials (redacted) in HTTP and FTP.
+- [x] Detect beaconing from regular connection timing, and cleartext credentials (redacted) in HTTP and FTP.
 - [ ] Alerts as JSON and HTML with a timeline, measured false-positive rate on benign synthetic traffic, README.
 
 ## 07 honeytrap (Hard)

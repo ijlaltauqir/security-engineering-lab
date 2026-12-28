@@ -12,7 +12,7 @@ and small enough to read in one sitting.
 | 03 | [loghunter](projects/03-loghunter) | Finds brute-force attacks in SSH logs, mapped to MITRE ATT&CK | Easy | Done |
 | 04 | [secretsniff](projects/04-secretsniff) | Finds leaked secrets in Git history and stops them before a commit | Medium | Done |
 | 05 | [vaultlite](projects/05-vaultlite) | Encrypted password vault with Argon2id and AES-GCM. Finds weak and repeated passwords | Medium | Done |
-| 06 | [netsentry](projects/06-netsentry) | Detects scans, ARP spoofing and DNS tunnelling in packet captures | Medium | In progress |
+| 06 | [netsentry](projects/06-netsentry) | Detects scans, ARP spoofing, DNS tunnels, beacons and cleartext passwords in packet captures | Medium | In progress |
 | 07 | honeytrap | SSH and HTTP honeypot with an attack dashboard | Hard | Planned |
 | 08 | peek | Static malware triage for PE and ELF files | Hard | Planned |
 | 09 | minisiem | Collects logs, runs Sigma rules and correlates alerts | Hard | Planned |

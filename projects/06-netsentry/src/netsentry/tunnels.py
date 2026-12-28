@@ -154,7 +154,7 @@ class DnsWatch:
         try:
             names = read_names(packet)
         except NotDns as reason:
-            self.summary.unread_dns += 1
+            self.summary.unread += 1
             if packet.is_cut:
                 self.summary.add_problem("a DNS message is cut, so a name can be hidden")
                 return

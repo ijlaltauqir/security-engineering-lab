@@ -19,10 +19,10 @@ class Summary:
     in_flows: int = 0
     arp: int = 0
     dns: int = 0  # packets with a message to a DNS server. They are in flows too
-    unread_dns: int = 0
+    unread: int = 0  # good packets, but nobody can read what the program said in them
     skipped: Counter[Skipped] = field(default_factory=Counter)
     bad: int = 0
-    # The first bad packets and unread DNS messages. A file can have millions of them.
+    # The first of the bad and unread ones. A file can have millions of them.
     problems: list[tuple[int, str]] = field(default_factory=list)
     stopped: str | None = None  # why the rest of the file was not read
 
@@ -32,10 +32,10 @@ class Summary:
         found_something = self.in_flows + self.arp > 0
         return found_something and not self.problems and self.stopped is None
 
-    def add_problem(self, reason: str) -> None:
-        """The newest packet could not be read. The caller counts it."""
+    def add_problem(self, reason: str, number: int | None = None) -> None:
+        """A packet could not be read, normally the newest one. The caller counts it."""
         if len(self.problems) < MAX_PROBLEMS_KEPT:
-            self.problems.append((self.packets, reason))
+            self.problems.append((self.packets if number is None else number, reason))
 
 
 def read_packets(stream: BinaryIO, summary: Summary) -> Iterator[Packet | ArpMessage]:

@@ -26,6 +26,7 @@ class Question(NamedTuple):
 
     time: datetime
     flags: int
+    sequence: int  # its first number. Every new connection begins with a random one
 
 
 @dataclass(slots=True)
@@ -47,7 +48,7 @@ class Traffic:
         self.flags |= packet.flags
         self.data += packet.data
         if packet.is_question and self.question is None:
-            self.question = Question(packet.time, packet.flags)
+            self.question = Question(packet.time, packet.flags, packet.sequence)
         if packet.is_answer and packet.flags & FLAGS["RST"]:
             self.refused = True
         elif packet.is_answer:
@@ -80,7 +81,7 @@ def collect_flows(
         key = packet.protocol, frozenset((sender, receiver))
         flow = newest.get(key)
         # abs, because the clock of the computer can be set back during the capture.
-        if flow is None or abs(packet.time - flow.end) > IDLE:
+        if flow is None or abs(packet.time - flow.end) > IDLE or _opens_again(packet, flow):
             if len(flows) == max_flows:
                 summary.stopped = f"there are more than {max_flows:,} flows"
                 break
@@ -92,6 +93,19 @@ def collect_flows(
         (flow.sent if from_source else flow.received).add(packet)
         summary.in_flows += 1
     return flows
+
+
+def _opens_again(packet: Packet, flow: Flow) -> bool:
+    """Is this a new connection, but with the same ports as the last one?
+
+    Without this, a program that always uses the same port would have only one long flow. If no
+    answer comes, a computer sends the same SYN again, and then the number is the same too.
+    """
+    if not (packet.is_question and packet.flags & FLAGS["SYN"]):
+        return False
+    from_source = (packet.source, packet.source_port) == (flow.source, flow.source_port)
+    before = (flow.sent if from_source else flow.received).question
+    return before is not None and before.sequence != packet.sequence
 
 
 def _begin_flow(packet: Packet) -> Flow:
