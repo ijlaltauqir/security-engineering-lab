@@ -73,10 +73,12 @@ async def ssh(connection: Connection) -> None:
         # Now asyncssh ends too, and gives us the last line. It must be in the log before the
         # event "disconnect".
         await asyncio.wait([server, from_client])
+        # Still in "finally", because the client can be gone, and then we do not come further.
+        # An error that nobody looks at is not in our log. asyncio prints it, and that is all.
+        for error in (visitor.failure, server.exception()):
+            if error and not isinstance(error, CLIENT_ERRORS):
+                raise error
 
-    for error in (visitor.failure, server.exception()):
-        if error and not isinstance(error, CLIENT_ERRORS):
-            raise error
     if not from_client.cancelled():
         from_client.result()  # raises Ended if the client left, or was too slow
 

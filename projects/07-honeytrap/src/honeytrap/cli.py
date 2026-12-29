@@ -1,4 +1,7 @@
-"""Command line interface. Events go to the log file, messages to standard error."""
+"""Command line interface. Events go to the log file, messages to standard error.
+
+Only "sessions" uses standard output. It has a table there, and nothing that a client wrote.
+"""
 
 from __future__ import annotations
 
@@ -7,13 +10,17 @@ import asyncio
 import os
 import resource
 import signal
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import closing
+from datetime import datetime
 from ipaddress import IPv4Address, ip_address
 from pathlib import Path
 
 from honeytrap import __version__
 from honeytrap.connection import Limits
+from honeytrap.database import WrongFile, open_database, store
 from honeytrap.eventlog import EventLog, LogFailed
 from honeytrap.httptrap import http
 from honeytrap.server import Honeypot, Listener, Trap, listen
@@ -21,6 +28,7 @@ from honeytrap.silent import silent
 from honeytrap.sshtrap import ssh
 
 EXIT_OK = 0
+EXIT_UNREADABLE = 1
 EXIT_USAGE = 2
 EXIT_FAILED = 3
 
@@ -35,13 +43,26 @@ TRAPS: dict[str, tuple[Trap, str]] = {
     "tcp": (silent, "a port that never answers"),
 }
 
+TITLES = (
+    "SESSION",
+    "STARTED (UTC)",
+    "SECONDS",
+    "CONNECTIONS",
+    "LOGINS",
+    "COMMANDS",
+    "CLIENT",
+    "TRAPS",
+    "TOOLS",
+)
+TABLE = "{:16}  {:19}  {:>7}  {:>11}  {:>6}  {:>8}  {:24}  {:15}  {}"
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="honeytrap",
         description="A server that nobody should use. It records who connects, and what they send.",
-        epilog="Exit codes: 0 stopped with Ctrl+C or SIGTERM, 2 usage error, 3 could not start, "
-        "or stopped because an event could not be written.",
+        epilog="Exit codes: 0 everything is fine, 1 stored, but some lines are no events, 2 usage "
+        "error, 3 it did not work, or it stopped because an event could not be written.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -94,6 +115,26 @@ def build_parser() -> argparse.ArgumentParser:
         run.add_argument(
             option, type=whole_number(low, high), default=default, metavar="N", help=purpose
         )
+
+    to_store = commands.add_parser(
+        "store",
+        help="copy the events into a database",
+        description="Add all events that are new in a log to a SQLite database. This also works "
+        "while the honeypot is running, and as often as you want.",
+        allow_abbrev=False,
+    )
+    to_store.add_argument("logs", type=Path, nargs="+", metavar="LOG", help="a file of run --log")
+    to_show = commands.add_parser(
+        "sessions",
+        help="show who was here",
+        description="Show the sessions in a database. A session is everything that one client "
+        "does, until it is quiet for half an hour.",
+        allow_abbrev=False,
+    )
+    for command in (to_store, to_show):
+        command.add_argument(
+            "--db", type=Path, required=True, metavar="FILE", help="the SQLite database"
+        )
     return parser
 
 
@@ -110,6 +151,72 @@ def whole_number(low: int, high: int) -> Callable[[str], int]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "run":
+        return run(parser, args)
+    try:
+        with closing(open_database(args.db, create=args.command == "store")) as db:
+            return store_logs(db, args.logs) if args.command == "store" else show_sessions(db)
+    except (sqlite3.Error, WrongFile) as error:
+        say(f"cannot use the database {str(args.db)!r}: {error}")
+    except OSError as error:
+        say(f"cannot use the database {str(args.db)!r}: {error.strerror}")
+    return EXIT_FAILED
+
+
+def store_logs(db: sqlite3.Connection, logs: Sequence[Path]) -> int:
+    code = EXIT_OK
+    for log in logs:
+        try:
+            stored = store(db, log)
+        except (OSError, WrongFile) as error:
+            say(f"cannot store the log {str(log)!r}: {error}")
+            return EXIT_FAILED
+        say(f"{str(log)!r}: {stored.events} new events")
+        if stored.unreadable:
+            say(
+                f"{str(log)!r}: lines that are no events: {stored.unreadable}. The first one "
+                f"begins at byte {stored.first_unreadable}"
+            )
+            code = EXIT_UNREADABLE
+    return code
+
+
+def show_sessions(db: sqlite3.Connection) -> int:
+    rows = db.execute(
+        "SELECT id, started, ended, connections, logins, commands, client, traps, tools "
+        "FROM sessions ORDER BY started, id"
+    )
+    try:
+        print(TABLE.format(*TITLES))
+        for session, started, ended, connections, logins, commands, client, traps, tools in rows:
+            start, end = datetime.fromisoformat(started), datetime.fromisoformat(ended)
+            print(
+                TABLE.format(
+                    session,
+                    f"{start:%Y-%m-%d %H:%M:%S}",
+                    round((end - start).total_seconds()),
+                    connections,
+                    logins,
+                    commands,
+                    client,
+                    in_order(traps),
+                    in_order(tools),
+                )
+            )
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # "honeytrap sessions | head" has seen enough. Without this, Python tries to write the
+        # rest when it ends, and complains.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return EXIT_OK
+
+
+def in_order(words: str | None) -> str:
+    """SQLite gives the words of a list in any order, and NULL if there are none."""
+    return ",".join(sorted(words.split(","))) if words else "-"
+
+
+def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     wanted = [(trap, port) for name, (trap, _) in TRAPS.items() for port in getattr(args, name, [])]
     if not wanted:
         options = " or ".join(f"--{name}" for name in TRAPS)

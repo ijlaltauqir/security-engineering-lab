@@ -3,6 +3,58 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-29: 07 honeytrap, a database that knows who was here
+
+**Built:** two new commands. `honeytrap store events.jsonl --db honeytrap.sqlite3` copies the log into a SQLite
+database, and `honeytrap sessions` shows one line for each visitor: when, how long, how many logins and
+commands, and which tool, for example `nmap` or `hydra`. There are 543 tests now, before there were 407.
+
+**Main idea:** the log is the original, and the database is only a copy that can answer questions. So the
+honeypot itself knows nothing about the database. It is the part that is attacked, and it still only adds lines to
+one file. If I make a mistake in the database, I delete it and make it again.
+
+**How `store` knows what is new:** it saves how many bytes it has read, like a bookmark. The bookmark and the events
+are in the same *transaction*. This means that SQLite saves both or nothing. If they were separate, a crash
+between them would lose events or store them twice. I killed the program with `kill -9` at 45 random moments while the
+log was growing. At the end, all 195,838 events were there, each one once.
+
+**Sessions:** one `nmap` with scripts made 2,210 connections. This is one visitor, and not 2,210. So a session is
+everything that one address does, until it is quiet for 30 minutes. The rule is in `sessions.py`, one short
+function without any SQL. The hard part: a new event can change an old answer. If a connection was open the whole time, two
+sessions are in truth one. So the sessions of a client are always calculated again from the beginning.
+
+**Security point:** a tag is only what the visitor says. I ran 21 programs against the honeypot to see
+their names, and some of them lie. `ncrack` says that it is `OpenSSH_7.1`. `dirb` says that it is Internet Explorer 6.
+So a tag helps to sort, but it proves nothing. I took no name from the internet, only what I saw in my own log.
+
+**Three things that I found with real programs:**
+
+- The SSH trap from the last entry had a mistake. If a client was gone before the first answer, the error of asyncssh was not
+  in the log, and Python wrote it to the terminal. `nmap` did this while I tested the database. In 114 of 400
+  tries it happened, and now in none. The repair was to move three lines into the `finally`.
+- Python reads `NaN` in JSON, but SQLite does not. One line with it, and every later question about all lines
+  would end with an error. Now the table itself refuses such a line, with a `CHECK`.
+- The program `sqlite3` shows a password only until the first zero byte. `abc\u0000hidden` looks like `abc`. So
+  the README says how to look at it safely.
+
+A log of 1,000 MB needs 128 seconds and 48 MB of memory. At last, I broke the new code in 384 small ways, and
+the tests notice 345. The others are texts of messages, an index that only makes it faster, and so on.
+
+**What does not work:** while a big log is stored for the first time, `sessions` says `database is locked`. And if somebody
+removes the first line of a log, `store` thinks that it is a new one, and stores everything again.
+
+**Can you explain it?**
+1. Why is the bookmark in the same transaction as the events? What goes wrong if it is saved a moment before them, and
+   what if it is saved a moment after?
+2. Two equal lines in the log are two events. So why can `store` not simply skip a line that it has seen before?
+3. A visitor has the tag `openssh`, and 40 logins in 3 seconds. What do you think, and which columns helped you?
+
+**Try it yourself:** run `honeytrap run --log events.jsonl --http 8080`. In a second terminal, run
+`curl http://127.0.0.1:8080/.env`, and the same with `--interface 127.0.0.2`. Then
+`honeytrap store events.jsonl --db honeytrap.sqlite3`, two times. Why is it 0 the second time? Look at
+`honeytrap sessions --db honeytrap.sqlite3`. At last, in the function `store` in `database.py`, write `BEGIN` and not
+`BEGIN IMMEDIATE`, and run `pytest tests/test_database.py`. Only one test fails. What did the two programs do there?
+
 ## 2026-12-29: 07 honeytrap, a false SSH server
 
 **Built:** `honeytrap run --ssh 2222` opens an SSH server that is not real. `root` with the password `123456` can log

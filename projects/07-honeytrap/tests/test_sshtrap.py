@@ -1,8 +1,10 @@
 import asyncio
 import contextlib
+import gc
 import logging
 import os
 import socket
+import struct
 import time
 
 import asyncssh
@@ -694,6 +696,21 @@ def test_nothing_is_left_after_many_clients(log, caplog):
         eventually(lambda: open_files() <= before, "all files are closed")
     assert live.honeypot.totals.trap_errors == 0
     assert caplog.records == []  # asyncio writes here if nobody looked at an error
+
+
+def test_a_client_that_is_gone_before_the_first_answer(log, caplog):
+    # Port scanners do this. Our own sending fails then, and at the same time asyncssh has an
+    # error too. Nobody asked for the second one, so asyncio printed it to standard error.
+    with Live(log, Limits(per_minute=1000, per_address=100), trap=ssh) as live:
+        for _ in range(50):
+            client = live.connect()
+            # The system sends a reset, and does not say goodbye.
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            client.close()
+        live.wait_for("disconnect", 50)
+        assert {event["reason"] for event in live.events("disconnect")} <= {"lost", "client"}
+    gc.collect()
+    assert caplog.records == []
 
 
 def test_one_slow_client_does_not_stop_the_others(live):

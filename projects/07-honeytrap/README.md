@@ -4,8 +4,9 @@ A honeypot: a server that nobody should use. It has no real service and no real 
 who connects to it is worth a look. honeytrap records who came, and what they sent.
 
 **In progress.** There are three traps: `http`, a false web server, `ssh`, a false SSH server, and `silent`,
-an open port that never answers. A database for the events is the next step in the
-[roadmap](../../ROADMAP.md). All traps use the same core: the limits and the event log on this page.
+an open port that never answers. All traps use the same core: the limits and the event log on this page. A
+second command puts the log into a database, and shows who was here. A web page for this is the next step in the
+[roadmap](../../ROADMAP.md).
 
 ```console
 $ honeytrap run --log events.jsonl --http 8080 --ssh 2222 --tcp 2323
@@ -155,6 +156,85 @@ telephony, all asked on the same port within minutes. No honest program does thi
 **Read the log with `jq -a`.** Without `-a`, `jq` prints the byte `9b` as it is, and in some
 terminals this begins a command. `jq -r` even prints the escape character.
 
+## Who was here?
+
+The log has one line for each thing that happened. This is good for evidence, but one `nmap` with
+scripts makes 8,840 of them. So two more commands put the log into a SQLite database, and show one line for each **session**:
+
+```console
+$ honeytrap store events.jsonl --db honeytrap.sqlite3
+honeytrap: 'events.jsonl': 175 new events
+$ honeytrap sessions --db honeytrap.sqlite3
+SESSION           STARTED (UTC)        SECONDS  CONNECTIONS  LOGINS  COMMANDS  CLIENT                    TRAPS            TOOLS
+3d430f195099c197  2026-12-29 02:05:18        0            6       5         0  192.0.2.12                ssh              libssh
+016318fecc698b8d  2026-12-29 02:05:19        0            1       0         0  192.0.2.13                http             curl
+4b7634f93bf1b165  2026-12-29 02:05:19        0            2       2         1  192.0.2.14                ssh              openssh
+f12511e600b5162f  2026-12-29 02:05:19        2            1       0         0  192.0.2.15                silent           -
+14038803e8cfb60c  2026-12-29 02:05:31      162           43       0         0  192.0.2.11                http,silent,ssh  nmap
+```
+
+These were five computers in a small network that exists only inside my computer. The first one was `hydra`, the last
+one `nmap -sV`.
+
+**A session is everything that one client does, until it is quiet for 30 minutes.** The name of a session is the `id`
+of its first connection. With IPv6, a client is a whole network (/64), as for the limits.
+
+`store` reads only what is new. So you can use it again and again, also while the honeypot is running. A log that was
+moved or copied is still the same log. **The log is the original**: `store` never changes it, and the database can
+be deleted and made again.
+
+The table `events` has each line of the log as it was, so SQL can ask everything. Which passwords were tried most?
+
+```console
+$ sqlite3 honeytrap.sqlite3 "SELECT line ->> 'password' AS password, count(*) AS n
+    FROM events WHERE event = 'login' GROUP BY 1 ORDER BY n DESC, 1"
+123456|2
+admin|1
+d3a6b1bd...|1
+letmein|1
+qwerty|1
+root|1
+```
+
+The third one (I made it shorter here) is the false password from `/.env`. Who had it, and who used it?
+
+```console
+$ sqlite3 honeytrap.sqlite3 "SELECT DISTINCT given.line ->> 'source', used.line ->> 'source'
+    FROM events AS given JOIN events AS used ON used.line ->> 'password' = given.line ->> 'bait'"
+192.0.2.13|192.0.2.14
+```
+
+**Be careful with `->>`.** It gives the text as the attacker wrote it, so there can be codes for the terminal in it.
+And `sqlite3` shows only the part before a zero byte: the password `abc\u0000hidden` looks like `abc`. `SELECT line` has
+neither problem, because the line is still JSON.
+
+### The tools
+
+A tool is found by what it says about itself: the first line of an SSH client, or the `User-Agent` of HTTP. I ran
+each of these programs against the honeypot, and took the words from the log:
+
+| Tag | What I ran | What it said |
+|---|---|---|
+| `nmap` | `nmap` 7.94 with `-sV` and scripts | `Nmap Scripting Engine`, `Nmap-SSH2-Hostkey`. `-sV` does not say its name, but it asks for `/nice%20ports%2C/Tri%6Eity.txt%2ebak` |
+| `hydra` | `hydra` 9.5, HTTP | `Mozilla/5.0 (Hydra)` |
+| `libssh` | `hydra` 9.5, SSH | `SSH-2.0-libssh_0.10.6` |
+| `libssh2` | The script `ssh-brute` of `nmap`, and Python | `SSH-2.0-libssh2_1.11.0` |
+| `medusa` | `medusa` 2.2, SSH | `SSH-2.0-MEDUSA_1.0` |
+| `nikto` | `nikto` 2.1.5 | `Mozilla/5.00 (Nikto/2.1.5)` |
+| `sqlmap` | `sqlmap` 1.10.12 | `sqlmap/1.10.12#pip` |
+| `gobuster` | `gobuster` 3.6 | `gobuster/3.6` |
+| `ffuf` | `ffuf` 2.1.0 | `Fuzz Faster U Fool v2.1.0-dev` |
+| `curl`, `wget` | `curl` 8.5, `wget` 1.21 | `curl/8.5.0`, `Wget/1.21.4` |
+| `python` | `requests`, `urllib`, `httpx`, `aiohttp` | `python-requests/2.34.2` and so on |
+| `go` | A small program, HTTP and SSH | `Go-http-client/1.1`, `SSH-2.0-Go` |
+| `paramiko` | `paramiko` 5.1.0 | `SSH-2.0-paramiko_5.1.0` |
+| `putty` | `plink` 0.81 | `SSH-2.0-PuTTY_Release_0.81` |
+| `openssh` | `ssh` 9.6 | `SSH-2.0-OpenSSH_9.6p1` |
+
+**A tag is a claim, and not a proof.** Some programs lie. `ncrack` says that it is `OpenSSH_7.1`, so it gets
+the wrong tag. `dirb` and the HTTP part of `medusa` say that they are an old Internet Explorer, and get none. `masscan` only
+opened the ports and said nothing. If you see `openssh` with 20 logins in a second, do not believe it.
+
 ## Install and run
 
 Needs Python 3.11 or newer. I tested it on Linux. It should run on macOS too, but not on Windows.
@@ -168,11 +248,15 @@ pip install -e ".[dev]"
 honeytrap run --log events.jsonl --http 8080 --ssh 2222     # stop it with Ctrl+C
 curl http://127.0.0.1:8080/.env                             # in a second terminal
 ssh -p 2222 root@127.0.0.1                                  # the password is 123456
+honeytrap store events.jsonl --db honeytrap.sqlite3
+honeytrap sessions --db honeytrap.sqlite3
 ```
 
 Only your own computer can reach it. To open it for others, use `--host` with an address of this
 computer. **Do this only in a network where you are allowed to**, and only on a computer that has
 nothing else on it. A container for this is a later step in the roadmap.
+
+The options of `honeytrap run`:
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -191,9 +275,10 @@ nothing else on it. A container for this is a later step in the roadmap.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Stopped with Ctrl+C or SIGTERM |
+| 0 | Everything is fine. For `run`: stopped with Ctrl+C or SIGTERM |
+| 1 | `store`: some lines are no events. All others are stored |
 | 2 | Usage error |
-| 3 | It could not start, or it stopped because an event could not be written |
+| 3 | It did not work. For `run`: it could not start, or it stopped because an event could not be written |
 
 ## The event log
 
@@ -265,6 +350,12 @@ In `data` and `request`, each character is one byte (latin-1), so nothing is los
 7. **Record** (`eventlog.py`). One event is one line of JSON, and it is written at once.
 8. **Stop.** All tasks are in one `TaskGroup`. If the log fails, the task that notices it raises
    `LogFailed`, and the group cancels all others.
+9. **Store** (`database.py`). This is another program run, and it only reads the log. It looks up how far it was the
+   last time, checks each new line in `parse_line`, and saves it. At the end, it finds the sessions of all
+   clients that did something new. `tools.py` and `sessions.py` have the rules, and know nothing about SQL.
+
+The table `logs` has the position in each log, and it is changed **in the same transaction** as the events. So a
+crash cannot come between them: either both are there, or none. The name of a log is the SHA-256 of its first line.
 
 ### Limits for SSH
 
@@ -300,6 +391,18 @@ The limits are here because the client is an enemy. I tried these attacks on the
 | 24,000 damaged SSH connections: changed bytes in the beginning, or false packets after the login | No error in the trap, no file and no connection left open |
 | 15,000 keys in one packet | The others wait 8 ms. At first, it was **8.6 seconds** |
 
+And these are for `store` and `sessions`:
+
+| Attack or accident | Result |
+|---|---|
+| `kill -9` at 45 random moments, while the log grows | At the end, all 195,838 events are there, each one once, in the right order |
+| 4 programs store the same log at the same time | One of them stores it. The others wait, and find nothing new |
+| A log of 1,000 MB, 4.8 million events from 20,000 addresses | 128 seconds and 48 MB of memory. The database has 1,900 MB. `sessions` needs 6 seconds |
+| One address with 612,000 connections, then one more | 2 seconds for the new one |
+| `'); DROP TABLE events; --` as a password | It is only a password |
+| Half an event, zeros after a power cut, 1,000,000 brackets, a time that does not exist, and 23 more | Each one is counted, and all others are stored |
+| A log that was cut or changed, `/etc/passwd` as a log, the database of another program, the two names the wrong way around | Refused, and nothing is changed |
+
 The flood showed that my first version was too weak. It limited only how many connections are open at
 the same time. 4 clients with short connections wrote **250 MB of log in each second**, because an unusual
 byte needs 6 characters in JSON (`\u0000`). The log was full after 4 seconds, and then the honeypot
@@ -314,6 +417,10 @@ The third mistake was in the terminal of the SSH trap. It sent each key back in 
 has to be encrypted. So one client with one packet could stop the whole honeypot for 8.6 seconds, and
 again, and again. Now everything that comes together is answered together. A test that failed only on a busy computer
 showed me this.
+
+The fourth one was in the SSH trap too. If a client was gone before the first answer, nobody looked at the error of
+asyncssh. In 114 of 400 such connections, Python wrote it to standard error, and the log had nothing. I
+saw this only because `nmap` did it while I tested the database.
 
 ## Security decisions
 
@@ -343,7 +450,13 @@ showed me this.
 | An error in a trap ends one client, not the program | Whoever finds a bug must not get an off switch |
 | `error` has the type and the place, not the message | The message can quote the attacker |
 | No free file descriptors is a pause of a second, not the end | The same reason. And the program checks at the start if the system allows enough |
-| The log has mode 0600 | Real people try real passwords on the wrong server |
+| The log and the database have mode 0600 | Real people try real passwords on the wrong server |
+| The honeypot does not write into the database itself | It is the part that is attacked. It only adds lines to one file, and a slow database cannot stop it |
+| `store` keeps the whole line, and only finds things with the other columns | Evidence must not be changed. And if a rule is wrong, the database can be made again |
+| It takes only lines that SQLite can read too | Python accepts `NaN` in JSON, and SQLite does not. One such line would break every later question |
+| A line without its newline has to wait | The honeypot is perhaps still writing it |
+| `sessions` shows nothing that a client wrote | All columns are checked: numbers, an address, and words from our own code |
+| It looks for its own number in the file (`application_id`) | Or it would write its tables into the database of another program |
 | It warns if it runs as root | Then a bug in it would give the whole computer |
 
 ## Limits
@@ -378,6 +491,17 @@ showed me this.
 - The source is the last computer on the way. It can be a proxy, or a victim itself. It is not a proof
   of who did it.
 - IP addresses are personal data in many countries. The legal notes are a later step.
+- **The tools are only what a client says.** See "The tools". A program that is not in the table has no tag, and each one can
+  change its name.
+- An open connection has no tag yet, because the event `data` comes at its end.
+- Two people behind one address are one session, and one person with two addresses is two. The false password can
+  show the second case.
+- `store` says only once that a line is no event. The next time, it begins after it.
+- The first line is the name of a log. If somebody removes it, this is a new log, and all events are stored a second time.
+- `store` only checks that there is still the end of a line where it stopped the last time. A small change in an old
+  line can stay unnoticed. For this, [filewatch](../02-filewatch) has a signature.
+- While a big log is stored for the first time, `sessions` waits 5 seconds, and then says `database is locked`.
+- Nothing in the database is ever deleted. Its size is about twice the size of the log.
 - After a `kill -9` or a power cut, what the open clients have sent is lost. Their `connect` is there.
 - The log is written by the same task that serves the clients. If the disk is slow, everybody waits.
 - For a new log, stop the program, move the file and start again. If you only rename the file, it
@@ -396,5 +520,6 @@ computer. On Linux, all of 127.0.0.0/8 is the same computer, so one test can be 
 addresses. On macOS, these tests need more addresses on `lo0`.
 
 I also broke the code in small ways, to see if a test notices. In the core, 205 of 222 are noticed,
-in the HTTP trap 349 of 360, and in the SSH trap 274 of 295. The others are things such as a file that is not closed just before the
-program ends, or a key of 33 bytes and not 32. No limit is among them.
+in the HTTP trap 349 of 360, in the SSH trap 274 of 295, and for the database 345 of 384. The others are things
+such as a file that is not closed just before the program ends, a key of 33 bytes and not 32, or the text of a
+message. No limit is among them, and no check of a line.
