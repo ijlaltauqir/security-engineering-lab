@@ -1,0 +1,51 @@
+# docker compose up --build --detach
+#
+# Two containers with one network. "firewall" has the network and the right to change its rules.
+# "honeytrap" only uses it. So who breaks into the honeypot cannot switch the firewall off.
+name: honeytrap
+
+services:
+  firewall:
+    build:
+      context: .
+      target: firewall
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    pids_limit: 16
+    restart: unless-stopped
+    # Only this computer, if you do not say more. See "On a server" in the README.
+    ports:
+      - "${HONEYTRAP_ADDRESS:-127.0.0.1}:${HONEYTRAP_HTTP:-8080}:8080"
+      - "${HONEYTRAP_ADDRESS:-127.0.0.1}:${HONEYTRAP_SSH:-2222}:2222"
+    healthcheck:
+      test: ["CMD", "nft", "list", "chain", "inet", "honeytrap", "output"]
+      start_period: 30s
+      start_interval: 1s
+
+  honeytrap:
+    build:
+      context: .
+      target: honeytrap
+    network_mode: "service:firewall"
+    depends_on:
+      firewall:
+        condition: service_healthy
+        restart: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Without this, everybody can write in /dev/shm, also if the filesystem is read-only.
+    ipc: none
+    mem_limit: 256m
+    pids_limit: 32
+    cpus: 1
+    restart: unless-stopped
+    volumes:
+      - log:/log
+
+volumes:
+  log:

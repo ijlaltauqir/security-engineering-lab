@@ -1,0 +1,11 @@
+# The network of the honeypot has only one direction. compose.yaml loads this file.
+table inet honeytrap {
+	chain output {
+		type filter hook output priority filter; policy drop;
+
+		# Only answers. A connection that begins here never gets "established", because its first
+		# packet is dropped. This is for all addresses: the internet, this computer, its other
+		# containers, and also for questions about names.
+		ct state established accept
+	}
+}

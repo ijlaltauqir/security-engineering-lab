@@ -1,0 +1,5 @@
+# Only what the image needs. So a log or a database in this folder never gets into it.
+*
+!requirements.txt
+!firewall.nft
+!src/honeytrap/*.py

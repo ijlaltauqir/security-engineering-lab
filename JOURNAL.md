@@ -3,6 +3,56 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-29: 07 honeytrap, a closed container
+
+**Built:** `docker compose up --build --detach` starts the honeypot in a container with walls around it. It is not root, it has no
+special rights, it can only write its log, and it cannot connect to anybody. There is a new option `run --contained`: the honeypot
+looks for these walls itself, and does not start if one is missing. The README has a guide for a server and legal notes. With
+this, project 07 is done. There are 755 tests now, before there were 700. 13 of them need Docker, and CI runs them.
+
+**Main idea:** until now, the question was "is there a mistake in my program?". Now it is "somebody found one. What can he do?".
+So I was the intruder. `tests/intruder.py` runs inside the honeypot, with its rights, and tries everything: connect, `ping`, ask for
+a name, save a file, start 50 programs. Only one thing works: to write into `/log`. If an attack does not work, the reason can also be a mistake in
+my attack. So the same file runs in a container without walls too, and there everything must work.
+
+**The hard part:** Docker has no option for "clients can come in, but nothing can go out". So there are two containers
+that share one network. The first one, `firewall`, loads one rule: only answers may leave. The second one is the honeypot. It uses
+this network, but it has no right to change the rule. If both were in one container, the intruder could switch the firewall off.
+
+**Security point:** the walls are not in the image, they are in `compose.yaml`. If somebody starts the image without this file, everything
+works, and nobody sees that the walls are missing. This is why the honeypot looks for itself. And this helped in a case that I did not
+think of first: after a restart of Docker, nobody waits for the firewall. I made it 6 seconds late. The honeypot refused to start 6
+times, and then the rules were there.
+
+**Mistakes, found by trying it:**
+
+- "Read-only" was not read-only. Everybody could still write in `/dev/shm`. The line `ipc: none` takes it away.
+- `docker compose restart` ended with an error, because the honeypot started before the network was there. And with `docker restart`
+  for the firewall alone, the honeypot was running, but nobody could reach it. The line `restart: true` repairs the first one. The
+  second one is in the Limits.
+- The intruder is the same user as the honeypot, so he can delete the log. This is still true. But on a server, `chattr +a` makes a
+  file that only gets longer. I tried it: delete, cut, rename and overwrite are all refused, and the honeypot goes on.
+- My firewall rule had a second condition, `ct direction reply`. I took it away, and no test noticed. It was not a missing test, it
+  was not necessary: if the first packet never leaves, no connection of our own is ever "established".
+- One of my tests waited 10 minutes for a container that never ends. Now it waits one minute.
+
+A flood of 445,156 connections in 15 seconds: 120 accepted, all others counted, and 26 MB of memory. At last, I broke the new code and
+the new files in 50 small ways, and the tests notice 48. The others are the limit for memory, and a line that only makes the end faster.
+
+**What does not work:** I could not get the official Python image here, because Docker Hub was blocked. So I tested with an image that I
+made myself, from Ubuntu and the same Python version. The CI job `containers` builds with the real one, but only after the push.
+And a container is not a virtual machine: a bug in Linux itself is a way through all walls.
+
+**Can you explain it?**
+1. Why is the firewall in its own container? What could an intruder do if the honeypot had the right `NET_ADMIN`?
+2. The rule has only the word `established`. Why can a client still connect to us, but we not to him?
+3. "Too many open files" is an error, and the packet did not leave. So why does the check say "it can send"?
+
+**Try it yourself:** run `docker compose up --build --detach` in `projects/07-honeytrap`, and then `curl http://127.0.0.1:8080/.env`. Now be the
+intruder: `docker compose exec honeytrap python -c "import socket; socket.create_connection(('192.0.2.1', 80), 5)"`. Then try
+`docker compose exec honeytrap touch /app/x`. Look at `docker run --rm honeytrap-honeytrap`: which five doors are open? At last, write
+`policy accept` and not `policy drop` in `firewall.nft`, and run `docker compose up --build`. What does the honeypot say, and why again and again?
+
 ## 2026-12-29: 07 honeytrap, a dashboard for the browser
 
 **Built:** `honeytrap dashboard --db honeytrap.sqlite3` shows the database as web pages. The first page has the

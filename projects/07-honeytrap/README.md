@@ -3,10 +3,11 @@
 A honeypot: a server that nobody should use. It has no real service and no real data, so everybody
 who connects to it is worth a look. honeytrap records who came, and what they sent.
 
-**In progress.** There are three traps: `http`, a false web server, `ssh`, a false SSH server, and `silent`,
+There are three traps: `http`, a false web server, `ssh`, a false SSH server, and `silent`,
 an open port that never answers. All traps use the same core: the limits and the event log on this page. Other
-commands put the log into a database, and show who was here, in the terminal or [in a browser](#the-dashboard). A
-container is the last step in the [roadmap](../../ROADMAP.md).
+commands put the log into a database, and show who was here, in the terminal or [in a browser](#the-dashboard).
+
+If you want to open it for others, use [the container](#in-a-container), and read the [legal notes](#legal-notes) first.
 
 ```console
 $ honeytrap run --log events.jsonl --http 8080 --ssh 2222 --tcp 2323
@@ -282,6 +283,115 @@ the browser does not save the page on the disk.
 There is no option for another address. If the honeypot is on a server, use a tunnel from your own computer, and then open
 the same address there: `ssh -L 8000:127.0.0.1:8000 you@server`.
 
+## In a container
+
+A honeypot invites attackers. So the question is not only "is there a bug in it?", but also "what can somebody do who
+found one?". In this container, the answer is: write into the log, and nothing else. I tested it with Docker 29 and
+Compose 5.8 on Linux. It needs Docker 25 or newer.
+
+```console
+$ docker compose up --build --detach
+$ docker compose ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
+SERVICE     STATUS                   PORTS
+firewall    Up 3 seconds (healthy)   127.0.0.1:2222->2222/tcp, 127.0.0.1:8080->8080/tcp
+honeytrap   Up 2 seconds
+$ curl -s http://127.0.0.1:8080/.env | head -1
+APP_ENV=production
+```
+
+| Wall | In `compose.yaml` or `Dockerfile` | Without it |
+|---|---|---|
+| Not root | `USER 10001:10001` | A way out of the container would begin as root of the whole computer |
+| No capabilities | `cap_drop: [ALL]` | Docker leaves 14 special rights of root, for example to change the owner of a file |
+| No new rights | `no-new-privileges` | A program such as `su` runs as root, whoever starts it |
+| Read-only | `read_only: true`, `ipc: none` | The intruder could change the honeypot, or save tools |
+| No way out | `firewall.nft` | The honeypot would attack others, with our address |
+| Limits | `mem_limit`, `pids_limit`, `cpus` | The other programs of this computer would get slow |
+
+**Docker has no option for "in, but not out".** With `internal: true`, a network has no way out, but also nobody
+from the outside can get in. So there are two containers with **one network**. `firewall` loads one rule: only answers may leave.
+`honeytrap` uses the same network, but it has no right to change the rule. This also stops questions about names.
+Without that, somebody could hide data in them (this is the DNS tunnel that [netsentry](../06-netsentry) finds).
+
+**The walls are not in the image.** They are in `compose.yaml`, and somebody could start the image without it.
+Everything would work, and nobody would notice. So the honeypot looks for itself (`--contained`), before it opens a port:
+
+```console
+$ docker run --rm honeytrap-honeytrap
+honeytrap: this container is not closed: it has capabilities, or can get them
+honeytrap: this container is not closed: a program in it can get more rights than it has (no-new-privileges)
+honeytrap: this container is not closed: its filesystem is not read-only
+honeytrap: this container is not closed: it can send to 192.0.2.1
+honeytrap: this container is not closed: it can send to 127.0.0.11
+honeytrap: not started. The README shows how to start it with compose.yaml
+```
+
+For the last two, it tries to send one empty UDP packet. 192.0.2.1 is an address for documentation, and 127.0.0.11 is
+the container itself, where Docker answers questions about names. If there is a firewall, the system says "not permitted", and nothing leaves.
+
+**The log** is in the volume `honeytrap_log`. Copy it to your own computer, and use the other commands there:
+
+```bash
+docker compose cp honeytrap:/log/events.jsonl .
+honeytrap store events.jsonl --db honeytrap.sqlite3
+docker compose down                # stop it. With --volumes, the log is deleted too
+```
+
+Clients from this computer have the address of Docker in the log, such as 172.18.0.1. All others have their real one.
+
+### On a server
+
+1. **Take a computer that has nothing else on it**, and that cannot reach anything of yours. A container is not a
+   virtual machine: it uses the same Linux kernel. A bug in the kernel is a way out through all these walls.
+2. **Close the way out a second time**, in the firewall of your provider. Then one mistake here is not enough.
+3. **First move your own SSH** to another port, with keys only. Try it in a second window, before you close the first one.
+4. Write the address and the ports into a file `.env` in this folder. It is in `.gitignore`. Without it, only this
+   computer can connect. Then `docker compose up --build --detach`:
+
+   ```bash
+   HONEYTRAP_ADDRESS=203.0.113.5
+   HONEYTRAP_HTTP=80
+   HONEYTRAP_SSH=22
+   ```
+
+5. **`ufw` does not protect these ports.** Docker [has its own rules](https://docs.docker.com/engine/network/packet-filtering-firewalls/),
+   and they come first. What is published is open.
+6. **Protect the evidence.** The intruder is the same user as the honeypot, so he could delete the log. With
+   this flag, Linux only allows to add something, and only root of the server can take it away (`chattr -a`):
+
+   ```console
+   $ sudo chattr +a "$(docker volume inspect --format '{{.Mountpoint}}' honeytrap_log)/events.jsonl"
+   $ docker compose exec honeytrap rm /log/events.jsonl
+   rm: cannot remove '/log/events.jsonl': Operation not permitted
+   ```
+
+7. **Copy the log often**, and look at it on another computer. The dashboard does not belong on this server.
+8. **Update it.** `docker compose build --pull` gets the new Python and Debian, and `docker compose up --detach` uses them.
+   The packages are fixed in `requirements.txt`. The first lines there say how to update them.
+9. If you think that somebody got in, do not repair it. Copy the log, delete the server and make a new one.
+
+After a restart of Docker, it comes back alone. If the log is full, `docker compose ps` shows `Restarting (3)`.
+Then copy it, take the flag away with `chattr -a`, and delete it with `docker compose down --volumes`.
+
+### Legal notes
+
+I am not a lawyer, and the law is different in each country. These are the questions that I would ask before I open it:
+
+- **Am I allowed to?** The network belongs to somebody: the company, the university, the provider. Ask first. Many
+  providers have rules about this in their contract.
+- **Only watch.** Never use a password from the log anywhere, never scan or attack the client. In many countries this is a crime,
+  also if the other one began. And the address is often the computer of a victim.
+- **The log has personal data.** In the EU, an IP address can be personal data
+  (judgment C-582/14, Breyer, [explained here](https://www.insideprivacy.com/international/cjeu-confirms-dynamic-ip-addresses-to-be-personal-data/)). Then the GDPR
+  asks for a reason, a purpose and an end. Protecting a network can be a reason (recital 49). So decide before you start
+  when the log is deleted, for example after 30 days, and really do it.
+- **Real people make mistakes too.** Somebody can type the real password into the wrong server. Keep the log secret, and do
+  not publish it. To show something, use only numbers, or remove addresses, names and passwords.
+- **Recording can have its own rules.** Some countries have laws about listening to communication. Here, the honeypot is
+  itself the one that is spoken to, but ask if this is enough where you live.
+- **If the honeypot attacks others, you have to explain it.** This is why the firewall is not optional.
+- **If you find a crime**, keep the original log, write down its SHA-256, and go to the police or the CERT of your country.
+
 ## Install and run
 
 Needs Python 3.11 or newer. I tested it on Linux. It should run on macOS too, but not on Windows.
@@ -303,7 +413,7 @@ honeytrap dashboard --db honeytrap.sqlite3                  # open the address t
 
 Only your own computer can reach it. To open it for others, use `--host` with an address of this
 computer. **Do this only in a network where you are allowed to**, and only on a computer that has
-nothing else on it. A container for this is a later step in the roadmap.
+nothing else on it. [The container](#in-a-container) is made for this.
 
 The options of `honeytrap run`:
 
@@ -314,6 +424,7 @@ The options of `honeytrap run`:
 | `--ssh PORT` | | The same for the SSH trap |
 | `--tcp PORT` | | The same for the silent trap. At least one port is necessary |
 | `--host ADDRESS` | 127.0.0.1 | An IPv4 or IPv6 address, not a name |
+| `--contained` | | Do not start if this is not a closed container. The image always uses it |
 | `--max-connections N` | 200 | Clients at the same time |
 | `--max-per-address N` | 10 | Of these, from one address |
 | `--max-per-minute N` | 60 | New connections from one address |
@@ -407,6 +518,8 @@ In `data` and `request`, each character is one byte (latin-1), so nothing is los
 
 10. **Show** (`dashboard.py`). One regular expression has all addresses that exist. `questions.py` asks the database, and
     `webpage.py` makes the page. In it, `tag()` builds every element, and it escapes all text that it did not build itself.
+11. **Look at the walls** (`container.py`), only with `--contained`, and before step 1. Linux writes the rights of each program
+    into `/proc/self/status`. If something is missing there, or an error is not one of four known ones, this counts as open.
 
 The table `logs` has the position in each log, and it is changed **in the same transaction** as the events. So a
 crash cannot come between them: either both are there, or none. The name of a log is the SHA-256 of its first line.
@@ -474,6 +587,29 @@ And these are for the dashboard. I tried them in Chromium, on 11 pages with the 
 | A password with 100 accents on one letter | At first, it pushed the numbers of all other clients out of the picture. Now it is cut |
 | A log of 1,000 MB, more than a million sessions | The overview needs 25 to 30 seconds and 52 MB of memory, and a session 2 ms. `store` can work at the same time |
 
+And these are for the container. I was the intruder: I started programs inside the honeypot, with its rights. An
+attack that does not work can also be a mistake of mine. So I did the same in a container without the walls:
+
+| Attack from the inside | Without the walls | Here |
+|---|---|---|
+| Connect to another container, to this computer, and to a client that is connected to us | It works | No answer. The client still gets its pages |
+| Send UDP, or `ping` | It works | "Operation not permitted" |
+| Ask for a name | It works | No answer |
+| Save a file | In `/tmp`, `/dev/shm` and others | Only in `/log` |
+| A copy of Python that belongs to root and is setuid | It is root | It is still user 10001 |
+| `nft flush ruleset`, to switch the firewall off | | "Operation not permitted" |
+| Start 50 programs | It works | It ends at 32 |
+| Delete the log | It works | It works too! But not with `chattr +a` |
+
+| Accident or attack from the outside | Result |
+|---|---|
+| Each of the first five walls taken away, one after the other | The honeypot does not start, and says which one is missing |
+| A mistake in `firewall.nft` | The firewall ends, and the honeypot is never started |
+| After a restart of Docker, the firewall is 6 seconds late | The honeypot refused to start 6 times. When the rules were there, it started |
+| `docker compose restart`, and 3 restarts of Docker | It works again after some seconds. At first, `docker compose restart` ended with an error |
+| 445,156 connections in 15 seconds from another address | 120 accepted, in two different minutes, and all others counted. 26 MB of memory |
+| A client on another "computer" (a network namespace) | Its real address is in the log. Without `HONEYTRAP_ADDRESS`, it cannot connect |
+
 The flood showed that my first version was too weak. It limited only how many connections are open at
 the same time. 4 clients with short connections wrote **250 MB of log in each second**, because an unusual
 byte needs 6 characters in JSON (`\u0000`). The log was full after 4 seconds, and then the honeypot
@@ -537,6 +673,14 @@ saw this only because `nmap` did it while I tested the database.
 | All error pages are our own | Those of Python have a part of the request in them, and no policy |
 | `PRAGMA query_only` for all commands except `store` | "Read-only" is checked by SQLite, and is not only a promise |
 | It warns if it runs as root | Then a bug in it would give the whole computer |
+| The firewall is in its own container | Whoever can set a rule can delete it. So the honeypot must not have this right |
+| The honeypot checks the walls itself | They are in another file than the program. If one is missing, everything works, and nobody notices |
+| It checks at each start, and not only the first time | After a restart of the computer, it can be faster than the firewall |
+| `--contained` is in the `ENTRYPOINT` and not in the `CMD` | Who changes the ports, changes the `CMD`. The check must not get lost there |
+| An unknown error of the check counts as open | "Too many open files" says nothing about the network. It must not look like a firewall |
+| It tries UDP, and not TCP | With TCP, a firewall looks like a computer that does not answer. With UDP, the system says at once what it is |
+| The packages have a fixed version and a SHA-256 | If PyPI ever sends another file, the build stops |
+| `.dockerignore` forbids everything, and allows three things | A log or a database in this folder must never get into an image |
 
 ## Limits
 
@@ -576,7 +720,20 @@ saw this only because `nmap` did it while I tested the database.
 - After a restart, the false passwords are other ones. The log still knows the old ones.
 - The source is the last computer on the way. It can be a proxy, or a victim itself. It is not a proof
   of who did it.
-- IP addresses are personal data in many countries. The legal notes are a later step.
+- IP addresses are personal data in many countries. See the [legal notes](#legal-notes).
+- **A container is not a virtual machine.** All containers use the kernel of the computer. The walls make a bug in the honeypot
+  small, but not a bug in Linux.
+- **The intruder can still talk to his own client**, over the connection that he came with. So he can take out what is in the
+  container. There is only the log. And he can add false lines to it, or fill the disk with files in `/log`.
+- The check at the start uses UDP only. A firewall of your own that stops UDP and allows TCP would pass it.
+- It checks only what it can see from the inside: not the limits for memory and programs, and not a firewall on the
+  computer or at the provider. If this is the only one, it does not start.
+- If only the container `firewall` is restarted by hand (`docker restart`), the honeypot stays in the old network. This is closed, but nobody
+  can reach it. `docker compose restart` repairs it.
+- The container has only IPv4. Do not publish it on an IPv6 address: Docker would connect for the clients, and all of
+  them would have the same address in the log.
+- The base image is `python:3.13-slim-trixie`, a name and not a hash. So `build --pull` brings security updates, but I
+  have to trust Docker Hub that the name shows the right image.
 - **The tools are only what a client says.** See "The tools". A program that is not in the table has no tag, and each one can
   change its name.
 - An open connection has no tag yet, because the event `data` comes at its end.
@@ -606,10 +763,19 @@ computer. On Linux, all of 127.0.0.0/8 is the same computer, so one test can be 
 addresses. On macOS, these tests need more addresses on `lo0`.
 
 I also broke the code in small ways, to see if a test notices. In the core, 205 of 222 are noticed,
-in the HTTP trap 349 of 360, in the SSH trap 274 of 295, for the database 345 of 384, and for the dashboard 501 of
-560. The others are things such as a file that is not closed just before the program ends, a key of 33 bytes and not
+in the HTTP trap 349 of 360, in the SSH trap 274 of 295, for the database 345 of 384, for the dashboard 501 of
+560, and for the container 48 of 50. The others are things such as a file that is not closed just before the program ends, a key of 33 bytes and not
 32, the text of a message, the style of a column, or if the dashboard cuts a password after 80 or 81 characters. No
 limit for a client is among them, no check of a line, and nothing about escaping or the secret.
+
+The tests with real containers need Docker, and the internet to build the image. So they run only if you ask for them. CI
+always does:
+
+```bash
+HONEYTRAP_CONTAINER=1 pytest tests/test_walls.py
+```
+
+They use another project name than `compose.yaml`, so they do not touch a honeypot that is running.
 
 The tests take each page apart, as a browser does. With HTML as a password, the page must have the same elements as with
 the password `x`. Only the test with the real browser is not in `pytest`, because Chromium would be a big dependency.

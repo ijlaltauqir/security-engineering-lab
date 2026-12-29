@@ -21,6 +21,7 @@ from pathlib import Path
 
 from honeytrap import __version__
 from honeytrap.connection import Limits
+from honeytrap.container import open_doors
 from honeytrap.dashboard import Dashboard
 from honeytrap.database import WrongFile, open_database, store
 from honeytrap.eventlog import EventLog, LogFailed
@@ -105,6 +106,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=IPv4Address("127.0.0.1"),
         metavar="ADDRESS",
         help="the address to listen on. Only this computer can reach the default",
+    )
+    run.add_argument(
+        "--contained",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="do not start if this is not a closed container: no root, no capabilities, a "
+        "read-only filesystem, and no way to send something out",
     )
     for option, low, high, default, purpose in (
         ("--max-connections", 1, 10_000, Limits.connections, "open at the same time"),
@@ -275,6 +283,13 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             f"{files}. Use fewer connections, or raise it with ulimit -n"
         )
         return EXIT_USAGE
+
+    # Before the first port is open. SUPPRESS keeps "(default: False)" out of the help.
+    if "contained" in args and (doors := open_doors()):
+        for door in doors:
+            say(f"this container is not closed: {door}")
+        say("not started. The README shows how to start it with compose.yaml")
+        return EXIT_FAILED
 
     listeners: list[Listener] = []
     try:

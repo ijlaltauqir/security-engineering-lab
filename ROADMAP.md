@@ -75,7 +75,7 @@ Teaches: attacker behaviour, isolation, treating all input as hostile. Listens o
 - [x] SSH trap with `asyncssh`: records credentials and commands and gives canned replies. No real shell exists.
 - [x] Store events in SQLite and group them into sessions with tags for common tools.
 - [x] Read-only dashboard with escaping and a strict Content-Security-Policy.
-- [ ] Hardened container: non-root, read-only filesystem, no capabilities, no outbound network. Deployment and legal notes in README.
+- [x] Hardened container: non-root, read-only filesystem, no capabilities, no outbound network. Deployment and legal notes in README.
 
 ## 08 peek (Hard)
 
