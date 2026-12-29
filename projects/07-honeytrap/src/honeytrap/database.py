@@ -131,6 +131,9 @@ def open_database(path: Path, create: bool = False) -> sqlite3.Connection:
         # Or we would write our tables into the database of another program.
         if db.execute("PRAGMA application_id").fetchone()[0] != FORMAT:
             raise WrongFile("this is not a database of this version of honeytrap")
+        if not create:
+            # Only store() changes something. If another command tries it, SQLite refuses.
+            db.execute("PRAGMA query_only = ON")
     except BaseException:
         db.close()
         raise

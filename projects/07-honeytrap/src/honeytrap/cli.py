@@ -1,6 +1,7 @@
 """Command line interface. Events go to the log file, messages to standard error.
 
-Only "sessions" uses standard output. It has a table there, and nothing that a client wrote.
+Only "sessions" uses standard output. It has a table there, and nothing that a client wrote. What
+a client wrote is only on the pages of "dashboard".
 """
 
 from __future__ import annotations
@@ -20,9 +21,11 @@ from pathlib import Path
 
 from honeytrap import __version__
 from honeytrap.connection import Limits
+from honeytrap.dashboard import Dashboard
 from honeytrap.database import WrongFile, open_database, store
 from honeytrap.eventlog import EventLog, LogFailed
 from honeytrap.httptrap import http
+from honeytrap.questions import in_order
 from honeytrap.server import Honeypot, Listener, Trap, listen
 from honeytrap.silent import silent
 from honeytrap.sshtrap import ssh
@@ -131,7 +134,22 @@ def build_parser() -> argparse.ArgumentParser:
         "does, until it is quiet for half an hour.",
         allow_abbrev=False,
     )
-    for command in (to_store, to_show):
+    to_serve = commands.add_parser(
+        "dashboard",
+        help="show who was here, and what they did, in a browser",
+        description="Show the database as web pages. Only this computer can reach them, and only "
+        "with the address that is printed. Stop it with Ctrl+C.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    to_serve.add_argument(
+        "--port",
+        type=whole_number(0, 65535),
+        default=8000,
+        metavar="PORT",
+        help="the port on 127.0.0.1. 0 means any free port",
+    )
+    for command in (to_store, to_show, to_serve):
         command.add_argument(
             "--db", type=Path, required=True, metavar="FILE", help="the SQLite database"
         )
@@ -155,12 +173,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run(parser, args)
     try:
         with closing(open_database(args.db, create=args.command == "store")) as db:
-            return store_logs(db, args.logs) if args.command == "store" else show_sessions(db)
+            if args.command == "store":
+                return store_logs(db, args.logs)
+            if args.command == "sessions":
+                return show_sessions(db)
+            # The dashboard opens it again for each page. This was only to see an error now.
     except (sqlite3.Error, WrongFile) as error:
         say(f"cannot use the database {str(args.db)!r}: {error}")
+        return EXIT_FAILED
     except OSError as error:
         say(f"cannot use the database {str(args.db)!r}: {error.strerror}")
-    return EXIT_FAILED
+        return EXIT_FAILED
+    return serve_dashboard(args.db, args.port)
 
 
 def store_logs(db: sqlite3.Connection, logs: Sequence[Path]) -> int:
@@ -211,9 +235,22 @@ def show_sessions(db: sqlite3.Connection) -> int:
     return EXIT_OK
 
 
-def in_order(words: str | None) -> str:
-    """SQLite gives the words of a list in any order, and NULL if there are none."""
-    return ",".join(sorted(words.split(","))) if words else "-"
+def serve_dashboard(database: Path, port: int) -> int:
+    try:
+        dashboard = Dashboard(database, port, say)
+    except OSError as error:
+        say(f"cannot listen on 127.0.0.1 port {port}: {error.strerror}")
+        return EXIT_FAILED
+    try:
+        # kill and systemd use SIGTERM. Now it does the same as Ctrl+C.
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        say(f"open {dashboard.url}")
+        dashboard.serve_forever()
+    except KeyboardInterrupt:
+        say("stopped")
+    finally:
+        dashboard.server_close()
+    return EXIT_OK
 
 
 def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:

@@ -3,6 +3,8 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -419,7 +421,7 @@ def test_it_waits_for_another_program_and_reads_the_position_after_that(tmp_path
     results = []
 
     def work():
-        mine = open_database(tmp_path / "test.sqlite3")
+        mine = open_database(tmp_path / "test.sqlite3", create=True)
         results.append(store(mine, path).events)
         mine.close()
 
@@ -436,7 +438,7 @@ def test_it_waits_for_another_program_and_reads_the_position_after_that(tmp_path
 def test_reading_while_another_program_stores(tmp_path, path, db):
     path.write_text(START + line())
     store(db, path)
-    writer = open_database(tmp_path / "test.sqlite3")
+    writer = open_database(tmp_path / "test.sqlite3", create=True)
     writer.execute("BEGIN IMMEDIATE")
     assert sessions(db) == [(FIRST, 1)]
     writer.close()
@@ -461,6 +463,43 @@ def test_a_strange_name(tmp_path):
     assert [file.name for file in tmp_path.iterdir()] == [path.name]
     assert path.stat().st_size > 0
     open_database(path).close()
+
+
+def test_a_reader_repairs_it_after_a_crash(tmp_path, path, db):
+    path.write_text(START + line())
+    store(db, path)
+    before = everything(db)
+    # With a cache of one page, SQLite writes into the file before the end of the transaction. What
+    # was there before is in the journal. Then the program is gone, as after a kill -9.
+    crash = """if True:
+        import os, sqlite3, sys
+        db = sqlite3.connect(sys.argv[1])
+        db.execute("PRAGMA cache_size = 1")
+        db.execute("DELETE FROM connections")
+        rows = [("t", "e", "{}")] * 5000
+        db.executemany("INSERT INTO events (time, event, line) VALUES (?, ?, ?)", rows)
+        os._exit(0)
+    """
+    file = tmp_path / "test.sqlite3"
+    size = file.stat().st_size
+    subprocess.run([sys.executable, "-c", crash, str(file)], check=True)  # noqa: S603
+    assert file.stat().st_size > size
+    assert (tmp_path / "test.sqlite3-journal").exists()
+
+    # It must do this, although it is not allowed to change anything itself.
+    reader = open_database(file)
+    assert everything(reader) == before
+    reader.close()
+    assert not (tmp_path / "test.sqlite3-journal").exists()
+
+
+def test_only_store_can_change_something(tmp_path, path, db):
+    path.write_text(START + line())
+    reader = open_database(tmp_path / "test.sqlite3")
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        store(reader, path)
+    reader.close()
+    assert everything(db) == [[], [], [], []]
 
 
 def test_reading_does_not_create_a_file(tmp_path):

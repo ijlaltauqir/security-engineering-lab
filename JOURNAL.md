@@ -3,6 +3,51 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-29: 07 honeytrap, a dashboard for the browser
+
+**Built:** `honeytrap dashboard --db honeytrap.sqlite3` shows the database as web pages. The first page has the
+numbers, a picture of the last 60 minutes, hours or days, and lists: which passwords, user names, commands and web
+addresses came most. If somebody used a false password from `/.env`, this is in a red box at the top. A click on a session
+shows everything that happened in it. There are 700 tests now, before there were 543.
+
+**Main idea:** this page shows text of attackers in *my* browser. If a password is `<script>...</script>` and I
+forget something, his program runs on my page. This is called *stored XSS*. So there are two walls. First, `tag()`
+in `webpage.py` builds every element, and escapes all text that it did not build itself. Second, the
+Content-Security-Policy says to the browser: run no script, and load nothing. One mistake alone is not enough then.
+
+I wanted to see both of them work. So I sent HTML with a script to the honeypot, and opened all 11 pages in Chromium. Nothing
+happened. Then I switched the escaping off, and the policy stopped 8 scripts, 11 events such as `onerror`, 8 pictures and a style.
+Then I switched off the policy too, and the scripts ran. Without the last step, I would not know if my test can find anything.
+
+**Security point:** the file of the database can only be read by me (0600). But a web server on 127.0.0.1 answers *everybody*
+on this computer, and also other websites can use my browser to get there. So the address has a secret in it: 32
+random bytes, new after each start. This is one line of code, and it stops both. I tried it as another user: the file says
+"Permission denied", and the web server says 404.
+
+**Three things that I found on the way:**
+
+- The lists first counted how often something came. Then one client who tries his password a million times decides what is at the
+  top. Now they count *clients*.
+- A password with 100 accents on one letter cannot be broken into lines. It pushed the numbers of all other clients out of the
+  picture. No test could tell me this, I saw it in the browser.
+- I broke the new code in 560 small ways, and the tests notice 501. In the first round, nobody noticed when I broke the part for
+  letters that are not ASCII, because all passwords in my tests with the real server were English. The code was right, but I did not
+  know it. Now there is a test with a Russian one.
+
+**What does not work:** with a log of 1,000 MB, the first page needs 25 to 30 seconds, because everything is calculated again
+each time. And some letters look the same, for example the Cyrillic `а` and our `a`. The page does not show this.
+
+**Can you explain it?**
+1. If all text is escaped, why is there a policy too? And if there is a policy, why escape?
+2. Why is a secret in the address better here than a cookie with a password?
+3. If the database cannot be read, there is an error page with status 500. What would be dangerous about an empty table?
+
+**Try it yourself:** run `honeytrap run --log events.jsonl --http 8080`. In a second terminal, run
+`curl http://127.0.0.1:8080/login -d 'username=<script>alert(1)</script>' -d 'password=x'`, then
+`honeytrap store events.jsonl --db honeytrap.sqlite3` and `honeytrap dashboard --db honeytrap.sqlite3`. Open the address. Now, in the
+function `tag` in `webpage.py`, write `part` and not `escape(part)`, and start the dashboard again. There is still no window with a
+1. Press F12 and look at the console: who stopped it? Then run `pytest tests/test_webpage.py`. 11 tests fail.
+
 ## 2026-12-29: 07 honeytrap, a database that knows who was here
 
 **Built:** two new commands. `honeytrap store events.jsonl --db honeytrap.sqlite3` copies the log into a SQLite

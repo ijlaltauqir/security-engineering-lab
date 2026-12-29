@@ -1,11 +1,15 @@
-"""The commands "store" and "sessions"."""
+"""The commands "store", "sessions" and "dashboard"."""
 
 import json
 import os
+import re
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import time
+import urllib.request
 
 import pytest
 from test_cli import Program, wait_for
@@ -151,7 +155,8 @@ def test_a_locked_database_is_an_error(log, db, capsys, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "arguments", [["store"], ["store", "x.jsonl"], ["store", "--db", "x"], ["sessions"]]
+    "arguments",
+    [["store"], ["store", "x.jsonl"], ["store", "--db", "x"], ["sessions"], ["dashboard"]],
 )
 def test_something_is_missing(arguments, capsys):
     with pytest.raises(SystemExit) as stop:
@@ -180,6 +185,50 @@ def test_a_reader_that_has_seen_enough(tmp_path, db, sessions):
         program.stdout.close()  # as in "honeytrap sessions | head -0"
         assert program.stderr.read() == b""
     assert program.returncode == 0
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_dashboard_until_a_signal(log, db, number):
+    assert cli.main(["store", str(log), "--db", str(db)]) == 0
+    with subprocess.Popen(  # noqa: S603
+        [sys.executable, "-m", "honeytrap", "dashboard", "--db", str(db), "--port", "0"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as program:
+        try:
+            first = program.stderr.readline()
+            [url] = re.findall(r"^honeytrap: open (http://127\.0\.0\.1:\d+/[\w-]{43}/)\n$", first)
+            with urllib.request.urlopen(url, timeout=10) as answer:  # noqa: S310
+                page = answer.read().decode()
+            # Somebody who is still connected must not hold it.
+            address = ("127.0.0.1", int(url.split("/")[2].partition(":")[2]))
+            with socket.create_connection(address):
+                time.sleep(0.2)
+                program.send_signal(number)
+                output, messages = program.communicate(timeout=5)
+        finally:
+            program.kill()
+    assert "Who was here?" in page
+    assert "id<mark>\\x1b</mark>[2J" in page
+    assert (program.returncode, output, messages) == (0, "", "honeytrap: stopped\n")
+
+
+def test_dashboard_with_a_port_that_is_not_free(log, db, capsys):
+    cli.main(["store", str(log), "--db", str(db)])
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        port = other.getsockname()[1]
+        assert cli.main(["dashboard", "--db", str(db), "--port", str(port)]) == 3
+    message = f"cannot listen on 127.0.0.1 port {port}: Address already in use\n"
+    assert capsys.readouterr().err.endswith(message)
+
+
+def test_dashboard_without_a_database(tmp_path, log, capsys):
+    # Now, and not only when somebody opens the first page.
+    assert cli.main(["dashboard", "--db", str(tmp_path / "missing.sqlite3"), "--port", "0"]) == 3
+    assert "unable to open database file" in capsys.readouterr().err
+    assert cli.main(["dashboard", "--db", str(log), "--port", "0"]) == 3
+    assert "file is not a database" in capsys.readouterr().err
 
 
 def test_store_while_the_honeypot_runs(tmp_path, db):

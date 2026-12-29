@@ -4,9 +4,9 @@ A honeypot: a server that nobody should use. It has no real service and no real 
 who connects to it is worth a look. honeytrap records who came, and what they sent.
 
 **In progress.** There are three traps: `http`, a false web server, `ssh`, a false SSH server, and `silent`,
-an open port that never answers. All traps use the same core: the limits and the event log on this page. A
-second command puts the log into a database, and shows who was here. A web page for this is the next step in the
-[roadmap](../../ROADMAP.md).
+an open port that never answers. All traps use the same core: the limits and the event log on this page. Other
+commands put the log into a database, and show who was here, in the terminal or [in a browser](#the-dashboard). A
+container is the last step in the [roadmap](../../ROADMAP.md).
 
 ```console
 $ honeytrap run --log events.jsonl --http 8080 --ssh 2222 --tcp 2323
@@ -235,10 +235,58 @@ each of these programs against the honeypot, and took the words from the log:
 the wrong tag. `dirb` and the HTTP part of `medusa` say that they are an old Internet Explorer, and get none. `masscan` only
 opened the ports and said nothing. If you see `openssh` with 20 logins in a second, do not believe it.
 
+## The dashboard
+
+The same database as web pages, for people:
+
+```console
+$ honeytrap dashboard --db honeytrap.sqlite3
+honeytrap: open http://127.0.0.1:8000/kX3v.../
+```
+
+![The overview: seven clients, a false password that came back, a picture of the last 60 minutes, and lists of passwords, user names and commands. Some of them are HTML with a script, shown as text](docs/dashboard.png)
+
+This is again a small network inside my computer, with `nmap`, `hydra`, `ssh` and `curl`. One client used HTML with
+a script as its password, its user name and its command. It stays text. Below this are the web addresses, the tools and the newest
+sessions. A click on a session shows all its events.
+
+**The lists count clients first, and only then how often.** An attacker can try one password a million times, but this is
+still one client. What two clients tried is always above it.
+
+**What cannot be seen is shown as a code, in another color.** The third password has the character U+202E in it. It turns
+the direction of the text, and without the code, it would look like `user password`. And if somebody types the six characters
+`\u202e`, they do not have the color.
+
+The pages show what is in the database. For new events, use `honeytrap store` again, and load the page again.
+
+### Who can see it
+
+There are real passwords in the database, so its file has the mode 0600. But a web server on 127.0.0.1 answers
+every user and every program on this computer. So the address has a **secret** in it: 32 random bytes, and a new
+one after each start. All other addresses are a 404:
+
+```console
+$ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/
+404
+$ curl -s -D - -o /dev/null http://127.0.0.1:8000/kX3v.../ | tail -n +4
+Content-Type: text/html; charset=utf-8
+Content-Security-Policy: default-src 'none'; style-src 'sha256-NoqKvC/izRdQSbBDYnJaP4AWbZsiTxY/nELI+UCjtGA='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+Referrer-Policy: no-referrer
+Cache-Control: no-store
+Content-Length: 25078
+```
+
+The policy says to the browser: run no script, load nothing, and take only the style with this hash. `no-store` means that
+the browser does not save the page on the disk.
+
+There is no option for another address. If the honeypot is on a server, use a tunnel from your own computer, and then open
+the same address there: `ssh -L 8000:127.0.0.1:8000 you@server`.
+
 ## Install and run
 
 Needs Python 3.11 or newer. I tested it on Linux. It should run on macOS too, but not on Windows.
-`asyncssh` is the only package it needs, and this one brings `cryptography`.
+`asyncssh` is the only package it needs, and this one brings `cryptography`. The dashboard needs SQLite 3.38 or newer.
+It is a part of Python: `python3 -c "import sqlite3; print(sqlite3.sqlite_version)"`.
 
 ```bash
 cd projects/07-honeytrap
@@ -250,6 +298,7 @@ curl http://127.0.0.1:8080/.env                             # in a second termin
 ssh -p 2222 root@127.0.0.1                                  # the password is 123456
 honeytrap store events.jsonl --db honeytrap.sqlite3
 honeytrap sessions --db honeytrap.sqlite3
+honeytrap dashboard --db honeytrap.sqlite3                  # open the address that it prints
 ```
 
 Only your own computer can reach it. To open it for others, use `--host` with an address of this
@@ -273,9 +322,11 @@ The options of `honeytrap run`:
 | `--max-bytes N` | 16,384 | Read this much from a client. With SSH, it is a bit different: see "Limits for SSH" |
 | `--max-log-mb N` | 1,000 | Stop when the log has this size |
 
+`store`, `sessions` and `dashboard` need `--db FILE`. The dashboard also has `--port PORT`, normally 8000.
+
 | Exit code | Meaning |
 |---|---|
-| 0 | Everything is fine. For `run`: stopped with Ctrl+C or SIGTERM |
+| 0 | Everything is fine. For `run` and `dashboard`: stopped with Ctrl+C or SIGTERM |
 | 1 | `store`: some lines are no events. All others are stored |
 | 2 | Usage error |
 | 3 | It did not work. For `run`: it could not start, or it stopped because an event could not be written |
@@ -354,6 +405,9 @@ In `data` and `request`, each character is one byte (latin-1), so nothing is los
    last time, checks each new line in `parse_line`, and saves it. At the end, it finds the sessions of all
    clients that did something new. `tools.py` and `sessions.py` have the rules, and know nothing about SQL.
 
+10. **Show** (`dashboard.py`). One regular expression has all addresses that exist. `questions.py` asks the database, and
+    `webpage.py` makes the page. In it, `tag()` builds every element, and it escapes all text that it did not build itself.
+
 The table `logs` has the position in each log, and it is changed **in the same transaction** as the events. So a
 crash cannot come between them: either both are there, or none. The name of a log is the SHA-256 of its first line.
 
@@ -402,6 +456,23 @@ And these are for `store` and `sessions`:
 | `'); DROP TABLE events; --` as a password | It is only a password |
 | Half an event, zeros after a power cut, 1,000,000 brackets, a time that does not exist, and 23 more | Each one is counted, and all others are stored |
 | A log that was cut or changed, `/etc/passwd` as a log, the database of another program, the two names the wrong way around | Refused, and nothing is changed |
+
+And these are for the dashboard. I tried them in Chromium, on 11 pages with the events of the picture above:
+
+| Attack or accident | Result |
+|---|---|
+| HTML with a script, as password, user name, command, web address and `User-Agent` | It is text on all pages |
+| The same, but I switched the escaping off | The policy stopped 8 scripts, 11 `onerror` and `onload`, 8 pictures and 1 style |
+| The same, and the policy off too | The scripts ran, 11 times. So the test is real |
+| Another website that even knows the secret | It cannot read the page (CORS), and not show it in a frame (`frame-ancestors`) |
+| Another user of the same computer | "Permission denied" for the file, and 404 for the web server |
+| 20,000 damaged requests | No error in the program, and no page without the secret |
+| 3,000 connections that say nothing | The page still comes at once |
+| `POST`, `PUT`, `DELETE` and so on | 501. There is no code for them |
+| A database that is locked, broken or deleted | An error page with status 500, and never an empty table |
+| `kill -9` in the middle of `store`, then a look at the dashboard | It shows the old numbers. SQLite takes back the half that was written |
+| A password with 100 accents on one letter | At first, it pushed the numbers of all other clients out of the picture. Now it is cut |
+| A log of 1,000 MB, more than a million sessions | The overview needs 25 to 30 seconds and 52 MB of memory, and a session 2 ms. `store` can work at the same time |
 
 The flood showed that my first version was too weak. It limited only how many connections are open at
 the same time. 4 clients with short connections wrote **250 MB of log in each second**, because an unusual
@@ -457,10 +528,25 @@ saw this only because `nmap` did it while I tested the database.
 | A line without its newline has to wait | The honeypot is perhaps still writing it |
 | `sessions` shows nothing that a client wrote | All columns are checked: numbers, an address, and words from our own code |
 | It looks for its own number in the file (`application_id`) | Or it would write its tables into the database of another program |
+| The dashboard has a secret in its address | Everybody on this computer can open 127.0.0.1. It also stops other websites, which can use the browser of the reader to get there |
+| No password for the dashboard, and no cookie | A cookie for 127.0.0.1 goes to all ports of this computer, so also to other programs |
+| It has escaping **and** a policy | One forgotten `escape()` would be enough for the attacker. With both, one mistake is not enough |
+| No scripts at all, also not our own | Then the policy can be `'none'`, and there is nothing to get around |
+| Nothing that a client wrote becomes a link | One wrong click would open the website of the attacker |
+| The secret is only in the first message of the program | The web server of Python would write each address to the terminal, and there it could end in a log. This is switched off |
+| All error pages are our own | Those of Python have a part of the request in them, and no policy |
+| `PRAGMA query_only` for all commands except `store` | "Read-only" is checked by SQLite, and is not only a promise |
 | It warns if it runs as root | Then a bug in it would give the whole computer |
 
 ## Limits
 
+- **Some letters look the same.** The dashboard shows a code for characters that cannot be seen, but not for a Cyrillic `а`, for the
+  Korean letter U+3164, which looks like a space, or for U+FE0F, which is only a sign for the letter before it. `jq -a` shows a code for all of them.
+- **Whoever has the address of the dashboard can read everything**, until it is stopped. It is in the history of your browser. And there is no
+  HTTPS, so use it only on the same computer or with the tunnel.
+- Another user of this computer cannot read the dashboard, but can keep it busy with many connections.
+- The dashboard calculates everything again for each page. With 1,000 MB of log, this is slow.
+- The picture has the last 60 minutes, hours or days. What is older is only in the numbers and lists.
 - **It does not see a half-open scan** (`nmap -sS`). The system answers it, and no connection ever
   reaches the program. [netsentry](../06-netsentry) finds these scans in a recording.
 - **Whoever has enough addresses can still stop it.** 20 addresses can take all 200 places. Then the
@@ -520,6 +606,10 @@ computer. On Linux, all of 127.0.0.0/8 is the same computer, so one test can be 
 addresses. On macOS, these tests need more addresses on `lo0`.
 
 I also broke the code in small ways, to see if a test notices. In the core, 205 of 222 are noticed,
-in the HTTP trap 349 of 360, in the SSH trap 274 of 295, and for the database 345 of 384. The others are things
-such as a file that is not closed just before the program ends, a key of 33 bytes and not 32, or the text of a
-message. No limit is among them, and no check of a line.
+in the HTTP trap 349 of 360, in the SSH trap 274 of 295, for the database 345 of 384, and for the dashboard 501 of
+560. The others are things such as a file that is not closed just before the program ends, a key of 33 bytes and not
+32, the text of a message, the style of a column, or if the dashboard cuts a password after 80 or 81 characters. No
+limit for a client is among them, no check of a line, and nothing about escaping or the secret.
+
+The tests take each page apart, as a browser does. With HTML as a password, the page must have the same elements as with
+the password `x`. Only the test with the real browser is not in `pytest`, because Chromium would be a big dependency.
