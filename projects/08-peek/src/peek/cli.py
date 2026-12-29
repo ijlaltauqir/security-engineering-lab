@@ -21,10 +21,11 @@ MEGABYTE = 1_000_000
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="peek",
-        description="Look at a suspicious file without running it: type, hashes, entropy, and "
-        "signs that it pretends to be something else.",
+        description="Look at a suspicious file without running it: type, hashes, entropy, the "
+        "structure of a Windows program, and signs that it hides something.",
         epilog="Exit codes: 0 every file was read, which does not mean that it is harmless, "
-        "2 usage error, 3 a file could not be read or the result could not be written.",
+        "2 usage error, 3 a file or a part of it could not be read, or the result could not be "
+        "written.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -66,6 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             report = look_at(path, args.max_size)
             output = as_json(report) if args.format == "json" else as_text(report)
+            if report.problems:
+                code = EXIT_INCOMPLETE
         except SampleError as error:
             code = fail(f"cannot read {path}: {error}")
             if args.format == "text":

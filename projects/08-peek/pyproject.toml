@@ -9,7 +9,10 @@ description = "Static malware triage that never runs the file"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = []
+dependencies = [
+    # It knows the tricks of real malware, and the imphash is by definition what it calculates.
+    "pefile>=2024.8.26",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.8"]

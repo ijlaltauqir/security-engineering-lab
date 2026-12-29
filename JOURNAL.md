@@ -3,6 +3,56 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-29: 08 peek, what is inside a Windows program?
+
+**Built:** `peek` now reads Windows programs (PE files), still without running them. It shows the sections with their rights, the
+imports, the imphash, the compile time, the overlay and the signature. There are five new findings, for example `packed` and
+`bad_signature`. There are 727 tests now, before there were 364.
+
+**Main idea:** a normal program keeps code and data in different sections. Code can be run (`r-x`), data can be changed (`rw-`), and
+nothing has both rights. A *packed* program breaks this rule. The real code is compressed or encrypted, so a scanner cannot read
+it. At the start, the program writes the real code into an empty section and jumps there. So there is usually a section
+that is `rwx`, and an entropy near 8 where code should be. In my honest programs without .NET, code never had more than 7.2.
+
+**Imphash:** this is the MD5 of all imported functions in their order. If an attacker changes the address of his server and builds
+his program again, the SHA-256 is new, but the imphash is often the same. So it finds relatives, not copies.
+
+**Signature:** many tools only say "signed: yes". But a signature can be copied from another program. In a real signature, there is a hash of the
+program. peek calculates this hash and looks for it. I tried it on 1,047 signed programs, and it was there every time. This is still no proof that
+the signature is valid, so peek says `fits this file`, and never `valid`.
+
+**Security point:** I use the module pefile, but I did not trust it. It reads only 8,192 entries of the import list, and then
+stops with a warning that nobody sees. And there is something worse. Each library has two lists of functions, and Windows uses the first
+one. If the first list looks strange to pefile, it takes the second one, and says nothing. I built a file that asks Windows for `VirtualAlloc`,
+and pefile showed `harmless`. Now peek checks that the list has no gap and is the one of Windows. If not, there is a `problem` and exit code 3.
+
+**Mistakes, found by trying it:** I took 1,867 honest programs, and compared seven answers with YARA, which reads such files with its own code. All are
+the same. But my ideas were not all right:
+
+- "High entropy in the code means packed" was wrong for .NET. 43 of 517 honest .NET programs have it, because they keep pictures in the same
+  section. So this rule is only for other programs, and there it is wrong for 1 of 1,349.
+- 479 programs say that they are from the future. It is no lie: there is a checksum in the place of the time, so that every build gives
+  the same file. Now peek says `unknown`.
+- My check for the import list has two conditions. I took one away, and all tests were still green. Only a false list with exactly
+  the same length needs it. Now there is a test for this.
+
+I broke the new code in 367 small ways, and the tests noticed 315. Then I added tests for the real gaps. The slowest files with 100 MB need 9 seconds. 326,000
+programs with random damage did not crash it.
+
+**What does not work:** I could not try anything on Windows, and I did not test with real malware. I also wanted to pack and change some real
+programs, to see the findings on them. The safety check of Claude Code stopped this, so there are only harmless files that I built myself, and `upx.exe`,
+which is packed by its own author. And malware that is not packed has no finding yet. The next entries are about this.
+
+**Can you explain it?**
+1. Why is a section with the rights `rwx` a bad sign? What does a packer need it for?
+2. Two programs have the same imphash. What does this say, and what does it not say? What if they are both packed with the same packer?
+3. Why does the hash in a signature leave out three places of the file? And why can an attacker hide data in one of them?
+
+**Try it yourself:** in `projects/08-peek`, run `rm -rf demo`, `python tests/samples.py demo` and `peek demo/invoice.pdf.exe`. Then make a signed program:
+`python -c "import sys; sys.path.insert(0, 'tests'); from samples import pe, signed; open('demo/good.exe', 'wb').write(signed(pe()))"`.
+Look at it with `peek demo/good.exe`. Now change one byte with `printf X | dd of=demo/good.exe bs=1 seek=700 conv=notrunc`, and look again.
+At last, take `places == list(range(start, end, size)) and` away in `imports.py`, and run `pytest`. 4 tests fail. What could an attacker do now?
+
 ## 2026-12-29: 08 peek, what is this file?
 
 **Built:** `peek FILE` looks at a suspicious file and never runs it. It says what the file really is, its three hashes, how random

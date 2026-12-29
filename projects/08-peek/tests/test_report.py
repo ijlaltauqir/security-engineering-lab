@@ -2,7 +2,7 @@ import json
 from dataclasses import replace
 
 import pytest
-from samples import GIF, PDF, dice, pe, zip_of
+from samples import GIF, PDF, RETURN, dice, pe, signed, windows_program, zip_of
 
 from peek.kinds import KINDS
 from peek.report import as_json, as_text, examine, printable
@@ -60,11 +60,15 @@ def test_an_empty_file():
     [
         (bytes(1023), "0.00 of 8. Too small to say more", "0"),
         (bytes(1024), "0.00 of 8", "0"),
-        (pe(dice(10_000)), "7.97 of 8. Compressed, encrypted or random parts: 9 of 9", "8" * 9),
+        (
+            pe(dice(10_000)),
+            "7.78 of 8. Compressed, encrypted or random parts: 8 of 10",
+            "5888888887",
+        ),
         (
             pe(dice(20_000) + bytes(300_000)),
             "0.83 of 8. Compressed, encrypted or random parts: 4 of 64",
-            "8888" + "0" * 60,
+            "88881" + "0" * 59,
         ),
         (
             PDF[:20] + dice(4000),
@@ -125,25 +129,149 @@ def test_the_evidence_cannot_change_the_report():
 
 
 def test_json_report():
-    line = as_json(examine("in/a.pdf.exe", "a.pdf.exe", pe(dice(2000))))
+    line = as_json(examine("in/a.pdf.exe", "a.pdf.exe", pe(dice(2000)) + b"behind"))
     assert line.count("\n") == 1
     report = json.loads(line)
     assert report.pop("md5") and report.pop("sha1") and len(report.pop("sha256")) == 64
     assert report == {
         "file": "in/a.pdf.exe",
-        "size": 2088,
+        "size": 2566,
         "kinds": ["pe"],
         "begins": "4d5a" + "00" * 14,
-        "entropy": 7.8095,
-        "parts": [7.55, 7.78],
+        "entropy": 7.013,
+        "parts": [5.83, 7.75],
+        "pe": {
+            "machine": "64-bit x86",
+            "role": "program for the terminal",
+            "dotnet": False,
+            "timestamp": 1_700_000_000,
+            "reproducible": False,
+            "entry_point": 4096,
+            "entry_section": ".text",
+            "entry_rights": "r-x",
+            "sections": [
+                {
+                    "name": ".text",
+                    "rights": "r-x",
+                    "size": 2048,
+                    "memory": 2000,
+                    "entropy": 7.8531,
+                    "highest": 7.7915,
+                }
+            ],
+            "imports": [],
+            "imphash": "",
+            "overlay": {"offset": 2560, "size": 6, "kinds": ["text"], "entropy": 2.585},
+            "signature": None,
+        },
         "findings": [
             {
                 "rule": "hidden_extension",
                 "technique": "T1036.007",
                 "evidence": "Windows hides .exe, so the name seems to end in .pdf",
-            }
+            },
+            {
+                "rule": "packed",
+                "technique": "T1027.002",
+                "evidence": ".text is for code, but parts of it are compressed or encrypted",
+            },
         ],
+        "problems": [],
     }
+
+
+def test_json_of_a_file_that_is_no_program():
+    report = json.loads(as_json(examine("a", "a", b"abc")))
+    assert (report["pe"], report["problems"]) == (None, [])
+
+
+def test_the_text_about_a_program():
+    data = windows_program(
+        [(".text", "r-x", RETURN, 5000)],
+        imports={"KERNEL32.dll": ["a", "b", "c", "d", "e"]},
+        delayed={"WS2_32.dll": [4]},
+        tables={14: (0x1000, 72)},
+    )
+    assert rows("a", data + PDF)[8:] == [
+        ("program", "program for the terminal, 64-bit x86, .NET"),
+        ("compiled", "2023-11-14 22:13:20 UTC, but the author can write any time here"),
+        ("starts", "at         0x1000, section .text"),
+        ("section", ".text     r-x  entropy 0.02          512 bytes, 5,000 in the memory"),
+        ("section", ".idata    rw-  entropy 0.60          512 bytes, 121 in the memory"),
+        ("section", ".didat    rw-  entropy 0.36          512 bytes, 91 in the memory"),
+        ("import", "KERNEL32.dll: a, b, c, d and 1 more"),
+        ("delayed", "import    WS2_32.dll: connect"),
+        ("imphash", "44ed884266b1fdfcbd984a229a79fbd1"),
+        ("overlay", "69 bytes behind the program, from byte 2,048: PDF document, entropy 4.81"),
+        ("signature", "none"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("data", "shown"),
+    [
+        (signed(pe()), "fits this file. Who signed it was not checked"),
+        (signed(pe(), fingerprint=bytes(32)), "does not fit this file"),
+        (pe(tables={4: (1, 1)}), "damaged"),
+        (pe(), "none"),
+    ],
+)
+def test_the_text_about_the_signature(data, shown):
+    assert dict(rows("a", data))["signature"] == shown
+
+
+def test_a_program_without_a_start_and_without_imports():
+    report = as_text(examine("a", "a", pe(entry=0, library=True)))
+    assert "  starts at         nowhere\n" in report
+    assert "  imphash           none, because there are no imports\n" in report
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "shown"),
+    [
+        (0, "unknown, the time is 0"),
+        (1, "1970-01-01 00:00:01 UTC, but the author can write any time here"),
+        (2**32 - 1, "2106-02-07 06:28:15 UTC. This is in the future, so it is false"),
+    ],
+)
+def test_the_time_of_a_program(timestamp, shown):
+    assert dict(rows("a", pe(timestamp=timestamp)))["compiled"] == shown
+
+
+def test_a_checksum_is_not_shown_as_a_time():
+    entry = bytes(12) + b"\x10" + bytes(15)
+    data = windows_program([(".rdata", "r-x", entry)], tables={6: (0x1000, 28)})
+    assert dict(rows("a", data))["compiled"].startswith("unknown. There is a checksum")
+
+
+def test_a_long_list_is_cut_only_in_the_text():
+    sections = [(f"s{number}", "r-x", RETURN) for number in range(50)]
+    imports = {f"{number}.dll": ["a"] for number in range(21)}
+    report = examine("a", "a", windows_program(sections, imports=imports))
+    lines = as_text(report).splitlines()
+    assert sum(line.startswith("  section ") for line in lines) == 21
+    assert sum(line.startswith("  import ") for line in lines) == 21
+    assert "  section           and 31 more, see --format json" in lines
+    assert "  import            and 1 more, see --format json" in lines
+    program = json.loads(as_json(report))["pe"]
+    assert (len(program["sections"]), len(program["imports"])) == (51, 21)
+
+
+def test_names_in_a_program_cannot_change_the_report():
+    data = windows_program([("\x1b[2J\n\x9b", "rwx", RETURN)], imports={"a\n\x1b.dll": ["x"]})
+    text = as_text(examine("a", "a", data))
+    assert text.replace("\n", "").isprintable()
+    assert r"\x1b[2J\n\x9b" in text
+    assert as_json(examine("a", "a", data))[:-1].isprintable()
+
+
+def test_a_damaged_program_is_a_problem():
+    report = examine("a", "a", pe()[:100])
+    assert report.pe is None
+    assert (
+        as_text(report).splitlines()[-1].startswith("  problem           this Windows program is")
+    )
+    assert json.loads(as_json(report))["problems"] == report.problems != []
 
 
 def test_json_is_only_ascii():

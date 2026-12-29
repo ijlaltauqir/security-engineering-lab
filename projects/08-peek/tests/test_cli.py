@@ -85,6 +85,16 @@ def test_a_file_that_was_not_read_is_in_the_json(run):
     assert "cannot read" in err
 
 
+@pytest.mark.parametrize("form", ["text", "json"])
+def test_a_program_that_was_only_read_in_part(run, form):
+    # The report is there, but a script must not think that it is complete.
+    Path("damaged.exe").write_bytes(pe()[:100])
+    code, out, err = run(f"--format={form}", "damaged.exe", "demo/notes.txt")
+    assert (code, err) == (cli.EXIT_INCOMPLETE, "")
+    assert "this Windows program is damaged" in out
+    assert "demo/notes.txt" in out
+
+
 def test_standard_input_has_no_name_to_check(run):
     # unzip -p mail.zip | peek -
     code, out, _ = run("--format=json", "-", stdin=pe())
@@ -193,7 +203,7 @@ def test_the_file_does_not_change():
 def test_the_examples_in_the_readme(run):
     example = re.compile(r"^\$ peek (demo/\S+)\n(.*?)(?=^\$|^```)", re.M | re.S)
     examples = example.findall(README.read_text())
-    assert len(examples) == 3
+    assert len(examples) == 4
     for argument, shown in examples:
         (path,) = Path().glob(argument)  # the shell does this
         assert shown == run(str(path))[1]
