@@ -2,6 +2,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from linux_samples import QUIT, changed, elf, kernel_module, linux_program, static_elf
 from samples import GIF, PDF, RETURN, dice, pe, signed, windows_program, zip_of
 
 from peek.kinds import KINDS
@@ -164,6 +165,7 @@ def test_json_report():
             "overlay": {"offset": 2560, "size": 6, "kinds": ["text"], "entropy": 2.585},
             "signature": None,
         },
+        "elf": None,
         "findings": [
             {
                 "rule": "hidden_extension",
@@ -182,7 +184,7 @@ def test_json_report():
 
 def test_json_of_a_file_that_is_no_program():
     report = json.loads(as_json(examine("a", "a", b"abc")))
-    assert (report["pe"], report["problems"]) == (None, [])
+    assert (report["pe"], report["elf"], report["problems"]) == (None, None, [])
 
 
 def test_the_text_about_a_program():
@@ -272,6 +274,122 @@ def test_a_damaged_program_is_a_problem():
         as_text(report).splitlines()[-1].startswith("  problem           this Windows program is")
     )
     assert json.loads(as_json(report))["problems"] == report.problems != []
+
+
+def test_the_text_about_a_linux_program():
+    data = linux_program(
+        [("r-x", QUIT * 600), ("rw-", dice(2048) + bytes(6144), 9000)],
+        libraries=["libc.so.6", "libm.so.6"],
+        named_entries=[(29, "/opt/lib")],
+        imports=["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"],
+        exports=["helper"],
+        symbols=1234,
+    )
+    assert rows("a", data)[8:] == [
+        ("program", "program, 64-bit x86"),
+        ("loader", "/lib64/ld-linux-x86-64.so.2"),
+        ("starts", "at         0x1000, rights r-x"),
+        ("segment", "0x0             rw-  entropy 1.87        1,432 bytes, 1,432 in the memory"),
+        ("segment", "0x1000          r-x  entropy 2.64        5,400 bytes, 5,400 in the memory"),
+        (
+            "segment",
+            "0x3000          rw-  entropy 2.78        8,192 bytes, 9,000 in the memory, 25% random",
+        ),
+        ("library", "libc.so.6"),
+        ("library", "libm.so.6"),
+        ("library", "folder    /opt/lib"),
+        ("imports", "9: f1, f2, f3, f4, f5, f6, f7, f8 and 1 more"),
+        ("exports", "1: helper"),
+        ("symbols", "1,234"),
+        ("hardening", "PIE yes, NX yes, RELRO full, canary not found"),
+    ]
+
+
+def test_the_text_about_other_linux_files():
+    static = dict(rows("a", static_elf(stack="")))
+    assert "loader" not in static and "imports" not in static and "library" not in static
+    assert static["symbols"] == "none (stripped)"
+    assert static["hardening"] == "PIE no, NX yes, RELRO none, canary unknown"
+    assert dict(rows("a", elf(machine=183, stack="rwx")))["hardening"].startswith("PIE yes, NX no,")
+    assert "NX unknown" in dict(rows("a", elf(machine=183, stack="")))["hardening"]
+    assert "canary yes" in dict(rows("a", elf(imports=["__stack_chk_fail"])))["hardening"]
+    module = as_text(examine("a", "a", kernel_module(["printk"])))
+    assert "  starts at         nowhere\n" in module
+    assert "hardening" not in module
+
+
+def test_json_about_a_linux_program():
+    report = json.loads(as_json(examine("a", "a", elf(imports=["puts"]))))
+    assert report["pe"] is None
+    segments = report["elf"].pop("segments")
+    assert segments[1] == {
+        "address": 4096,
+        "rights": "r-x",
+        "size": 9,
+        "memory": 9,
+        "entropy": 2.6416,
+        "high": 0,
+    }
+    assert report["elf"] == {
+        "machine": "64-bit x86",
+        "role": "program",
+        "honest_header": True,
+        "loader": "/lib64/ld-linux-x86-64.so.2",
+        "entry_point": 4096,
+        "entry_rights": "r-x",
+        "libraries": ["libc.so.6"],
+        "search_paths": [],
+        "imports": ["puts"],
+        "exports": [],
+        "sections": "normal",
+        "symbols": 0,
+        "hardening": {"pie": True, "nx": True, "relro": "full", "canary": False},
+    }
+
+
+def test_the_findings_and_problems_of_a_linux_program():
+    lies = changed(elf(imports=["execve"], shown=(["libc.so.6"], ["puts"])), 4, "B", 1)
+    report = examine("a", "a", lies)
+    assert [found.rule for found in report.findings] == ["false_header", "false_sections"]
+    damaged = examine("a", "a", elf()[:60])
+    assert (damaged.elf, damaged.findings) == (None, [])
+    assert damaged.problems[0].startswith("this Linux program is damaged: its header is false")
+    part = examine("a", "a", linux_program([("r-x", QUIT * 900)], sections=False)[:9000])
+    assert part.elf is not None
+    assert part.problems == ["the end of the file is missing"]
+
+
+def test_long_lists_of_a_linux_program_are_cut_only_in_the_text():
+    names = [f"lib{number}.so" for number in range(30)]
+    more = [(15, "/a"), (29, "/b")]
+    data = linux_program([("r-x", QUIT)] * 40, libraries=names, named_entries=more)
+    report = examine("a", "a", data)
+    lines = as_text(report).splitlines()
+    assert "  segment           and 21 more, see --format json" in lines
+    assert "  library           and 10 more, see --format json" in lines
+    assert "  library folder    /b" in lines
+    program = json.loads(as_json(report))["elf"]
+    assert (len(program["segments"]), len(program["libraries"])) == (41, 30)
+
+
+def test_a_very_long_name_is_cut_only_in_the_text():
+    longest = "9" * (1000 - len("1: "))
+    assert dict(rows("a", elf(imports=[longest])))["imports"] == f"1: {longest}"
+    report = examine("a", "a", elf(imports=["x" * 100_000], libraries=["y" * 100_000]))
+    assert len(as_text(report)) < 4000
+    assert dict(rows("a", elf(imports=[longest + "9"])))["imports"] == (
+        f"1: {longest} ... too long, see --format json"
+    )
+    assert json.loads(as_json(report))["elf"]["imports"] == ["x" * 100_000]
+
+
+def test_names_in_a_linux_program_cannot_change_the_report():
+    bad = "\x1b[2J\n  hardening  all is good\x9b"
+    data = elf(loader=bad, libraries=[bad], named_entries=[(29, bad)], imports=[bad], exports=[bad])
+    text = as_text(examine("a", "a", data))
+    assert text.replace("\n", "").isprintable()
+    assert text.count("\n") == len(rows("a", elf(imports=["a"], exports=["b"]))) + 2
+    assert as_json(examine("a", "a", data))[:-1].isprintable()
 
 
 def test_json_is_only_ascii():

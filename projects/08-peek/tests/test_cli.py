@@ -203,7 +203,7 @@ def test_the_file_does_not_change():
 def test_the_examples_in_the_readme(run):
     example = re.compile(r"^\$ peek (demo/\S+)\n(.*?)(?=^\$|^```)", re.M | re.S)
     examples = example.findall(README.read_text())
-    assert len(examples) == 4
+    assert len(examples) == 5
     for argument, shown in examples:
         (path,) = Path().glob(argument)  # the shell does this
         assert shown == run(str(path))[1]

@@ -1,14 +1,14 @@
 # peek
 
 Looks at a suspicious file without running it: what it is, its hashes, how random it is, what a Windows
-program is made of, and signs that it hides something. The first ten minutes of malware analysis, in one
-command.
+or Linux program is made of, and signs that it hides something. The first ten minutes of malware analysis,
+in one command.
 
-**In progress.** Today peek knows the format of a file, and it reads Windows programs. Linux programs,
-strings, YARA rules and a risk score are the next steps in the [roadmap](../../ROADMAP.md).
+**In progress.** Today peek knows the format of a file, and it reads Windows and Linux programs. Strings,
+YARA rules and a risk score are the next steps in the [roadmap](../../ROADMAP.md).
 
-These files are harmless. `python tests/samples.py demo` writes them. The only instruction in the Windows
-programs is "go back", which ends a program at once.
+These files are harmless. `python tests/samples.py demo` writes them. All that the programs in them can do
+is to end at once.
 
 ```console
 $ peek demo/invoice.pdf.exe
@@ -95,6 +95,46 @@ In a signature, there is a hash of the program. Anybody can copy the signature o
 file. A tool that only looks if there is one says "signed". peek calculates the hash and looks if it is in the
 signature.
 
+And this is a Linux program that lies:
+
+```console
+$ peek demo/backup
+demo/backup
+  type              Linux program or library (elf)
+  size              8,720 bytes
+  md5               7e6d26989ccd4e9a87c927d61fdc1f72
+  sha1              0443ca1a49cd37d306640850552fc082bf6637f9
+  sha256            c9116ca1a07bc0d4594dfc106c1d59a3aa6f753e20ff6e1763c44b9f6d027d12
+  begins            7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00  .ELF............
+  entropy           0.42 of 8
+  parts             20000001
+  program           program, 64-bit x86
+  loader            /lib64/ld-linux-x86-64.so.2
+  starts at         0x1000, rights r-x
+  segment           0x0             rw-  entropy 1.92          960 bytes, 960 in the memory
+  segment           0x1000          r-x  entropy 2.64            9 bytes, 9 in the memory
+  library           libc.so.6
+  imports           3: socket, connect, execve
+  symbols           none (stripped)
+  hardening         PIE yes, NX no, RELRO full, canary not found
+  false_sections    the sections show other libraries or functions than the ones that Linux uses (T1027)
+```
+
+Such a file has two lists of its parts. Linux starts a program with the list of **segments**. The list of
+**sections** is for compilers and debuggers, and Linux never looks at it. But many tools do. In this file, the
+sections show a harmless function: `nm -D demo/backup` and `readelf --dyn-syms demo/backup` print only `puts`.
+Linux uses `socket`, `connect` and `execve`. It is a real program, so you can check this:
+`chmod +x demo/backup` and then `LD_DEBUG=bindings ./demo/backup`. peek reads what Linux reads, and says that the two lists do not fit.
+
+**`hardening`** says how hard it is to use a bug in this program for an attack:
+
+| | Meaning |
+|---|---|
+| PIE | Linux puts the program at another random address each time |
+| NX | Nobody can run code on the stack. Here it is `no` |
+| RELRO | The addresses of the functions of other libraries become read-only. `partial` protects only some of them |
+| canary | A function notices that somebody wrote too much on the stack. `not found` is normal for many programs |
+
 The next name is a trick. On the screen, it is `photo_rcs.png`:
 
 ```console
@@ -124,6 +164,7 @@ ending is `.scr`, a Windows program. peek always prints such characters as a cod
 
 Needs Python 3.11 or newer. I tested it on Linux. It should run on macOS too, but not on Windows.
 The only dependency is [pefile](https://github.com/erocarrera/pefile), which reads the headers of Windows programs.
+For Linux programs there is none, see [below](#why-no-module-for-linux-programs).
 
 ```bash
 cd projects/08-peek
@@ -135,6 +176,7 @@ peek demo/*
 unzip -p mail.zip invoice.exe | peek -                  # the file never touches the disk
 peek --format json demo/* | jq -ac '[.sha256, .file]'   # -a, or a name could control the terminal
 peek --format json demo/*.exe | jq -a '.pe.imports'     # all functions, and not only the first four
+peek /usr/bin/* 2>/dev/null | grep 'NX no'              # programs with a dangerous stack
 ```
 
 | Option | Default | Meaning |
@@ -174,9 +216,23 @@ And in Windows programs:
 | `bad_signature` | T1036.001 | The signature is damaged, or it does not fit this file |
 | `hidden_in_signature` | T1027.009 | There are bytes behind the signature, and Windows still accepts it |
 
-It also shows the sections, the imports, the compile time, the overlay (bytes behind the program) and the
+For a Windows program, it also shows the sections, the imports, the compile time, the overlay (bytes behind the program) and the
 **imphash**. This is one hash for all imported functions in their order. Two programs from the same source code
 often have the same one, also if every other byte is different. So it helps to find relatives.
+
+And in Linux programs:
+
+| Finding | ATT&CK | Meaning |
+|---|---|---|
+| `writable_code` | T1027.002 | A segment can be written and run, so the program can make new code |
+| `packed` | T1027.002 | A segment for code is empty, or 25% of it or more is compressed or encrypted |
+| `strange_start` | T1027 | The first instruction is not in a segment for code |
+| `false_sections` | T1027 | The list for debuggers does not fit what Linux really uses |
+| `no_sections` | T1027.008 | This list is missing or damaged. The program runs, and many debuggers cannot open it |
+| `false_header` | T1027 | The header says 32 instead of 64 bits, or the wrong order of the bytes. Linux ignores this too |
+
+It also shows the segments, the libraries, the imported and exported functions, and the hardening. Weak
+hardening is not a finding: it makes a program easier to attack, but it is no sign that the program is evil.
 
 A finding is a fact with its evidence, and not a verdict. Honest files do this too, for example an
 installer that is a program with a ZIP archive behind it.
@@ -197,8 +253,11 @@ images (`.iso`). Everything else is `unknown data`, and this is a correct answer
 5. **Read a Windows program** (`pe.py`, `imports.py`, `signature.py`). pefile finds the headers, the sections and
    the imports. peek checks that no import is missing, finds the overlay, measures each section, and
    calculates the hash for the signature. This hash leaves out three places that change when somebody signs a file.
-6. **Find tricks** (`tricks.py`). Five simple rules about what `pe.py` has read.
-7. **Report** (`report.py`). SHA-256 is the name of a file for everybody. MD5 and SHA-1 are broken, because
+6. **Read a Linux program** (`elf.py`, `elffile.py`, `symbols.py`). `elffile.py` reads the raw tables, and
+   answers one question: which bytes will be at this address in the memory? `symbols.py` does what the loader of
+   Linux does, and finds the libraries and functions. `elf.py` puts it together, and compares it with the sections.
+7. **Find tricks** (`tricks.py`, `elftricks.py`). Simple rules about what the other files have read.
+8. **Report** (`report.py`). SHA-256 is the name of a file for everybody. MD5 and SHA-1 are broken, because
    two different files can have the same one. But old lists of malware still use them.
 
 ## Measured on real files
@@ -255,6 +314,43 @@ that I had to learn from the honest files:
 
 All 1,047 signatures that can be read fit their files, and none has hidden bytes.
 
+### Why no module for Linux programs?
+
+The plan was to use `pyelftools`. Then I made copies of a small program of mine, and changed one thing in each.
+Linux starts all of them:
+
+| What I changed | Linux | `readelf` 2.42 | `pyelftools` 0.33 |
+|---|---|---|---|
+| The header says 32 bits | Runs | No libraries | No libraries |
+| The header says another order of the bytes | Runs | Error | Error |
+| The list of sections is damaged | Runs | An error, but still shows the libraries | Error |
+| The table for the loader has a false place in the file. Linux uses only its address | Runs | **No libraries, and no warning** | **No libraries, and no warning** |
+
+These tools read what the file says about itself. For triage, only what Linux does is important. An ELF file has
+simple tables, so peek reads them itself, in the same way as Linux. The other tools were good for something else:
+they are independent, so I could compare my results with theirs.
+
+### Linux programs
+
+I took all 5,297 ELF files of one Linux computer, and 417 more for other processors: from packages on PyPI, and
+some that I compiled myself. Together these are 15 kinds of machines, such as ARM, MIPS and IBM Z. For all 5,714
+files, peek and `readelf` have the same segments, start, loader, libraries, folders, imported and exported
+functions, and hardening.
+
+There are 6 findings in all of them. Four are test files of Go: programs without any code, so their start really
+is nowhere. And two are files for SPARC, where the loader writes code into the program. What I had to learn from the honest files:
+
+| What I thought | What the files say | Now |
+|---|---|---|
+| A table is in one segment | In the Python of the Google Cloud SDK, the names begin in one segment and go on in the next one. My version found no libraries | peek follows the memory, and not the file |
+| The table of hashes looks the same everywhere | On IBM Z, its numbers can have 8 bytes instead of 4. I had names that do not exist. [LIEF](https://lief.re), another module, still has them | Fixed |
+| Compressed parts in the code mean packed | 53 files have some, up to 16%. In 51 of them, the compiler put other data into the same segment as the code | It is a finding from 25% on. A smaller part is only in the line of the segment |
+| An empty segment for code means packed | 275 files have only names for debuggers, and all their code is empty | peek knows these files |
+| A program without a canary is badly made | 36% have none, for example most files in Rust, and small libraries that do not need one | `not found`, and not `no` |
+
+A program that has all its libraries inside always has a canary, because the libraries have one. So there, peek
+says `unknown`.
+
 ## An attacker against peek
 
 | Attack | Result |
@@ -276,6 +372,14 @@ All 1,047 signatures that can be read fit their files, and none has hidden bytes
 | Zeros in the section with the encrypted code | Still found, because each section is also measured in 64 parts |
 | A function that Windows loads later (`delayed import`), so that it is not in the normal list | It is in the report |
 | 326,000 Windows programs with random damage | No crash |
+| A Linux program with false sections, a false header, or none of the two | The report shows what Linux uses, and the lie is a finding |
+| A table of hashes that is too short, so that the program seems to need no functions | Still found. The loader must also have a list of the places where it writes the addresses, and peek reads this too |
+| A library that is not in the normal list, but in one of four other entries (`AUDIT`, `FILTER` and two more) | It is in the report. Linux loads it too |
+| Two segments at the same address. Linux takes the later one, and other tools perhaps show the other one | A `problem` and exit code 3. No compiler does this |
+| 4,000,000 imported functions in 100 MB | 9 seconds, 474 MB |
+| 2,000,000 functions that all have the same name of 40 MB | 5 seconds, and exit code 3. The text report cuts such a name |
+| 1,000 segments that are all the same 99 MB. My first version copied them only to count them, and needed 38 seconds | 6 seconds, and exit code 3 |
+| 300,000 Linux programs with random damage | No crash |
 
 ## Security decisions
 
@@ -288,6 +392,7 @@ All 1,047 signatures that can be read fit their files, and none has hidden bytes
 | `{\rt` is enough for RTF, and not `{\rtf1` | Word opens `{\rtxyz` too, and malware uses this |
 | A damaged Windows program is `DOS program, or a damaged Windows program` | "Unknown" would hide that somebody tried |
 | If the list of imports is not complete, this is a `problem` with exit code 3 | A list that stops too early looks like a harmless program |
+| For Linux programs, it reads what Linux reads. The sections are only there to compare | An attacker can write there what he wants, and the program still runs |
 | `fits this file`, and never `valid` | peek does not check who signed it. A thief can have a real certificate too |
 | No part is smaller than 1,024 bytes | 256 random bytes have only 7.2, because there are not enough of them |
 
@@ -305,6 +410,14 @@ All 1,047 signatures that can be read fit their files, and none has hidden bytes
 - I could not try anything on Windows itself. So what I say about Windows comes from documentation, and not from a test.
 - I tested the tricks with harmless files that I built, and with one real packed program, `upx.exe`. Not with
   real malware.
+- For Linux, I could test the lies on a real system: Linux 6.18 with glibc on 64-bit x86. For other machines, I only
+  compared the results with `readelf`. If a file for another machine says nothing about the stack, NX is `unknown`.
+- I did not test with a Linux program that is really packed. A program with a lot of normal data between the
+  encrypted parts stays under the 25%. The line of the segment still shows the smaller number.
+- peek does not look for bytes behind the end of a Linux program. Only the line `parts` can show them.
+- Programs for SPARC can have `writable_code`, because the loader writes code there.
+- A canary that is there says only that *one* function uses it.
+- If a program loads a library later with `dlopen`, it is not in the list.
 - Base64 hides from the entropy. It never has more than 6, like machine code. So does encrypted data with
   many normal bytes mixed in.
 - It knows few formats. For a name such as `song.mp3`, it cannot say if the content fits.
@@ -312,7 +425,7 @@ All 1,047 signatures that can be read fit their files, and none has hidden bytes
 - A tar archive from before 1988 is `unknown data`.
 - Programs do not agree on damaged ZIP archives. Java refuses `cat.gif` if there is other text behind it,
   and peek still calls it a Java program.
-- The whole file is in memory. 100 MB of UTF-16 text need 326 MB. Every 100 MB need 3 to 4 seconds, and
+- The whole file is in memory. 100 MB of UTF-16 text need 326 MB, and a hostile Linux program 474 MB. Every 100 MB need 3 to 4 seconds, and
   a Windows program up to 9, because the sections are measured too.
 - Reading changes the access time of a file on some systems. For evidence, work on a copy.
 
@@ -322,8 +435,10 @@ All 1,047 signatures that can be read fit their files, and none has hidden bytes
 pytest
 ```
 
-The tests build every file in code, and no real malware is in this repository.
+The tests build every file in code, and no real malware is in this repository. On 64-bit x86, they also start
+some of the Linux programs, to see that Linux really accepts the lies. These programs only end with 0.
 I also broke the code in 837 small ways, to see if a test notices. 761 are noticed. The other 76 are
 mostly the texts of descriptions and help, and changes that make no difference. And 463,728 files with
 random damage did not crash it. For the part about Windows programs, there were 367 changes, and the tests noticed
-315. After that, I added tests for the real gaps.
+315. After that, I added tests for the real gaps. For Linux programs, it was 611 of 663. Most of the others are
+the numbers of rare machines, and changes that make no difference.

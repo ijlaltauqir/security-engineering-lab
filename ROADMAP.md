@@ -79,12 +79,13 @@ Teaches: attacker behaviour, isolation, treating all input as hostile. Listens o
 
 ## 08 peek (Hard)
 
-Static malware triage. Python with `pefile`, `pyelftools` and `yara-python`. Never runs a sample.
+Static malware triage. Python with `pefile` and `yara-python`. Never runs a sample. `pyelftools` was also
+the plan, but it believes lists that Linux ignores. The project README has the details.
 Teaches: executable formats, packing, indicators. Tests use harmless generated files only, never real malware.
 
 - [x] File identification, hashes, size limits and entropy for any file.
 - [x] PE analysis: headers, sections, imports, compile time, imphash, overlay, signature present or not.
-- [ ] ELF analysis: segments, symbols, linked libraries, and hardening flags (PIE, NX, RELRO, canary).
+- [x] ELF analysis: segments, symbols, linked libraries, and hardening flags (PIE, NX, RELRO, canary).
 - [ ] ASCII and UTF-16 strings with extraction and defanging of URLs, IPs, paths and registry keys.
 - [ ] YARA rules and capability hints from imports, mapped to ATT&CK, each with its evidence.
 - [ ] Explainable risk score, JSON and HTML reports, parsing in a resource-limited subprocess, README.

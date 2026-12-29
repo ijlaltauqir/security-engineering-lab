@@ -3,6 +3,55 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-30: 08 peek, what is inside a Linux program?
+
+**Built:** `peek` now reads Linux programs (ELF files) too, still without running them. It shows the segments with their rights, the
+libraries, the imported and exported functions, and the hardening: PIE, NX, RELRO and canary. There are six findings, for example
+`packed` and `false_sections`. There are 1,182 tests now, before there were 727.
+
+**Main idea:** an ELF file has two lists of its parts. Linux starts a program with the list of *segments*. The list of *sections* is for
+compilers and debuggers, and Linux never looks at it. But many tools do. So an attacker can write lies there, and the program still
+runs. I built `demo/backup`: `nm` and `readelf` say that it needs only `puts`. Linux gives it `socket`, `connect` and `execve`.
+peek reads what Linux reads, then compares it with the sections, and a difference is a finding.
+
+**Hardening:** four things make a bug harder to use for an attack. *PIE*: the program is at another random address each time. *NX*:
+nobody can run code on the stack. *RELRO*: the table with the addresses of functions becomes read-only. *Canary*: a secret number on
+the stack. If it is changed at the end of a function, somebody wrote too much, and the program stops.
+
+**Security point:** the plan was to use the module pyelftools. First I tried it with copies of a small program of mine, with one wrong
+number in each. Linux started all of them. For one copy, pyelftools and `readelf` showed no libraries, and gave no warning. Such a file
+looks harmless. The tables of an ELF file are simple, so I read them myself, in the same way as Linux. I still used the other
+tools: they are independent, so I could compare my results with theirs.
+
+**Mistakes, found by trying it:** I compared peek with `readelf` on 5,714 honest files for 15 kinds of machines. Now both say the same.
+But first:
+
+- In the Python of the Google Cloud SDK, the table of names begins in one segment and goes on in the next one. My version found no libraries.
+- On IBM Z, one table has numbers of 8 bytes, and not 4. I showed names that do not exist. The module LIEF makes the same mistake.
+- I thought that compressed parts in the code mean "packed". But 53 honest files have some, up to 16%. So this is a finding from 25% on.
+- My own first test programs crashed when I started them. peek could read them, but they were no real programs. Now a test starts them on
+  Linux, so I know that the lies in them really work.
+- With 1,000 segments that are all the same 99 MB, peek needed 38 seconds, because it copied them only to count them. Now it is 6 seconds.
+
+I broke the new code in 666 small ways, and the tests noticed 600. I added tests for the real gaps, and now it is 611 of 663.
+300,000 programs with random damage did not crash it. In all honest files, there are only 6 findings.
+
+**What does not work:** I wanted to try it with a Linux program that is really packed. The safety check of Claude Code stopped the
+download, so I did not do this. An attacker can also put much normal data between the encrypted parts and stay under the 25%. And I
+could test the lies only on 64-bit x86.
+
+**Can you explain it?**
+1. Linux ignores the list of sections. Why do compilers write it, and what does an attacker win if he changes or removes it?
+2. Why does peek say that the canary is `unknown` if a program has all its libraries inside? And why `not found`, and not `no`?
+3. The table of hashes could say that a program needs no functions. Where does peek look too, and why can an attacker not make this
+   other list shorter?
+
+**Try it yourself:** in `projects/08-peek`, run `rm -rf demo`, `python tests/samples.py demo` and `chmod +x demo/backup`. Compare `nm -D demo/backup` with
+`peek demo/backup`. Now ask Linux who is right: `LD_DEBUG=bindings demo/backup`. Then write a small C program with `char name[20];` and `fgets`, and
+build it two times: `gcc -o strong hello.c`, and `gcc -no-pie -z execstack -z norelro -fno-stack-protector -o weak hello.c`. What does `peek strong weak`
+say about the hardening? At last, change the last line of `count_symbols` in `symbols.py` to `return count_hash(file, entries)`, and run
+`pytest`. 12 tests fail. What could an attacker hide now?
+
 ## 2026-12-29: 08 peek, what is inside a Windows program?
 
 **Built:** `peek` now reads Windows programs (PE files), still without running them. It shows the sections with their rights, the

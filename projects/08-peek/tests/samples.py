@@ -1,4 +1,4 @@
-"""Build harmless files in code. The programs in them have only one instruction: go back.
+"""Build harmless files in code. All that the programs in them can do is to end at once.
 
 python tests/samples.py FOLDER     writes the files of the README
 """
@@ -10,6 +10,8 @@ import struct
 import sys
 import zipfile
 from pathlib import Path
+
+from linux_samples import elf
 
 RETURN = b"\xc3"  # the machine code for "go back". It ends the program at once
 RIGHTS = {"r": 0x4000_0000, "w": 0x8000_0000, "x": 0x2000_0000}
@@ -180,6 +182,12 @@ DEMO = {
     ),
     "cat.gif": GIF + zip_of("META-INF/MANIFEST.MF", "Main.class"),
     "photo_\u202egnp.scr": pe(),
+    # The list of sections shows one harmless function. Linux uses another list.
+    "backup": elf(
+        imports=["socket", "connect", "execve"],
+        shown=(["libc.so.6"], ["puts"]),
+        stack="rwx",
+    ),
     "notes.txt": b"Nothing to see here.\n",
 }
 

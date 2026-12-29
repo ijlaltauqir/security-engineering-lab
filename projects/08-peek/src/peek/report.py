@@ -8,6 +8,8 @@ import time
 from dataclasses import asdict, dataclass
 
 from peek.disguise import Finding, find_disguises
+from peek.elf import LinuxProgram, read_elf
+from peek.elftricks import find_elf_tricks
 from peek.entropy import HIGH, SMALLEST_PART, measure
 from peek.identify import identify
 from peek.kinds import KINDS, Kind
@@ -19,6 +21,7 @@ from peek.tricks import find_tricks, shorten
 HASHES = ("md5", "sha1", "sha256")
 BEGINNING = 16  # as many bytes as one line of a hex editor
 MOST_ROWS = 20  # of sections or libraries in the text. The JSON has all of them
+LONGEST_ROW = 1000  # a hostile file can have a function with a name of 40 MB
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +34,7 @@ class Report:
     entropy: float
     parts: list[float]  # the entropy of up to 64 equal parts
     pe: Program | None
+    elf: LinuxProgram | None
     findings: list[Finding]
     problems: list[str]  # what could not be read. Then the report is not complete
 
@@ -42,6 +46,12 @@ def examine(file: str, name: str | None, data: bytes) -> Report:
     program, problems = read_program(data) if KINDS["pe"] in kinds else (None, [])
     if program:
         findings += find_tricks(program)
+    linux_program = None
+    if KINDS["elf"] in kinds:
+        linux_program, more_problems = read_elf(data)
+        problems += more_problems
+    if linux_program:
+        findings += find_elf_tricks(linux_program)
     return Report(
         file=file,
         size=len(data),
@@ -54,6 +64,7 @@ def examine(file: str, name: str | None, data: bytes) -> Report:
         entropy=entropy,
         parts=parts,
         pe=program,
+        elf=linux_program,
         findings=findings,
         problems=problems,
     )
@@ -71,9 +82,11 @@ def as_text(report: Report) -> str:
     rows.append(("parts", "".join(str(round(part)) for part in report.parts)))
     if report.pe:
         rows += _describe_program(report.pe)
+    if report.elf:
+        rows += _describe_linux_program(report.elf)
     rows += [(found.rule, f"{found.evidence} ({found.technique})") for found in report.findings]
     rows += [("problem", problem) for problem in report.problems]
-    lines = [report.file, *(f"  {label:<16}  {value}" for label, value in rows)]
+    lines = [report.file, *(f"  {label:<16}  {_shorten_row(value)}" for label, value in rows)]
     return "\n".join(printable(line) for line in lines) + "\n"
 
 
@@ -88,6 +101,7 @@ def as_json(report: Report) -> str:
             "entropy": round(report.entropy, 4),
             "parts": [round(part, 2) for part in report.parts],
             "pe": asdict(report.pe) if report.pe else None,
+            "elf": asdict(report.elf) if report.elf else None,
             "findings": [asdict(found) for found in report.findings],
             "problems": report.problems,
         }
@@ -150,6 +164,43 @@ def _describe_program(program: Program) -> list[tuple[str, str]]:
     return rows
 
 
+def _describe_linux_program(program: LinuxProgram) -> list[tuple[str, str]]:
+    rows = [("program", f"{program.role}, {program.machine}")]
+    if program.loader:
+        rows.append(("loader", program.loader))
+    where = f"0x{program.entry_point:x}, rights {program.entry_rights}"
+    rows.append(("starts at", where if program.entry_point else "nowhere"))
+    rows += _cut(
+        [
+            (
+                "segment",
+                f"0x{segment.address:<12x}  {segment.rights}  entropy {segment.entropy:.2f}  "
+                f"{segment.size:>11,} bytes, {segment.memory:,} in the memory"
+                + (f", {segment.high:.0%} random" if segment.high else ""),
+            )
+            for segment in program.segments
+        ]
+    )
+    rows += _cut([("library", name) for name in program.libraries])
+    rows += _cut([("library folder", path) for path in program.search_paths])
+    for label, names in (("imports", program.imports), ("exports", program.exports)):
+        if names:
+            rows.append((label, f"{len(names):,}: {shorten(names, 8)}"))
+    rows.append(("symbols", f"{program.symbols:,}" if program.symbols else "none (stripped)"))
+    if hardening := program.hardening:
+        answers = {True: "yes", False: "no", None: "unknown"}
+        # Not "no": small programs do not need one, and Go and Rust normally do not use it.
+        canary = {True: "yes", False: "not found", None: "unknown"}[hardening.canary]
+        rows.append(
+            (
+                "hardening",
+                f"PIE {answers[hardening.pie]}, NX {answers[hardening.nx]}, "
+                f"RELRO {hardening.relro}, canary {canary}",
+            )
+        )
+    return rows
+
+
 def _describe_time(program: Program) -> str:
     if program.reproducible:
         return "unknown. There is a checksum in the place of the time (reproducible build)"
@@ -166,6 +217,12 @@ def _cut(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
     if more <= 0:
         return rows
     return [*rows[:MOST_ROWS], (rows[0][0], f"and {more:,} more, see --format json")]
+
+
+def _shorten_row(value: str) -> str:
+    if len(value) <= LONGEST_ROW:
+        return value
+    return f"{value[:LONGEST_ROW]} ... too long, see --format json"
 
 
 def _hex_line(data: bytes) -> str:
