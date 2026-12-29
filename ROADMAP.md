@@ -82,7 +82,7 @@ Teaches: attacker behaviour, isolation, treating all input as hostile. Listens o
 Static malware triage. Python with `pefile`, `pyelftools` and `yara-python`. Never runs a sample.
 Teaches: executable formats, packing, indicators. Tests use harmless generated files only, never real malware.
 
-- [ ] File identification, hashes, size limits and entropy for any file.
+- [x] File identification, hashes, size limits and entropy for any file.
 - [ ] PE analysis: headers, sections, imports, compile time, imphash, overlay, signature present or not.
 - [ ] ELF analysis: segments, symbols, linked libraries, and hardening flags (PIE, NX, RELRO, canary).
 - [ ] ASCII and UTF-16 strings with extraction and defanging of URLs, IPs, paths and registry keys.

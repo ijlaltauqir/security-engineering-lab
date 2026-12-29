@@ -3,6 +3,52 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-29: 08 peek, what is this file?
+
+**Built:** `peek FILE` looks at a suspicious file and never runs it. It says what the file really is, its three hashes, how random
+its bytes are, and if it pretends to be something else, for example `invoice.pdf.exe`. This is the first part of project 08.
+What is inside a Windows or Linux program comes in the next entries. There are 364 tests.
+
+**Main idea:** the sender chose the name of the file, so the name proves nothing. Most formats have fixed first bytes: a
+Windows program begins with `MZ`, a PDF with `%PDF-`. peek looks only at the content to find the type. Then it
+compares this with the name, and a difference is a finding.
+
+**One file can be two things.** A picture is read from its beginning, and a ZIP archive from its end. So I put a small Java
+program behind a picture. Chromium shows the picture, the command `file` says "GIF image", and `java -jar cat.gif` prints
+"hello from the picture". This is why `identify()` returns a list, and not one answer.
+
+**Entropy:** this number says how evenly a file uses the 256 possible bytes. 0 is always the same byte, 8 is like dice. Encrypted
+malware is near 8. But if somebody adds many zeros, the number for the whole file is small again. So peek also cuts the
+file into 64 parts and prints one digit for each: `88888888000000...`. The zeros cannot hide the 8s.
+
+**Security point:** many scanners skip a large file without a word, and attackers know this. They add gigabytes of zeros. In
+peek, a file that is too large is an error with exit code 3. "I did not look" must never look like "I found nothing".
+
+**Mistakes, found by trying it:** I ran it on about 270,000 honest files of a Linux computer, and compared it with `file`.
+
+- The first version had 1,867 findings, and almost all of them were false alarms. 1,535 were empty files such as `__init__.py`. In `zip.js`, it thought
+  that `.zip` is a hidden ending. Now there are 48, and there the name really does not fit.
+- I wrote "not usual for this type" when a program has a part with high entropy. Then I measured it: 19% of the honest Linux programs
+  have one, mostly compressed debug information. So this sentence is gone.
+- I broke the code in 837 small ways. First, the tests noticed only 660. One gap was dangerous: in Python, `data[-30:]` is no
+  error, it is the end. A false ZIP can say that its list begins before the file. The code was right, but no test was there.
+  Now they notice 761. The others are mostly the texts of descriptions.
+
+100 MB need 3 to 4 seconds, also with a ZIP archive that has 2 million entries. The module `zipfile` from Python needs 882 MB of
+memory for it, and peek 116 MB, because it reads one name at a time and forgets it. 463,728 files with random damage did not crash it.
+
+**What does not work:** no finding does not mean harmless. A Word document with an evil macro is only "Office document". And encrypted
+data written as Base64 has an entropy of 6, like normal machine code.
+
+**Can you explain it?**
+1. Why is a ZIP archive read from its end, and why does this help an attacker?
+2. Why do 256 random bytes have an entropy of only about 7.2, and not 8? What does this mean for very small files?
+3. MD5 is broken. Why does peek still print it, and for what must you never use it?
+
+**Try it yourself:** in `projects/08-peek`, run `python tests/samples.py demo` and `peek demo/*`. Then make your own disguise:
+`cp /usr/bin/gzip photo.png` and `peek photo.png`. Now write `count = 1` in the function `measure` in `entropy.py`, and look at
+`demo/invoice.pdf.exe` again. What can the attacker hide now? Then run `pytest`. 9 tests fail.
+
 ## 2026-12-29: 07 honeytrap, a closed container
 
 **Built:** `docker compose up --build --detach` starts the honeypot in a container with walls around it. It is not root, it has no

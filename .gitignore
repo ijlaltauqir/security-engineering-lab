@@ -21,3 +21,5 @@ build/
 *.pcapng
 # the log of a honeypot has addresses and passwords of real people
 events*.jsonl
+# the demo files of peek look like malware, and an antivirus could complain
+projects/08-peek/demo/
