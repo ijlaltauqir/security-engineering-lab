@@ -16,6 +16,8 @@ build/
 .vaultlite-*
 *.sqlite3
 *.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 # real network traffic is personal data
 *.pcap
 *.pcapng

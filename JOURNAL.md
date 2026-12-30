@@ -3,6 +3,53 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-30: 09 minisiem, one form for all events
+
+**Built:** the first part of a small SIEM. `minisiem add` stores events in SQLite, `search` finds them by a word, a field or a time, and
+`prune` deletes the old ones. Every event has the same names, for example always `source.ip`. There are 868 tests.
+
+**Main idea:** an attack is often in more than one log, and each program has other names for the same thing: `rhost`, `src_ip`, `client`. A rule
+would have to know all of them. So every event is changed to one form first. This is called *normalisation*. The names are not mine. They are from
+the Elastic Common Schema, which many tools know.
+
+**The search** works like the index at the end of a book: for each word, SQLite knows the events. So a rare word in 1,000,000
+events needs 0.1 seconds. The part of SQLite that does this is called FTS5.
+
+**Security point:** the attacker writes a part of the log, for example the user name. So a strange text is never an error. If it were, he would
+choose a name that makes his own event disappear. But a wrong field name or type comes from the program that sends the event, and this is an
+error. And there are two times: `@timestamp` says when it happened, but the sender can lie. `event.ingested` says when it arrived, and only minisiem
+writes it. `prune` uses only the second one.
+
+**Mistakes, found by trying it:**
+
+- "Deleted" was not deleted. I stored a name, deleted the event, and looked for the name in the bytes of the file. It was still there, also with the option of
+  SQLite that writes zeros over deleted data. The index of all words keeps a word and only notes that it is deleted. The command `optimize` really removes it.
+- `café` could not be found if it was in a list, such as the tags. SQLite returned the list as JSON, and there it is `caf\u00e9`. All normal tests
+  were green. I found it with 300 random searches, compared with a simple loop over all events.
+- My first index could never be repaired. FTS5 wanted to read the texts again from a view, but it does not allow my kind of view. This was an
+  error only when a test checked the index. Now the index has no such promise, and a test compares it word by word with a new one.
+- A search for `...` found nothing, and this looks like "there is no such event". Now it is an error, and so is a wrong name in `--where`.
+- One of my tests could not fail. It was for `minisiem search | head`, but this computer has a setting that switches off the buffer of Python. So the problem
+  was never there. I saw it only because I removed the line, and the test was still green.
+
+I broke the code in 766 small ways, and the tests notice 665. 116,000 events with random damage or hostile text did not crash it. All tests also pass with
+Python 3.11 and 3.12, which have an older SQLite here.
+
+**What does not work:** it only reads events that already have these names. Collectors for real logs are the next task. A false time in the past
+is stored as it is, because old logs are normal. If somebody uses `add` twice with the same file, every event is there twice. And who
+can write to the database can also delete from it.
+
+**Can you explain it?**
+1. An attacker can choose `@timestamp`. What does he win with the year 1970, if `prune` believes him? And what with 2099?
+2. The database is full. minisiem refuses new events and keeps the old ones. What would an attacker do if it deleted the oldest ones? And what
+   can he do now?
+3. Why is there a `?` for the value in the SQL, but not for the name of the field? What stops an attack with the name?
+
+**Try it yourself:** in `projects/09-minisiem`, run `python tests/samples.py events.jsonl`, `minisiem add events.jsonl --db siem.sqlite3` and
+`minisiem search deploy --db siem.sqlite3`. Which event is no login? Then write
+`{"@timestamp": "2026-12-30T08:00:00Z", "user.name": "root", "user": {"name": "bob"}}` into `a.jsonl` and add it. What does minisiem say, and why is it not
+enough to take one of them? At last, remove the line with `optimize` in `storage.py`, and run `pytest`. One test fails. Which word does it find, and where?
+
 ## 2026-12-30: 08 peek, which file first? (peek is done)
 
 **Built:** `peek` now adds up a score, for example `75 of 100, high: 40 hidden_extension, 15 packed, 10 writable_code, 10 few_imports`. With
