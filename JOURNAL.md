@@ -3,6 +3,54 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-30: 08 peek, which file first? (peek is done)
+
+**Built:** `peek` now adds up a score, for example `75 of 100, high: 40 hidden_extension, 15 packed, 10 writable_code, 10 few_imports`. With
+`--format html`, there is one page for all files, the worst one first. And the parsers run in a second process that has nearly no rights.
+There are 1,817 tests now, before there were 1,653. Project 08 is finished.
+
+**Main idea of the score:** it is only a sum. The table is in `score.py`, and everybody can check the number with a pencil. No finding alone
+is `high`, because every rule can be wrong. And if a part of the file was not read, the level is `unknown` and never `low`.
+
+**Main idea of the second process:** a parser that reads hostile files can have a bug, and then the attacker is in my program. So the program
+that reads the file should have nothing worth stealing. `worker.py` makes a copy of the process with `fork`. The copy closes everything except
+one pipe, and tells Linux: no new files, no new processes, and only so much memory and time. Then it reads the file, sends the report, and ends.
+Browsers do the same with web pages.
+
+**Security point:** the answer of the second process is hostile too. The usual way in Python is `pickle`, but opening a pickle can run code.
+One test does this with a real pickle: it makes a folder. So the report comes as JSON, and `message.py` checks the type of every value.
+
+**Mistakes, found by trying it:**
+
+- With no new processes allowed, nothing worked for a normal user: YARA-X starts a thread for its clock, and Linux counts threads too. As root, everything was
+  fine, because Linux does not obey this limit for root. If I had only tested as root, nobody else could use peek. Now the clock starts before
+  the limit, and I ran all tests as a normal user too.
+- The limit for the time did not stop a process that only sleeps. Linux counts only the time when it calculates. So the first process has a clock too.
+- After half of an answer and then silence, the error said "sent too much". This was wrong, and a test found it.
+- If the second process ended with signal 40, `peek` itself crashed, because Python has no name for this signal. A hijacked process can choose any
+  number, and then all other files would have no report. No test noticed this. I saw it when I read the code again.
+- I wrote in the README that a score can only go up. This is false: who avoids a finding also avoids its points. I corrected it.
+- My test for a process without a parent found itself: it searched all processes for a text, and my own command had this text in it.
+
+I measured 38,424 honest files. None is `high`, and six are `medium`. Three of them really are packed. The others are more interesting: `pandoc` knows
+all commands of PowerShell, because it gives source code its colors, and one of them is `Clear-EventLog`. Chrome knows where browsers keep passwords,
+because it is one. And `pnpm.exe` is `node.exe` with other code in it, so the signature does not fit any more. I broke the new code in 567 small ways. In the first
+run, the tests noticed 438, and now 510. In a real browser, I put a script into the page by hand, and the policy of the page stopped it.
+
+**What does not work:** I chose the points by hand, and I have no malware. So I know that there are few false alarms, but not how much malware gets
+`high`. The second process is no sandbox as in a browser: if a file takes it over, it can still end my other programs, and lie about its own file. For
+real malware, use a virtual machine. When there is no memory left, the Python of my test computer ends at once, so I could not see the
+better error message with a real file there. And it needs Linux now. I could not try it on macOS.
+
+**Can you explain it?**
+1. Why is `pickle` dangerous here, although my own program has written the other side? What can a hijacked process still do with JSON?
+2. `RLIMIT_NOFILE` is 0. Why does this also stop a connection to the internet? And why can the process still send its report?
+3. Why does `packed` have only 15 points, but `delete_backups` 50? What would go wrong if `packed`, `writable_code`, `few_imports` and `upx` had 40 each?
+
+**Try it yourself:** in `projects/08-peek`, run `python tests/samples.py demo` and `peek --format html demo/* > report.html`, and open the page. Then add
+`os.abort()` as the first line of `examine` in `report.py`, and `import os` at the top. What does `peek demo/notes.txt` say, and what is the exit code
+(`echo $?`)? Why does every file fail now, and not only one? Then look for `examine(` in `worker.py`.
+
 ## 2026-12-30: 08 peek, what can this program do?
 
 **Built:** `peek` now says what a program can do, for example `can read the clipboard: GetClipboardData (T1115)`. It also searches every

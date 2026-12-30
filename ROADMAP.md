@@ -89,7 +89,7 @@ Teaches: executable formats, packing, indicators. Tests use harmless generated f
 - [x] ELF analysis: segments, symbols, linked libraries, and hardening flags (PIE, NX, RELRO, canary).
 - [x] ASCII and UTF-16 strings with extraction and defanging of URLs, IPs, paths and registry keys.
 - [x] YARA rules and capability hints from imports, mapped to ATT&CK, each with its evidence.
-- [ ] Explainable risk score, JSON and HTML reports, parsing in a resource-limited subprocess, README.
+- [x] Explainable risk score, JSON and HTML reports, parsing in a resource-limited subprocess, README.
 
 ## 09 minisiem (Hard)
 

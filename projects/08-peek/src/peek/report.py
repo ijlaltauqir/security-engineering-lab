@@ -17,6 +17,8 @@ from peek.indicators import Indicator, defang, find_indicators
 from peek.kinds import KINDS, Kind
 from peek.pe import Program, read_program
 from peek.rules import find_rules
+from peek.score import MAXIMUM, Score, rate
+from peek.strings import MOST as MOST_STRINGS
 from peek.strings import Text, find_strings
 from peek.tricks import find_tricks, shorten
 
@@ -46,6 +48,10 @@ class Report:
     strings: list[Text] | None  # None if nobody asked for them
     findings: list[Finding]
     problems: list[str]  # what could not be read. Then the report is not complete
+
+    @property
+    def score(self) -> Score:
+        return rate(self.findings, self.capabilities, complete=not self.problems)
 
 
 def examine(file: str, name: str | None, data: bytes, shortest: int | None = None) -> Report:
@@ -97,6 +103,12 @@ def examine(file: str, name: str | None, data: bytes, shortest: int | None = Non
 
 
 def as_text(report: Report) -> str:
+    lines = [report.file, *(f"  {label:<16}  {value}" for label, value in describe(report))]
+    return "\n".join(printable(line) for line in lines) + "\n"
+
+
+def describe(report: Report, most_strings: int = MOST_STRINGS) -> list[tuple[str, str]]:
+    """Return the report as rows for a person. No address in them can be opened with a click."""
     rows = [("type", _describe(report.kinds[0]))]
     rows += [("also", _describe(kind)) for kind in report.kinds[1:]]
     rows.append(("size", f"{report.size:,} bytes"))
@@ -115,14 +127,20 @@ def as_text(report: Report) -> str:
     for kind, most in INDICATOR_ROWS.items():
         same = [found for found in report.indicators if found.kind == kind]
         rows += _cut([(kind.replace("_", " "), _place(it, it.value)) for it in same], most)
-    rows += [("string", _place(found, found.text)) for found in report.strings or []]
+    strings = [("string", _place(found, found.text)) for found in report.strings or []]
+    rows += _cut(strings, most_strings)
     rows += [(found.rule, f"{found.evidence} ({found.technique})") for found in report.findings]
     rows += [("problem", problem) for problem in report.problems]
-    # Somebody will copy this into a chat or a mail. So no address in it can be opened with a click.
+    rows.append(("score", _explain_score(report.score)))
     # This is for all rows, because the name of a library can also be an address.
-    rows = [(label, defang(_shorten_row(value))) for label, value in rows]
-    lines = [report.file, *(f"  {label:<16}  {value}" for label, value in rows)]
-    return "\n".join(printable(line) for line in lines) + "\n"
+    return [(label, make_harmless(value)) for label, value in rows]
+
+
+def make_harmless(text: str) -> str:
+    """Somebody will copy the report into a chat or a mail. There, no click may open anything."""
+    if len(text) > LONGEST_ROW:
+        text = f"{text[:LONGEST_ROW]} ... too long, see --format json"
+    return defang(text)
 
 
 def as_json(report: Report) -> str:
@@ -143,6 +161,7 @@ def as_json(report: Report) -> str:
             "strings": report.strings and [asdict(found) for found in report.strings],
             "findings": [asdict(found) for found in report.findings],
             "problems": report.problems,
+            "score": asdict(report.score),
         }
     )
 
@@ -158,6 +177,16 @@ def printable(text: str) -> str:
     The sender chose the file name. A line break in it could fake a line of this report.
     """
     return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
+
+
+def _explain_score(score: Score) -> str:
+    reasons = ", ".join(f"{reason.points} {reason.name}" for reason in score.reasons)
+    if not score.complete:
+        text = f"at least {score.points} of {MAXIMUM}, {score.level}"
+        return text + (f": {reasons}" if reasons else ". A part of the file was not read")
+    if not reasons:
+        return f"0 of {MAXIMUM}, nothing found. This does not mean that the file is harmless"
+    return f"{score.points} of {MAXIMUM}, {score.level}: {reasons}"
 
 
 def _describe(kind: Kind) -> str:
@@ -260,12 +289,6 @@ def _cut(rows: list[tuple[str, str]], most: int = MOST_ROWS) -> list[tuple[str, 
     if more <= 0:
         return rows
     return [*rows[:most], (rows[0][0], f"and {more:,} more, see --format json")]
-
-
-def _shorten_row(value: str) -> str:
-    if len(value) <= LONGEST_ROW:
-        return value
-    return f"{value[:LONGEST_ROW]} ... too long, see --format json"
 
 
 def _hex_line(data: bytes) -> str:

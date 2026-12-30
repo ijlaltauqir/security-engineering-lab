@@ -30,6 +30,9 @@ peek = ["rules.yar"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Only in the tests, the process that is copied has a second thread: the clock of YARA-X. A test in
+# test_worker.py makes sure that the real program never does this.
+filterwarnings = ["ignore:This process .* is multi-threaded:DeprecationWarning"]
 
 [tool.ruff]
 extend = "../../ruff.toml"

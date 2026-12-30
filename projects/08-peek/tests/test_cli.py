@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from samples import DEMO, pe
 
-from peek import __version__, cli, strings
+from peek import __version__, cli, strings, worker
 
 README = Path(__file__).parents[1] / "README.md"
 
@@ -221,6 +221,71 @@ def test_a_terminal_that_knows_only_ascii():
     assert result.returncode == cli.EXIT_OK
     assert result.stdout.startswith(rb"\u062a\u0635\u0648")
     assert b"demo/notes.txt\n" in result.stdout
+
+
+def test_one_page_for_all_files(run):
+    Path("damaged.exe").write_bytes(pe()[:100])
+    code, out, err = run(
+        "--format=html", "demo/notes.txt", "missing", "damaged.exe", "demo/cat.gif"
+    )
+    assert code == cli.EXIT_INCOMPLETE
+    assert err == "peek: cannot read missing: No such file or directory\n"
+    assert out.startswith("<!DOCTYPE html>") and out.endswith("</html>\n")
+    assert out.count("<!DOCTYPE") == 1
+    assert "4 files: 1 not read, 1 unknown, 1 low, 1 nothing found" in out
+
+
+def test_a_page_about_complete_reports(run):
+    code, out, err = run("--format=html", "demo/service.exe")
+    assert (code, err) == (cli.EXIT_OK, "")
+    assert "70 of 100, high" in out
+
+
+def test_a_page_with_only_one_damaged_file(run):
+    Path("damaged.exe").write_bytes(pe()[:100])
+    assert run("--format=html", "damaged.exe")[0] == cli.EXIT_INCOMPLETE
+
+
+def test_the_first_process_never_looks_into_the_file(run, monkeypatch):
+    first = os.getpid()
+    original = worker.examine
+
+    def spy(*arguments):
+        assert os.getpid() != first
+        return original(*arguments)
+
+    monkeypatch.setattr(worker, "examine", spy)
+    code, out, _ = run("--format=json", "demo/service.exe")
+    assert (code, json.loads(out)["score"]["points"]) == (cli.EXIT_OK, 70)
+
+
+@pytest.mark.parametrize("form", ["text", "json", "html"])
+def test_a_file_that_breaks_the_parser(run, monkeypatch, form):
+    original = worker.examine
+
+    def broken(file, name, data, shortest=None):
+        if name == "cat.gif":
+            os.abort()  # like a bug in a module that is written in C
+        return original(file, name, data, shortest)
+
+    monkeypatch.setattr(worker, "examine", broken)
+    code, out, err = run(f"--format={form}", "demo/cat.gif", "demo/service.exe")
+    reason = "the process that read it crashed (Aborted)"
+    assert code == cli.EXIT_INCOMPLETE
+    assert err == f"peek: cannot read demo/cat.gif: {reason}\n"
+    assert "70 of 100" in out or json.loads(out.splitlines()[1])["score"]["points"] == 70
+    if form == "json":
+        assert json.loads(out.splitlines()[0]) == {"file": "demo/cat.gif", "error": reason}
+    if form == "html":
+        assert f'<td class="long">{reason}</td>' in out
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="only Linux has a disk that is full")
+def test_a_page_that_cannot_be_written():
+    with open("/dev/full", "wb") as full:
+        result = start("--format=html", "demo/notes.txt", stdout=full)
+    assert result.returncode == cli.EXIT_INCOMPLETE
+    assert result.stderr == b"peek: cannot write the result: No space left on device\n"
 
 
 def test_the_file_does_not_change():

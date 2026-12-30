@@ -11,9 +11,10 @@ from peek.report import as_json, as_text, examine, printable
 
 
 def rows(name, data):
-    """The text report as a list of (label, value), without the first line."""
-    first, *lines = as_text(examine(name, name, data)).splitlines()
+    """The text report as a list of (label, value), without the name of the file and the score."""
+    first, *lines, score = as_text(examine(name, name, data)).splitlines()
     assert first == printable(name)
+    assert score.startswith("  score             ")
     return [tuple(line.split(maxsplit=1)) for line in lines]
 
 
@@ -38,6 +39,8 @@ def test_text_report():
         "  begins            61 62 63 0a  abc.\n"
         "  entropy           2.00 of 8. Too small to say more\n"
         "  parts             2\n"
+        "  score             0 of 100, nothing found. "
+        "This does not mean that the file is harmless\n"
     )
 
 
@@ -119,7 +122,7 @@ def test_the_beginning_has_no_character_that_can_control_a_terminal():
 def test_the_name_of_a_file_cannot_change_the_report(name, shown):
     text = as_text(examine(name, name, b"abc"))
     assert text.splitlines()[0] == shown
-    assert text.count("\n") == len(text.splitlines()) == 9 + ("\u202e" in name)
+    assert text.count("\n") == len(text.splitlines()) == 10 + ("\u202e" in name)
 
 
 def test_the_evidence_cannot_change_the_report():
@@ -127,7 +130,7 @@ def test_the_evidence_cannot_change_the_report():
     name = "a\x1b[2J\n\u202egnp.scr"
     text = as_text(examine(name, name, pe()))
     assert not {"\x1b", "\u202e"} & set(text)
-    assert text.splitlines()[-1].endswith(r"Without them: a\x1b[2J\ngnp.scr (T1036.002)")
+    assert text.splitlines()[-2].endswith(r"Without them: a\x1b[2J\ngnp.scr (T1036.002)")
 
 
 def test_json_report():
@@ -183,6 +186,15 @@ def test_json_report():
             },
         ],
         "problems": [],
+        "score": {
+            "points": 55,
+            "level": "medium",
+            "complete": True,
+            "reasons": [
+                {"points": 40, "name": "hidden_extension"},
+                {"points": 15, "name": "packed"},
+            ],
+        },
     }
 
 
@@ -276,7 +288,7 @@ def test_a_damaged_program_is_a_problem():
     report = examine("a", "a", pe()[:100])
     assert report.pe is None
     assert (
-        as_text(report).splitlines()[-1].startswith("  problem           this Windows program is")
+        as_text(report).splitlines()[-2].startswith("  problem           this Windows program is")
     )
     assert json.loads(as_json(report))["problems"] == report.problems != []
 
@@ -397,7 +409,8 @@ def test_names_in_a_linux_program_cannot_change_the_report():
     assert text.replace("\n", "").isprintable()
     # One row more for the library folder. The normal program has a row for the path of its loader.
     normal = rows("a", elf(imports=["a"], exports=["b"]))
-    assert text.count("\n") == 1 + len(normal) + 1 - 1
+    # And the name of the file and the score.
+    assert text.count("\n") == 2 + len(normal) + 1 - 1
     assert as_json(examine("a", "a", data))[:-1].isprintable()
 
 
@@ -490,7 +503,7 @@ def test_many_indicators_are_cut_only_in_the_text():
 def test_too_many_indicators_are_a_problem(monkeypatch):
     monkeypatch.setattr(indicators, "MOST", 1)
     report = examine("a", "a", b"192.0.2.7 192.0.2.8")
-    assert as_text(report).splitlines()[-1].startswith("  problem           there are more than 1 ")
+    assert as_text(report).splitlines()[-2].startswith("  problem           there are more than 1 ")
 
 
 def test_no_address_in_the_text_can_be_opened():

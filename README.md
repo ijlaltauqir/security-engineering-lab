@@ -14,8 +14,8 @@ and small enough to read in one sitting.
 | 05 | [vaultlite](projects/05-vaultlite) | Encrypted password vault with Argon2id and AES-GCM. Finds weak and repeated passwords | Medium | Done |
 | 06 | [netsentry](projects/06-netsentry) | Detects scans, ARP spoofing, DNS tunnels, beacons and cleartext passwords in packet captures | Medium | Done |
 | 07 | [honeytrap](projects/07-honeytrap) | SSH and HTTP honeypot in a closed container, with an attack dashboard | Hard | Done |
-| 08 | [peek](projects/08-peek) | Static malware triage: finds disguised files, packed programs and hidden addresses, searches with YARA rules, and says what a Windows or Linux program can do, without running it | Hard | In progress |
-| 09 | minisiem | Collects logs, runs Sigma rules and correlates alerts | Hard | Planned |
+| 08 | [peek](projects/08-peek) | Static malware triage: finds disguised files, packed programs and hidden addresses, searches with YARA rules, says what a Windows or Linux program can do, and explains a risk score, without running the file | Hard | Done |
+| 09 | minisiem | Collects logs, runs Sigma rules and correlates alerts | Hard | Next |
 | 10 | zerogate | Zero-trust reverse proxy in Go | Advanced | Planned |
 
 - [ROADMAP.md](ROADMAP.md) splits each project into small tasks.

@@ -2,10 +2,12 @@
 
 Looks at a suspicious file without running it: what it is, its hashes, how random it is, what a Windows
 or Linux program is made of and what it can do, the addresses and paths in it, and signs that it is dangerous or
-hides something. The first ten minutes of malware analysis, in one command.
+hides something. Then it adds up a score, and shows where each point comes from. The first ten minutes of malware
+analysis, in one command.
 
-**In progress.** Today peek knows the format of a file, reads Windows and Linux programs, finds addresses and paths, and
-searches with YARA rules. A risk score and an HTML report are the next step in the [roadmap](../../ROADMAP.md).
+The parsers run in a second process with limits, because the file is an enemy. The report is text, JSON or one HTML page:
+
+![The HTML report about the demo files](docs/report.png)
 
 These files are harmless. `python tests/samples.py demo` writes them. All that the programs in them can do
 is to end at once.
@@ -36,6 +38,7 @@ demo/invoice.pdf.exe
   packed            CODE0 is for code, but it is empty in the file (T1027.002)
   packed            CODE1 is for code, but parts of it are compressed or encrypted (T1027.002)
   few_imports       it imports only 3 functions, but GetProcAddress can find all others when it runs (T1027.007)
+  score             75 of 100, high: 40 hidden_extension, 15 packed, 10 writable_code, 10 few_imports
 $ peek demo/cat.gif
 demo/cat.gif
   type              GIF picture (gif)
@@ -48,9 +51,13 @@ demo/cat.gif
   entropy           3.78 of 8. Too small to say more
   parts             4
   two_formats       this is: GIF picture, and it is also: Java program (T1036.008)
+  score             15 of 100, low: 15 two_formats
 ```
 
-**`parts`** is the most useful line. The file is cut into up to 64 equal parts, and each digit is the
+**`score`** is the last line. It is only a sum, so everybody can check it: 40 + 15 + 10 + 10 = 75. It says which file to look at
+first, and it can never say that a file is harmless. All points are [below](#the-score).
+
+**`parts`** is the most useful line for any file. The file is cut into up to 64 equal parts, and each digit is the
 entropy of one: 0 is always the same byte, 8 is like dice. Malware is often encrypted, so that
 scanners cannot read it. Here, somebody added many zeros behind the encrypted code. The entropy of the
 whole file is only 1.53, which looks harmless. But the 8s at the beginning are still there.
@@ -91,6 +98,7 @@ demo/update.exe
   signature         does not fit this file
   can               connect to another computer: connect (T1095)
   bad_signature     the signature is from another file, or somebody changed this file later (T1036.001)
+  score             40 of 100, medium: 40 bad_signature
 ```
 
 In a signature, there is a hash of the program. Anybody can copy the signature of a known company to another
@@ -132,6 +140,7 @@ demo/service.exe
   path              0x400       ascii   C:\Users\dev\loader\Release\loader.pdb
   path              0x4f6       utf-16  %APPDATA%\service.exe
   delete_backups    commands that delete the backups of Windows: "Delete Shadows /" at 0x54c (T1490)
+  score             70 of 100, high: 50 delete_backups, 15 write code into another process and start it, 5 read the clipboard
 ```
 
 **`can`** says what the program can do, and the functions after it are the evidence. A program cannot write into another
@@ -178,6 +187,7 @@ demo/backup
   can               connect to another computer or program: connect (T1095)
   path              0x1c8       ascii   /lib64/ld-linux-x86-64.so.2
   false_sections    the sections show other libraries or functions than the ones that Linux uses (T1027)
+  score             40 of 100, medium: 40 false_sections
 ```
 
 Such a file has two lists of its parts. Linux starts a program with the list of **segments**. The list of
@@ -215,6 +225,7 @@ demo/photo_\u202egnp.scr
   imphash           none, because there are no imports
   signature         none
   reversed_name     hidden characters change the order of the letters. Without them: photo_gnp.scr (T1036.002)
+  score             50 of 100, medium: 50 reversed_name
 ```
 
 There is an invisible character in it that turns the text around, made for Arabic and Hebrew. The real
@@ -222,7 +233,8 @@ ending is `.scr`, a Windows program. peek always prints such characters as a cod
 
 ## Install and run
 
-Needs Python 3.11 or newer. I tested it on Linux. It should run on macOS too, but not on Windows.
+Needs Python 3.11 or newer, and Linux. On macOS, the limits for the second process work in another way, and I could not try them.
+If one cannot be set, there is an error and no report. Do not run it as root, because root can take every limit back.
 It needs two modules: [pefile](https://github.com/erocarrera/pefile) reads the headers of Windows programs, and
 [YARA-X](https://github.com/VirusTotal/yara-x) searches with the rules. For Linux programs there is none, see
 [below](#why-no-module-for-linux-programs).
@@ -241,11 +253,14 @@ peek /usr/bin/* 2>/dev/null | grep 'NX no'              # programs with a danger
 peek --strings 6 demo/service.exe                       # also every text with 6 letters or more
 peek --format json demo/*.exe | jq -a '.capabilities[] | [.technique, .action]'          # what they can do
 peek --format json demo/* | jq -a '.indicators[] | select(.kind == "ip") | .value'    # a list to block
+peek --format html demo/* > report.html                 # one page, the highest score first
+# What a person should look at. A file without a score was not read, and this is a reason too.
+peek --format json demo/* | jq -ac 'select(.error or .score.points >= 30 or .score.complete == false) | [.file, .score.points]'
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--format text\|json` | text | `json` is one line for each file |
+| `--format text\|json\|html` | text | `json` is one line for each file. `html` is one page for all files, without scripts, and it works offline |
 | `--max-size MB` | 100 | A larger file is an error, and nothing is said about it |
 | `--strings N` | off | Also show every text with N letters or more, in ASCII and UTF-16. N is 4 or more |
 
@@ -253,14 +268,16 @@ peek --format json demo/* | jq -a '.indicators[] | select(.kind == "ip") | .valu
 |---|---|
 | 0 | Every file was read. **This does not mean that they are harmless** |
 | 2 | Usage error |
-| 3 | A file or a part of it could not be read, or the result could not be written |
+| 3 | A file or a part of it could not be read, for example because it broke the parser, or the result could not be written |
 
-1 is not used, because Python says 1 when a program crashes. In JSON, a file that could not be read has
+The score does not change the exit code. 1 is not used, because Python says 1 when a program crashes. In JSON, a file that could not be read has
 an `error` and nothing else, so a script sees that it is missing. If only a part is missing, for example the
 end of a program, there is a report with `problems`.
 
 If you look at real malware, do it in a virtual machine without a network. peek never runs a file, but a
 double click on it does.
+
+The HTML page has only links to MITRE ATT&CK. All addresses from the file are defanged.
 
 ## What it finds
 
@@ -385,9 +402,79 @@ It knows 37 kinds of files. The list is in [`kinds.py`](src/peek/kinds.py): prog
 archives and pictures, and also what attackers like to send now: shortcuts (`.lnk`), OneNote and CD
 images (`.iso`). Everything else is `unknown data`, and this is a correct answer.
 
+## The score
+
+| Level | Points | Meaning |
+|---|---|---|
+| `high` | 60 or more | Look at this first. There are always two reasons or more |
+| `medium` | 30 to 59 | Look at this next |
+| `low` | 1 to 29 | Many honest programs have this too |
+| `nothing found` | none | **This does not mean that the file is harmless** |
+| `unknown` | Less than 60, and a part of the file was not read | The real number can be higher, so nobody can say `low` |
+
+| Points | Finding | The program can |
+|---|---|---|
+| 50 | `delete_backups`, `dump_passwords`, `ransom_note`, `reversed_name`, `web_shell` | |
+| 40 | `bad_signature`, `clear_logs`, `crypto_miner`, `disable_defender`, `false_header`, `false_sections`, `hidden_extension`, `hidden_in_signature`, `hidden_powershell`, `memory_loader`, `network_shell`, `saved_passwords`, `skip_question` | |
+| 30 | `chat_key`, `encoded_program` | |
+| 20 | `sandbox_check` | |
+| 15 | `no_sections`, `packed`, `strange_start`, `two_formats`, `wrong_extension` | write code into another process and start it |
+| 10 | `few_imports`, `writable_code` | connect another program to the network; go through folders and encrypt data; load a part of the kernel; read saved passwords; read the passwords of all users; run a program that is only in the memory; write into the memory of another process; write the memory of a process into a file |
+| 5 | `upx` | act as another user; download a file; notice a debugger; read and change another process; read the clipboard; read the keyboard, also for other windows; read the traffic of the network |
+
+There are only four rules:
+
+- **It is a sum.** The same finding counts once, also if it is there twice. More than 100 is shown as 100.
+- **No finding alone is `high`.** Every rule can be wrong, so this needs a second reason.
+- **From what a program can do, only the two heaviest count.** These are hints. A large honest program can do many things, and
+  hints alone are never `medium`. An action that is not in the table has no points, because too many honest programs do it.
+- **An incomplete report is never `low`.** What is missing could be the worst part.
+
+`packed`, `writable_code`, `few_imports` and `upx` are often one trick that is seen four times. So they have few points, and together
+they are `medium`. There are honest packed programs too.
+
+In the JSON, `score` has the `points`, the `level`, `complete` (true or false) and all `reasons`.
+
+I chose the points by hand, and then I [measured](#the-score-of-honest-files) honest files. 70 does not mean "70% malware".
+To say something like this, somebody must count findings in thousands of malware files, and I have none.
+
+## Two processes
+
+Programs that read hostile files have bugs. In a parser, one bug can be enough for the attacker who made the file.
+So peek has two processes for each file:
+
+```text
+first process                        second process, a copy of the first one
+-------------                        ---------------------------------------
+copies the file into the memory
+starts the second process     ---->  closes everything except one pipe
+                                     gives up its rights
+                                     takes the file apart
+checks every value            <----  sends the report as JSON
+writes the text or the page          ends
+```
+
+| Limit for the second process | Value | Why |
+|---|---|---|
+| Memory (`RLIMIT_AS`) | 1 GB, and 10 times the size of the file | A small file can ask for all the memory of the computer |
+| Time (`RLIMIT_CPU`, and a clock in the first process) | 120 seconds, and 1 more for each MB | The limit of Linux does not count while a process only waits. So there are two clocks |
+| Open files (`RLIMIT_NOFILE`) | 0 | Every file and every connection needs a number, and there are none left. So it cannot read `~/.ssh/id_rsa`, or send something |
+| New processes (`RLIMIT_NPROC`) | 0 | It cannot start another program |
+| Copy of the memory after a crash (`RLIMIT_CORE`) | 0 | The file would be on the disk again |
+
+If the file breaks the second process, there is an error for this file and exit code 3. The next file has a new process. This costs a few
+milliseconds for each file, because Linux copies a process only when something changes.
+
+**The answer is hostile too.** Perhaps the file has taken over the second process. So the answer is JSON, and never `pickle`: Python can run code
+while it opens a pickle. [`message.py`](src/peek/message.py) checks the type of every value, and the first process writes the report and makes
+all texts harmless. A hijacked process can lie about its own file. It cannot do more with the answer, not even name another file.
+
+This is **not** a sandbox as in a browser. See [Limits](#limits).
+
 ## How it works
 
-1. **Read** (`sample.py`). The whole file goes into memory, or nothing. Half a file has another hash.
+1. **Read** (`sample.py`). The whole file goes into memory, or nothing. Half a file has another hash. The next steps are in the
+   [second process](#two-processes) (`worker.py`).
 2. **Identify** (`identify.py`, `kinds.py`). Most formats have fixed first bytes, for example `%PDF-`. Some
    need a second look. Both a DOS and a Windows program begin with `MZ`, and byte 60 says where to look
    for `PE`. A Word document is a ZIP archive with a certain name in it. For a ZIP, peek starts at the end,
@@ -409,7 +496,9 @@ images (`.iso`). Everything else is `unknown data`, and this is a correct answer
 10. **Find texts and addresses** (`strings.py`, `indicators.py`). Four patterns, one for each kind, go over the whole file, and
     then over every UTF-16 text without its zeros. Each kind has its own search. If there was only one, the path
     `C:\a http` would take the beginning of the URL behind it, and the URL would be lost.
-11. **Report** (`report.py`). SHA-256 is the name of a file for everybody. MD5 and SHA-1 are broken, because
+11. **Send** (`message.py`). The report goes to the first process as JSON.
+12. **Rate** (`score.py`). Add up the points.
+13. **Report** (`report.py`, `webpage.py`). SHA-256 is the name of a file for everybody. MD5 and SHA-1 are broken, because
     two different files can have the same one. But old lists of malware still use them.
 
 ## Measured on real files
@@ -548,6 +637,29 @@ The capabilities are right for the programs that I know: only 6 of the 2,679 can
 four copies of `inject_dll.exe` from a debugger for Python, which does exactly this, and two modules that give Python these functions of Windows.
 All 16 Linux files that can `read and change another process` are parts of debuggers, `strace`, `sudo` or similar tools.
 
+### The score of honest files
+
+I took a new sample: 3,203 different Windows programs from packages on PyPI and npm, all 5,221 ELF files of one Linux computer, and 30,000 random other
+files of it. 27 of the programs are larger than 100 MB, so they needed `--max-size`.
+
+| Honest files | Number | Nothing found | Low | Medium | High | Unknown |
+|---|---|---|---|---|---|---|
+| Windows programs | 3,203 | 3,126 | 73 | 4 | **0** | 0 |
+| Linux programs | 5,221 | 5,092 | 125 | 2 | **0** | 2 |
+| Other files | 30,000 | 29,995 | 5 | 0 | **0** | 0 |
+
+The six with `medium` show what the score can do and what it cannot:
+
+| File | Points | Why |
+|---|---|---|
+| `nircmd.exe`, and two versions of `upx.exe` | 40 | They really are packed with UPX |
+| `pnpm.exe` | 50 | This is `node.exe` with other code in it. The signature is still the one for `node.exe`, so it does not fit. The finding is right, and the file is honest |
+| `pandoc` | 50 | It can give source code its colors, so it has a list of all commands of PowerShell. `Clear-EventLog` is one of them |
+| `chrome` | 55 | It has the names of the files where browsers keep passwords, because it is a browser |
+
+The two with `unknown` are test files of Go, where two segments want the same place in the memory. The numbers for `high` say only that there are few false
+alarms. They do not say how much malware gets `high`.
+
 ### Why not yara-python?
 
 The plan was `yara-python`. It uses the old YARA, which is written in C. It had security bugs before, such as
@@ -600,6 +712,18 @@ the first one. But then a rule such as `#a > 5` ("more than 5 times") is never t
 | 45,000 times `CreateProcessA` and `CreateProcessW` in the imports | 1 second, and exit code 3 because the list is not complete. Each name is only once in the evidence |
 | `nc`, then codes for the terminal and an address, and then `-e /bin/sh`. The rule shows this text | The codes are printed as `\x1b`, and the address is defanged |
 
+| A file that crashes the parser, wants all the memory, or never comes to an end | An error for this file, exit code 3, and a report for all the others. The tests do all three |
+| The file takes over the second process. Then it wants to read a file, open a connection, or start a shell | Linux refuses, because there is no number left for an open file. A new program starts, but it cannot open its own libraries |
+| It sends a pickle with code, half of an answer and then nothing, an answer of 2 GB, or `NaN` | An error and exit code 3. And I changed one value in 4,000 real reports. Each one is refused, or it is only a wrong report |
+| It sends a good report about `system32.dll` | The report has the name of the file that peek really read |
+| It writes codes for the terminal | Its terminal is closed |
+| It sends the first process a signal to end it. Then nobody looks at the time any more | The limit of Linux still stops it |
+| `<script>` in the name of a file, a library, a function or a section | It is text on the page. In a second step, I put a script, a style and a picture into the page by hand. The policy of the page stopped all three in Chromium |
+| 100,000 harmless files in one archive, to hide the bad one | The page shows the 500 with the highest score, and says how many are missing |
+| Harmless texts and files behind the program, to make the score smaller | Nothing changes, because no part of the table takes points away. But he can avoid a finding, and then he also avoids its points |
+
+The second process never came near its limits. For files with 100 MB, it could use 2,000 MB and 220 seconds. The worst ones needed 778 MB and 41 seconds.
+
 The times for the other files in this table are older than the search for addresses. It needs 2 to 9 seconds more for normal files with
 100 MB, and up to 23 for hostile ones.
 
@@ -622,12 +746,22 @@ The times for the other files in this table are older than the search for addres
 | `can ...` is a hint and no finding | It says what a program is able to do, and not that it does it. Honest programs can do these things too |
 | If the rules cannot be loaded, peek ends with an error | A report without the rules would look harmless |
 | YARA-X instead of the old YARA | The file is an enemy, and C forgives no mistake |
+| Each file has a new process | Otherwise, one file could falsify the reports about all files after it |
+| The reports go from one process to the other as JSON, and never as a pickle | A pickle can run code in the first process, which has no limits |
+| A finding without points in the table is an error, and not 0 points | With 0, nobody would notice that somebody forgot it |
+| The score is a sum, and not a formula that a computer has learned | An analyst must be able to explain why a file is `high` |
 | No part is smaller than 1,024 bytes | 256 random bytes have only 7.2, because there are not enough of them |
 
 ## Limits
 
 - **It cannot say that a file is harmless.** A Word document with an evil macro is only `Office document`,
   and malware can be without any finding.
+- **The score is no probability.** I chose the points by hand, and I could only measure honest files. How many malware files get `high`, I do not know.
+- An attacker who knows the table can stay under 30. And many files that attackers send have no points at all, such as a shortcut (`.lnk`) or a
+  document with a macro.
+- A text about malware has a high score too. `rules.yar` itself has 100.
+- **The second process is no sandbox as in a browser.** If a file takes it over, it still runs with your name. It can lie in its report, and it can
+  end your other programs. It only cannot open anything. For more, Linux has `seccomp` and namespaces. So use a virtual machine for real malware.
 - **The rules know only a few common tricks**, and I did not test them with real malware. An attacker who knows them can write `vssad^min`, or
   put the text together when the program runs. Then no rule finds it.
 - The rules also find texts *about* malware: an article, the source code of an antivirus, or `rules.yar` itself. And an antivirus can
@@ -676,8 +810,10 @@ The times for the other files in this table are older than the search for addres
 - A tar archive from before 1988 is `unknown data`.
 - Programs do not agree on damaged ZIP archives. Java refuses `cat.gif` if there is other text behind it,
   and peek still calls it a Java program.
-- The whole file is in memory. A Windows program with 100 MB needs 307 MB, and a hostile Linux program 577 MB. Normal files with 100 MB need
-  5 to 13 seconds, and hostile ones up to half a minute.
+- The whole file is in memory, but both processes share it. A normal file with 100 MB needs about 230 MB, and a hostile Linux program 621 MB. With
+  `--strings 4`, the first process also needs up to 740 MB. Files with 100 MB need 9 to 13 seconds, and hostile ones up to 31. With `--strings 4`, it is up to 41.
+- The first process has no limit for its memory. It only refuses an answer that is larger than the limit of the second one.
+- The HTML page shows 500 files, and 1,000 texts of each file. The JSON has all of them.
 - Reading changes the access time of a file on some systems. For evidence, work on a copy.
 
 ## Tests
@@ -700,3 +836,9 @@ in the report, and none could be opened with a click.
 For the rules and the capabilities, the tests notice 479 of 492 changes. In the first run, a third of the changes in the table of
 functions were not noticed. A name with a spelling mistake is never found, and there is no error. So now every name is in the tests for a
 second time, and I compared them with the lists of MinGW, glibc and X11. And 226,463 more files with random damage did not crash it.
+
+For the score, the page and the second process, the tests play the attacker: they crash the second process, let it wait for ever, and send false reports.
+They notice 510 of 567 changes. In the first run, it was 438. For example, no test looked at the titles of the tables on the page. Most of the
+others are texts of messages. One change is only noticed by a normal user, because Linux has no limit for the processes of root. So I ran all tests
+in both ways, with Python 3.11, 3.12 and 3.13 as root, and with 3.13 as a normal user. And 104,311 files with random damage did not crash it. For all of them,
+the score was the sum of its reasons, and no incomplete report was `low`, `medium` or `nothing found`.
