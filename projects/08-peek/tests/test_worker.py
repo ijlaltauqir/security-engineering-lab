@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import resource
+import signal
 import socket
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -71,6 +73,44 @@ def test_an_endless_loop():
     with pytest.raises(WorkerError, match=r"stopped, because it needed more than 1 seconds$"):
         run(loop, Limits(1, ENOUGH.memory))
     assert time.monotonic() - start < 10
+
+
+class NoTimer:
+    """There are two clocks: a timer in the first process, and the limit of Linux.
+
+    Mostly, the timer is first. With this one, only Linux is left.
+    """
+
+    def __init__(self, *_): ...
+    def start(self): ...
+    def cancel(self): ...
+    def join(self): ...
+
+
+def test_the_limit_of_linux_says_why(monkeypatch):
+    def loop():
+        while True:
+            pass
+
+    monkeypatch.setattr(worker, "Timer", NoTimer)
+    # The first process does not know how late it is, so it must see the reason in the signal.
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: 0))
+    with pytest.raises(WorkerError, match=r"stopped, because it needed more than 1 seconds$"):
+        run(loop, Limits(1, ENOUGH.memory))
+
+
+def test_the_limit_of_linux_cannot_be_ignored(monkeypatch):
+    # Nobody can ignore SIGKILL, which comes one second later.
+    def loop():
+        signal.signal(signal.SIGXCPU, signal.SIG_IGN)
+        while True:
+            pass
+
+    monkeypatch.setattr(worker, "Timer", NoTimer)
+    start = time.monotonic()
+    with pytest.raises(WorkerError, match=r"stopped, because it needed more than 1 seconds$"):
+        run(loop, Limits(1, ENOUGH.memory))
+    assert 1.5 < time.monotonic() - start < 10
 
 
 def test_an_endless_loop_ends_also_without_the_first_process():
@@ -268,7 +308,7 @@ def test_all_limits_are_there():
         names = ["AS", "CPU", "CORE", "NPROC", "NOFILE"]
         return [resource.getrlimit(getattr(resource, f"RLIMIT_{name}")) for name in names]
 
-    memory, seconds = (ENOUGH.memory,) * 2, (ENOUGH.seconds,) * 2
+    memory, seconds = (ENOUGH.memory,) * 2, (ENOUGH.seconds, ENOUGH.seconds + 1)
     assert answer_of(limits) == str([memory, seconds, (0, 0), (0, 0), (0, 0)])
 
 

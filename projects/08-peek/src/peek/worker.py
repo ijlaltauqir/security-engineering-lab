@@ -116,7 +116,9 @@ def _give_up_rights(limits: Limits, pipe: int) -> None:
     os.closerange(0, pipe)
     os.closerange(pipe + 1, os.sysconf("SC_OPEN_MAX"))
     _limit(resource.RLIMIT_AS, limits.memory)
-    _limit(resource.RLIMIT_CPU, limits.seconds)
+    # At the first number, Linux sends SIGXCPU, so we know the reason. At the second one, it sends
+    # SIGKILL, which can have many reasons. With only one number for both, it is always SIGKILL.
+    _limit(resource.RLIMIT_CPU, limits.seconds, limits.seconds + 1)
     _limit(resource.RLIMIT_CORE, 0)  # no copy of the memory on the disk after a crash
     # YARA-X starts a thread for its clock when it is used for the first time, and Python can still
     # have to load a module. After the next lines, both are impossible.
@@ -125,8 +127,12 @@ def _give_up_rights(limits: Limits, pipe: int) -> None:
     _limit(resource.RLIMIT_NOFILE, 0)  # nothing can be opened: no file and no connection
 
 
-def _limit(what: int, most: int) -> None:
+def _limit(what: int, most: int, last: int | None = None) -> None:
+    # The first number is the limit. The second one says how far the process may raise it again. So
+    # normally, both are the same.
+    last = most if last is None else last
     now = resource.getrlimit(what)[1]
     if now != resource.RLIM_INFINITY:
-        most = min(most, now)  # the user has a smaller limit, for example with ulimit
-    resource.setrlimit(what, (most, most))  # the second number: nobody can make it larger again
+        # The user has a smaller limit, for example with ulimit.
+        most, last = min(most, now), min(last, now)
+    resource.setrlimit(what, (most, last))

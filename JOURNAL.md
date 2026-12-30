@@ -36,6 +36,11 @@ closed in `server.py`. I tried the same tests without my changes, and eight fail
 I broke the new code in 477 small ways, and the tests noticed 426. One of the others was a real hole: a request can have two lengths, a small one and
 "it comes in parts". Without one condition in `api.py`, 2 MB came in with the length 5. The condition was there, but no test. Now there is one.
 
+**One more thing, in `peek`:** after the push, the checks on GitHub were red, but not because of the new code. In project 08, two clocks stop a
+process that needs too long: a timer in peek, and a limit of Linux. That day, Linux was some milliseconds faster, and peek said "crashed"
+and not "needed too long". On my computer, this was 2 of 12 times without the timer. Linux has two signals for this limit, and I had set
+both to the same second, so the one that says why was never sent. Now it comes one second before the other one.
+
 **What does not work:** if the connection breaks before the answer, the program must send again, and then the events are there twice. I
 killed `serve` six times while it got 80,000 events: none was lost, and 100 were there twice. `health` does not know these programs, so nobody
 gives an alarm if one is silent. And who has the key of `web01` can still say that he is `db01`. Only `minisiem.source` is always true.
