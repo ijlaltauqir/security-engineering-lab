@@ -12,6 +12,8 @@ license = "MIT"
 dependencies = [
     # It knows the tricks of real malware, and the imphash is by definition what it calculates.
     "pefile>=2024.8.26",
+    # YARA rules. The old module yara-python is written in C, and this one in Rust.
+    "yara-x>=1.7",
 ]
 
 [project.optional-dependencies]
@@ -22,6 +24,9 @@ peek = "peek.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+peek = ["rules.yar"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

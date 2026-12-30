@@ -1,11 +1,11 @@
 # peek
 
 Looks at a suspicious file without running it: what it is, its hashes, how random it is, what a Windows
-or Linux program is made of, the addresses and paths in it, and signs that it hides something. The first ten
-minutes of malware analysis, in one command.
+or Linux program is made of and what it can do, the addresses and paths in it, and signs that it is dangerous or
+hides something. The first ten minutes of malware analysis, in one command.
 
-**In progress.** Today peek knows the format of a file, reads Windows and Linux programs, and finds URLs, IP
-addresses, paths and registry keys. YARA rules and a risk score are the next steps in the [roadmap](../../ROADMAP.md).
+**In progress.** Today peek knows the format of a file, reads Windows and Linux programs, finds addresses and paths, and
+searches with YARA rules. A risk score and an HTML report are the next step in the [roadmap](../../ROADMAP.md).
 
 These files are harmless. `python tests/samples.py demo` writes them. All that the programs in them can do
 is to end at once.
@@ -35,6 +35,7 @@ demo/invoice.pdf.exe
   writable_code     the program can write new code into CODE0, CODE1 and run it (T1027.002)
   packed            CODE0 is for code, but it is empty in the file (T1027.002)
   packed            CODE1 is for code, but parts of it are compressed or encrypted (T1027.002)
+  few_imports       it imports only 3 functions, but GetProcAddress can find all others when it runs (T1027.007)
 $ peek demo/cat.gif
 demo/cat.gif
   type              GIF picture (gif)
@@ -88,6 +89,7 @@ demo/update.exe
   import            WS2_32.dll: connect, WSAStartup
   imphash           3cbd0e4f05eec8fe473fe0ca3da40343
   signature         does not fit this file
+  can               connect to another computer: connect (T1095)
   bad_signature     the signature is from another file, or somebody changed this file later (T1036.001)
 ```
 
@@ -95,34 +97,52 @@ In a signature, there is a hash of the program. Anybody can copy the signature o
 file. A tool that only looks if there is one says "signed". peek calculates the hash and looks if it is in the
 signature.
 
-The next one has texts in it, as a program for a remote attacker often has:
+The next one has the functions and texts that a program for a remote attacker often has. It uses none of them:
 
 ```console
 $ peek demo/service.exe
 demo/service.exe
   type              Windows program or library (pe)
-  size              1,536 bytes
-  md5               bec5bbea39facdc8f101b36137374ae9
-  sha1              a890887147fee235022b02c32c672c8ab266d09a
-  sha256            7a664e8a5970d9e30832938760093f2e087d3401b3d1b8d867e5c10372ab0cf6
+  size              2,048 bytes
+  md5               385febdbb4bfc068f9af58bbc257d70f
+  sha1              57525617edbe8839db765d17a714af3f0b2cde4d
+  sha256            e857ee15ae2fb9316709f9d24f8e3c4a2dd59d886b2e29cbe2e77c3d13ac84d6
   begins            4d 5a 00 00 00 00 00 00 00 00 00 00 00 00 00 00  MZ..............
-  entropy           1.38 of 8
-  parts             1
+  entropy           2.01 of 8
+  parts             13
   program           program for the terminal, 64-bit x86
   compiled          2023-11-14 22:13:20 UTC, but the author can write any time here
   starts at         0x1000, section .text
   section           .text     r-x  entropy 0.02          512 bytes, 1 in the memory
-  section           .rdata    r--  entropy 2.52          512 bytes, 304 in the memory
-  imphash           none, because there are no imports
+  section           .rdata    r--  entropy 2.98          512 bytes, 384 in the memory
+  section           .idata    rw-  entropy 2.72          512 bytes, 352 in the memory
+  import            KERNEL32.dll: OpenProcess, WriteProcessMemory, CreateRemoteThread
+  import            USER32.dll: OpenClipboard, GetClipboardData
+  import            ADVAPI32.dll: RegSetValueExW
+  import            WS2_32.dll: connect, WSAStartup
+  imphash           220b1708e6b8f33700d3bacc95f3c0ae
   signature         none
+  can               write code into another process and start it: WriteProcessMemory, CreateRemoteThread (T1055)
+  can               change the registry: RegSetValueExW (T1112)
+  can               read the clipboard: GetClipboardData (T1115)
+  can               connect to another computer: connect (T1095)
   url               0x428       utf-16  hxxp[://]updates[.]example[.]com/gate[.]php?id=%s
   ip                0x47c       utf-16  192[.]0[.]2[.]7:4444
   registry          0x49a       utf-16  Software\Microsoft\Windows\CurrentVersion\Run
   path              0x400       ascii   C:\Users\dev\loader\Release\loader.pdb
   path              0x4f6       utf-16  %APPDATA%\service.exe
+  delete_backups    commands that delete the backups of Windows: "Delete Shadows /" at 0x54c (T1490)
 ```
 
-These five rows show where to look next: two addresses, the key `Run` (what is there starts after every login), a
+**`can`** says what the program can do, and the functions after it are the evidence. A program cannot write into another
+program by itself. It must ask Windows, and for this it needs `WriteProcessMemory`. So the list of imports is like a list of
+tools: a man with a ladder and a crowbar is perhaps no thief, but now you know what to ask him. `T1055` is the number of this trick
+in [MITRE ATT&CK](https://attack.mitre.org), a public list of what attackers do. This is a hint, and no finding: honest programs can do these things too.
+
+**`delete_backups`** is a finding from a **YARA rule**. YARA is a language for texts and bytes that are typical for malware. Ransomware
+deletes the backups of Windows first, so that nobody can bring the files back. Of 284,026 honest files, not one has this command.
+
+The five rows between them show where to look next: two addresses, the key `Run` (what is there starts after every login), a
 place where a program can copy itself, and the name of the project of the author, `loader.pdb`. `0x428` is the place in the
 file, for a hex editor. A text is no proof that the program uses it. Here, it uses none of them.
 
@@ -154,6 +174,8 @@ demo/backup
   imports           3: socket, connect, execve
   symbols           none (stripped)
   hardening         PIE yes, NX no, RELRO full, canary not found
+  can               start other programs: execve (T1106)
+  can               connect to another computer or program: connect (T1095)
   path              0x1c8       ascii   /lib64/ld-linux-x86-64.so.2
   false_sections    the sections show other libraries or functions than the ones that Linux uses (T1027)
 ```
@@ -201,8 +223,9 @@ ending is `.scr`, a Windows program. peek always prints such characters as a cod
 ## Install and run
 
 Needs Python 3.11 or newer. I tested it on Linux. It should run on macOS too, but not on Windows.
-The only dependency is [pefile](https://github.com/erocarrera/pefile), which reads the headers of Windows programs.
-For Linux programs there is none, see [below](#why-no-module-for-linux-programs).
+It needs two modules: [pefile](https://github.com/erocarrera/pefile) reads the headers of Windows programs, and
+[YARA-X](https://github.com/VirusTotal/yara-x) searches with the rules. For Linux programs there is none, see
+[below](#why-no-module-for-linux-programs).
 
 ```bash
 cd projects/08-peek
@@ -216,6 +239,7 @@ peek --format json demo/* | jq -ac '[.sha256, .file]'   # -a, or a name could co
 peek --format json demo/*.exe | jq -a '.pe.imports'     # all functions, and not only the first four
 peek /usr/bin/* 2>/dev/null | grep 'NX no'              # programs with a dangerous stack
 peek --strings 6 demo/service.exe                       # also every text with 6 letters or more
+peek --format json demo/*.exe | jq -a '.capabilities[] | [.technique, .action]'          # what they can do
 peek --format json demo/* | jq -a '.indicators[] | select(.kind == "ip") | .value'    # a list to block
 ```
 
@@ -253,6 +277,7 @@ And in Windows programs:
 |---|---|---|
 | `writable_code` | T1027.002 | A section can be written and run, so the program can make new code |
 | `packed` | T1027.002 | A section for code is empty, or it has compressed or encrypted parts |
+| `few_imports` | T1027.007 | It has less than 20 functions in its list, but also `GetProcAddress`, which can find every other one later |
 | `strange_start` | T1027 | The first instruction is not in a section for code |
 | `bad_signature` | T1036.001 | The signature is damaged, or it does not fit this file |
 | `hidden_in_signature` | T1027.009 | There are bytes behind the signature, and Windows still accepts it |
@@ -274,6 +299,72 @@ And in Linux programs:
 
 It also shows the segments, the libraries, the imported and exported functions, and the hardening. Weak
 hardening is not a finding: it makes a program easier to attack, but it is no sign that the program is evil.
+
+The next ones are YARA rules. They are in [`rules.yar`](src/peek/rules.yar), and peek uses them for every file, also for scripts and
+documents:
+
+| Finding | ATT&CK | Meaning |
+|---|---|---|
+| `delete_backups` | T1490 | Commands that delete the backups of Windows |
+| `disable_defender` | T1685 | Commands that switch off Microsoft Defender |
+| `clear_logs` | T1685.005 | Commands that delete the event logs of Windows |
+| `hidden_powershell` | T1059.001 | PowerShell that hides its window or its commands |
+| `skip_question` | T1548.002 | Registry keys that start a program as administrator without a question |
+| `sandbox_check` | T1497.001 | Names of virtual machines, sandboxes or tools of an analyst |
+| `saved_passwords` | T1555.003 | The places where browsers keep passwords |
+| `dump_passwords` | T1003.001 | Commands that read the passwords of Windows from the memory |
+| `memory_loader` | T1620 | A reflective loader, which starts a library in the memory without a file |
+| `ransom_note` | T1486 | A letter that wants money for encrypted files |
+| `crypto_miner` | T1496.001 | The address of a pool for mining cryptocurrency |
+| `chat_key` | T1567 | An address with a key, to send data into a chat |
+| `network_shell` | T1059.004 | A command that gives a shell to another computer |
+| `web_shell` | T1505.003 | A web page that runs what a visitor sends |
+| `encoded_program` | T1027.013 | Another Windows program that is hidden with XOR or Base64 |
+| `upx` | T1027.002 | The marks of UPX, a program that packs other programs |
+
+For a program, it also says what the program **can** do. The table is in [`capabilities.py`](src/peek/capabilities.py). The last column says how many
+honest files can do the same, see [below](#rules-and-capabilities). Most of these are libraries, so the numbers are small:
+
+| System | It can | ATT&CK | Honest files |
+|---|---|---|---|
+| Windows | Write code into another process and start it | T1055 | 0.2% |
+| Windows | Write the memory of a process into a file | T1003.001 | 0.1% |
+| Windows | Change its own rights | T1134 | 0.9% |
+| Windows | Act as another user | T1134 | 0.3% |
+| Windows | Notice a debugger | T1622 | 0.3% |
+| Windows | List the programs that are running | T1057 | 0.9% |
+| Windows | Start other programs | T1106 | 7.8% |
+| Windows | Run commands of the command line | T1059.003 | 0.1% |
+| Windows | Add or change a service | T1543.003 | 0.2% |
+| Windows | Change the registry | T1112 | 1.3% |
+| Windows | Change the time of a file | T1070.006 | 2.5% |
+| Windows | Read the keyboard, also for other windows | T1056.001 | 1.2% |
+| Windows | Read the clipboard | T1115 | 0.9% |
+| Windows | Take a picture of the screen | T1113 | 1.4% |
+| Windows | Record sound | T1123 | 0.6% |
+| Windows | Read saved passwords | T1555 | 0.3% |
+| Windows | Download a file | T1105 | 1 file |
+| Windows | Talk to a web server | T1071.001 | 0.1% |
+| Windows | Connect to another computer | T1095 | 2.3% |
+| Windows | Wait for connections | T1095 | 1.5% |
+| Windows | Go through folders and encrypt data | T1486 | 0.4% |
+| Windows | Shut down the computer | T1529 | 0.2% |
+| Linux | Connect another program to the network | T1059.004 | 1.6% |
+| Linux | Start other programs | T1106 | 6.6% |
+| Linux | Run commands of the shell | T1059.004 | 2.8% |
+| Linux | Run a program that is only in the memory | T1620 | 0.2% |
+| Linux | Read and change another process | T1055.008 | 0.3% |
+| Linux | Write into the memory of another process | T1055 | 0.1% |
+| Linux | Load a part of the kernel | T1547.006 | 1 file |
+| Linux | Become another user | T1548.001 | 2.8% |
+| Linux | Read the passwords of all users | T1003.008 | 0.4% |
+| Linux | Change the time of a file | T1070.006 | 3.2% |
+| Linux | Read the traffic of the network | T1040 | none |
+| Linux | Read the keyboard, also for other windows | T1056.001 | 0.1% |
+| Linux | Take a picture of the screen | T1113 | 0.3% |
+| Linux | Connect to another computer or program | T1095 | 4.1% |
+| Linux | Wait for connections | T1095 | 2.4% |
+| Linux | Shut down the computer | T1529 | 0.1% |
 
 And in every file, it looks for these. They are no findings, because honest programs have them too:
 
@@ -310,11 +401,16 @@ images (`.iso`). Everything else is `unknown data`, and this is a correct answer
    answers one question: which bytes will be at this address in the memory? `symbols.py` does what the loader of
    Linux does, and finds the libraries and functions. `elf.py` puts it together, and compares it with the sections.
 7. **Find tricks** (`tricks.py`, `elftricks.py`). Simple rules about what the other files have read.
-8. **Find texts and addresses** (`strings.py`, `indicators.py`). Four patterns, one for each kind, go over the whole file, and
-   then over every UTF-16 text without its zeros. Each kind has its own search. If there was only one, the path
-   `C:\a http` would take the beginning of the URL behind it, and the URL would be lost.
-9. **Report** (`report.py`). SHA-256 is the name of a file for everybody. MD5 and SHA-1 are broken, because
-   two different files can have the same one. But old lists of malware still use them.
+8. **Say what it can do** (`capabilities.py`). A table with the functions for each action. Some actions need a combination: many programs
+   can read the names of files, and many can encrypt, but a program that does both can encrypt your files. Windows has two versions of most
+   functions, `CreateProcessA` and `CreateProcessW`. The table has only `CreateProcess`, and the report shows the real name.
+9. **Search with YARA** (`rules.py`, `rules.yar`). YARA-X looks for all texts of all rules at the same time, so 100 MB need less than a second.
+   Then peek shows the first place of each text.
+10. **Find texts and addresses** (`strings.py`, `indicators.py`). Four patterns, one for each kind, go over the whole file, and
+    then over every UTF-16 text without its zeros. Each kind has its own search. If there was only one, the path
+    `C:\a http` would take the beginning of the URL behind it, and the URL would be lost.
+11. **Report** (`report.py`). SHA-256 is the name of a file for everybody. MD5 and SHA-1 are broken, because
+    two different files can have the same one. But old lists of malware still use them.
 
 ## Measured on real files
 
@@ -369,6 +465,9 @@ that I had to learn from the honest files:
 | A compile time in the future is a lie | 479 programs have one. All of them have a checksum in this place, so that every build gives the same file | peek sees the mark for this, and says `unknown` |
 
 All 1,047 signatures that can be read fit their files, and none has hidden bytes.
+
+Later I took a second sample for the YARA rules, 2,679 programs. There, the rule for packed code is wrong for 7 of the 2,532 without .NET. Most of
+these are libraries for encryption, such as `libcrypto`, which have large tables of numbers between the code. So `packed` alone is no proof.
 
 ### Why no module for Linux programs?
 
@@ -427,6 +526,37 @@ Of these 3,214 values, 6 are different: 5 have a dot at the end, and `http://htt
 Nearly all addresses in honest files are harmless: licences, manuals and names of formats. One of them is interesting: `dirmngr`
 of GnuPG has the IPv4 addresses of all 13 root servers of the DNS in it, and peek shows them.
 
+### Rules and capabilities
+
+I searched with the YARA rules in 284,026 honest files: 2,679 Windows programs, 5,283 Linux programs, and nearly all other files of one
+Linux computer. There are two findings, and both are right: `nircmd.exe` really is packed with UPX, and a test file of Go really is
+a Windows program in Base64. This only says that there are few false alarms. **It does not say how much malware the rules find**, because I have no malware.
+
+Then I put the texts of the tests at random places into 6,600 honest files. peek found all of them. The old YARA, which is another program with its own
+code, found the same rules at the same places in all of these files, and also in the 284,026. In a first try, I put up to three texts into one file, and there the two were
+different in 4 files. This was because of damaged Base64, but it showed me a real gap, the first one in this table:
+
+| What I thought | What the files say | Now |
+|---|---|---|
+| I can find a program in Base64 by the text `This program cannot be run in DOS mode` | Base64 in mails and scripts has a line break after 64 or 76 letters, and this is in the middle of the text | The rule also knows the first bytes, `TVqQ...`. They are in the first line |
+| `powershell` and ` -e ` with 20 letters behind it is a hidden command | `uv.exe` has the text ` -e _OLD_VIRTUAL_PYTHONHOME` | Base64 has no `_`, so the rule does not allow it |
+| `IsDebuggerPresent` means that a program looks for a debugger | 1,618 of 2,679 honest programs have it. Microsoft's compiler puts it into nearly every program | It is not in the table. `CheckRemoteDebuggerPresent` is, and only 8 programs have this or a similar one |
+| `GetProcAddress` means that a program hides its imports | One third of the honest programs have it. But they have 29 functions or more in their list. Only the packed `nircmd.exe` has 13 | `few_imports` is a finding below 20 |
+| `ConnectEx` is a function that a program imports | No Windows library offers it. I compared all names with the lists of MinGW | Removed |
+
+The capabilities are right for the programs that I know: only 6 of the 2,679 can `write code into another process and start it`. These are
+four copies of `inject_dll.exe` from a debugger for Python, which does exactly this, and two modules that give Python these functions of Windows.
+All 16 Linux files that can `read and change another process` are parts of debuggers, `strace`, `sudo` or similar tools.
+
+### Why not yara-python?
+
+The plan was `yara-python`. It uses the old YARA, which is written in C. It had security bugs before, such as
+[CVE-2021-3402](https://nvd.nist.gov/vuln/detail/CVE-2021-3402), and a program that reads malware is a good target for an attacker. The new version YARA-X is from the same people and is written in Rust, where this kind of bug is much harder to make. There is also a
+practical reason: the last `yara-python` is from May 2025, and it has no ready package for Python 3.14.
+
+But YARA-X has a trap too. If a file has a million places for one text, it needs hundreds of megabytes to remember them. So peek stops after
+the first one. But then a rule such as `#a > 5` ("more than 5 times") is never true, and **there is no error**. No rule of peek counts, and a test looks for this.
+
 ## An attacker against peek
 
 | Attack | Result |
@@ -464,6 +594,11 @@ of GnuPG has the IPv4 addresses of all 13 root servers of the DNS in it, and pee
 | An address as the name of a library or a function | Defanged too. This is for all rows, and not only for the ones with addresses |
 | 100 MB of `hkey_hkey_hkey_`. My first pattern needed 11 seconds for 0.2 MB, and 44 seconds for 0.4 MB | 19 seconds for 100 MB. The time now grows only with the size |
 | 100 MB of UTF-16 texts with four letters | 26 seconds. This is the slowest file that I found |
+| 100 MB of `shadowcopy delete recoveryenabled no ...`, so that the rules have millions of places | 10 seconds, 240 MB. Only the first place of each text is remembered |
+| 100 MB of ` -e  -e  -e `, or other beginnings of a rule | Up to 3 seconds more for the rules. My first rule for `procdump` needed 10, so I made it simpler |
+| A rule that does not come to an end | It stops after 60 seconds. This is a `problem` with exit code 3, and never "nothing found" |
+| 45,000 times `CreateProcessA` and `CreateProcessW` in the imports | 1 second, and exit code 3 because the list is not complete. Each name is only once in the evidence |
+| `nc`, then codes for the terminal and an address, and then `-e /bin/sh`. The rule shows this text | The codes are printed as `\x1b`, and the address is defanged |
 
 The times for the other files in this table are older than the search for addresses. It needs 2 to 9 seconds more for normal files with
 100 MB, and up to 23 for hostile ones.
@@ -484,12 +619,26 @@ The times for the other files in this table are older than the search for addres
 | In the text, no address can be opened with a click. In the JSON, they are real | People copy the text into chats and mails. A program needs the real address |
 | `\\server\share` is defanged too | Windows opens it like a link and tries to log in there. The attacker can use this login to find the password |
 | What is left out has a simple rule: versions, `127.0.0.1` and parts of certificates. There is no list of harmless servers | An attacker can also put his files on a server that everybody trusts |
+| `can ...` is a hint and no finding | It says what a program is able to do, and not that it does it. Honest programs can do these things too |
+| If the rules cannot be loaded, peek ends with an error | A report without the rules would look harmless |
+| YARA-X instead of the old YARA | The file is an enemy, and C forgives no mistake |
 | No part is smaller than 1,024 bytes | 256 random bytes have only 7.2, because there are not enough of them |
 
 ## Limits
 
 - **It cannot say that a file is harmless.** A Word document with an evil macro is only `Office document`,
-  and malware that is not packed has no finding.
+  and malware can be without any finding.
+- **The rules know only a few common tricks**, and I did not test them with real malware. An attacker who knows them can write `vssad^min`, or
+  put the text together when the program runs. Then no rule finds it.
+- The rules also find texts *about* malware: an article, the source code of an antivirus, or `rules.yar` itself. And an antivirus can
+  complain about `rules.yar` and the demo files, because they have the same texts as malware.
+- What a program can do comes only from the list of imports. So nothing is said about .NET, about Linux programs with all libraries inside, about
+  most programs in Go, and about functions that a program asks for later.
+- Some functions of Windows can be imported by a number without a name. pefile knows the names for the network and one more library. For
+  others, such a function gives no `can`.
+- `connect` in Linux is also for two programs on the same computer.
+- The numbers of ATT&CK are from December 2026. Version 19 changed some of them: `T1685` was `T1562.001`, and `T1685.005` was `T1070.001`. Older lists still have these.
+- You cannot add your own rule files yet. For this, use the program `yr` of YARA-X.
 - `signature: none` is normal for many files of Windows itself. Their signatures are in a separate catalog.
 - An attacker can change the compile time, the names of the sections and the order of the imports. Another
   imphash proves nothing. And packed programs often have the imphash of the packer.
@@ -547,3 +696,7 @@ random damage did not crash it. For the part about Windows programs, there were 
 the numbers of rare machines, and changes that make no difference. For the texts and addresses, it was 888 of 956. Four of the others
 were real gaps, and now there are tests for them. And in 419,335 more files with random damage, every address was at the place
 in the report, and none could be opened with a click.
+
+For the rules and the capabilities, the tests notice 479 of 492 changes. In the first run, a third of the changes in the table of
+functions were not noticed. A name with a spelling mistake is never found, and there is no error. So now every name is in the tests for a
+second time, and I compared them with the lists of MinGW, glibc and X11. And 226,463 more files with random damage did not crash it.

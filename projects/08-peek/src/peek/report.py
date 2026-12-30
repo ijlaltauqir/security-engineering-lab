@@ -7,6 +7,7 @@ import json
 import time
 from dataclasses import asdict, dataclass
 
+from peek.capabilities import LINUX, WINDOWS, Capability, find_capabilities
 from peek.disguise import Finding, find_disguises
 from peek.elf import LinuxProgram, read_elf
 from peek.elftricks import find_elf_tricks
@@ -15,6 +16,7 @@ from peek.identify import identify
 from peek.indicators import Indicator, defang, find_indicators
 from peek.kinds import KINDS, Kind
 from peek.pe import Program, read_program
+from peek.rules import find_rules
 from peek.strings import Text, find_strings
 from peek.tricks import find_tricks, shorten
 
@@ -39,6 +41,7 @@ class Report:
     parts: list[float]  # the entropy of up to 64 equal parts
     pe: Program | None
     elf: LinuxProgram | None
+    capabilities: list[Capability]
     indicators: list[Indicator]
     strings: list[Text] | None  # None if nobody asked for them
     findings: list[Finding]
@@ -50,15 +53,22 @@ def examine(file: str, name: str | None, data: bytes, shortest: int | None = Non
     kinds = identify(data)
     entropy, parts = measure(data)
     findings = find_disguises(name, kinds)
+    capabilities = []
     program, problems = read_program(data) if KINDS["pe"] in kinds else (None, [])
     if program:
         findings += find_tricks(program)
+        functions = [name for entry in program.imports for name in entry.functions]
+        capabilities += find_capabilities(functions, WINDOWS)
     linux_program = None
     if KINDS["elf"] in kinds:
         linux_program, more_problems = read_elf(data)
         problems += more_problems
     if linux_program:
         findings += find_elf_tricks(linux_program)
+        capabilities += find_capabilities(linux_program.imports, LINUX)
+    more_findings, more_problems = find_rules(data)
+    findings += more_findings
+    problems += more_problems
     indicators, more_problems = find_indicators(data)
     problems += more_problems
     strings = None
@@ -78,6 +88,7 @@ def examine(file: str, name: str | None, data: bytes, shortest: int | None = Non
         parts=parts,
         pe=program,
         elf=linux_program,
+        capabilities=capabilities,
         indicators=indicators,
         strings=strings,
         findings=findings,
@@ -99,6 +110,8 @@ def as_text(report: Report) -> str:
         rows += _describe_program(report.pe)
     if report.elf:
         rows += _describe_linux_program(report.elf)
+    for can in report.capabilities:
+        rows.append(("can", f"{can.action}: {shorten(can.functions, 8)} ({can.technique})"))
     for kind, most in INDICATOR_ROWS.items():
         same = [found for found in report.indicators if found.kind == kind]
         rows += _cut([(kind.replace("_", " "), _place(it, it.value)) for it in same], most)
@@ -124,6 +137,7 @@ def as_json(report: Report) -> str:
             "parts": [round(part, 2) for part in report.parts],
             "pe": asdict(report.pe) if report.pe else None,
             "elf": asdict(report.elf) if report.elf else None,
+            "capabilities": [asdict(can) for can in report.capabilities],
             # These are not defanged. A program that blocks addresses needs the real ones.
             "indicators": [asdict(found) for found in report.indicators],
             "strings": report.strings and [asdict(found) for found in report.strings],

@@ -140,6 +140,7 @@ def test_all_strings(run):
         "hxxp[://]updates[.]example[.]com/gate[.]php?id=%s",
         r"Software\Microsoft\Windows\CurrentVersion\Run",
         r"%APPDATA%\service.exe",
+        "vssadmin.exe Delete Shadows /All /Quiet",
     ]
     _, out, _ = run("--strings=4", "--format=json", "-", stdin=b"\0text")
     assert json.loads(out)["strings"] == [{"offset": 1, "encoding": "ascii", "text": "text"}]

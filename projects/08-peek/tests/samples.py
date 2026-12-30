@@ -179,6 +179,8 @@ TEXTS = b"C:\\Users\\dev\\loader\\Release\\loader.pdb\0\0" + "\0".join(
     ]
 ).encode("utf-16-le")
 
+COMMAND = "vssadmin.exe Delete Shadows /All /Quiet".encode("utf-16-le")
+
 DEMO = {
     # It looks like a packed program: an empty place for code, random bytes, and few imports. Then
     # many zeros, to make the entropy of the whole file small.
@@ -198,7 +200,16 @@ DEMO = {
         ),
         fingerprint=bytes(32),
     ),
-    "service.exe": windows_program([(".text", "r-x", RETURN), (".rdata", "r--", TEXTS)]),
+    # It has the functions and the texts of a trojan, but it uses none of them.
+    "service.exe": windows_program(
+        [(".text", "r-x", RETURN), (".rdata", "r--", TEXTS + b"\0\0" + COMMAND)],
+        imports={
+            "KERNEL32.dll": ["OpenProcess", "WriteProcessMemory", "CreateRemoteThread"],
+            "USER32.dll": ["OpenClipboard", "GetClipboardData"],
+            "ADVAPI32.dll": ["RegSetValueExW"],
+            "WS2_32.dll": [4, 115],
+        },
+    ),
     "cat.gif": GIF + zip_of("META-INF/MANIFEST.MF", "Main.class"),
     "photo_\u202egnp.scr": pe(),
     # The list of sections shows one harmless function. Linux uses another list.

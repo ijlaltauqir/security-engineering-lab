@@ -23,8 +23,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="peek",
         description="Look at a suspicious file without running it: type, hashes, entropy, the "
-        "structure of a Windows or Linux program, the addresses in it, and signs that it hides "
-        "something.",
+        "structure of a Windows or Linux program and what it can do, the addresses in it, and "
+        "signs that it is dangerous or hides something.",
         epilog="Exit codes: 0 every file was read, which does not mean that it is harmless, "
         "2 usage error, 3 a file or a part of it could not be read, or the result could not be "
         "written.",

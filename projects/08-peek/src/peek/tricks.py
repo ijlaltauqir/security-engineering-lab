@@ -9,9 +9,17 @@ from peek.disguise import Finding
 from peek.entropy import HIGH
 from peek.pe import Program
 
+# An honest program that asks for functions later has 29 or more in its list.
+FEW = 20
+
 
 def find_tricks(program: Program) -> list[Finding]:
-    return _find_hidden_code(program) + _find_strange_start(program) + _find_bad_signature(program)
+    return (
+        _find_hidden_code(program)
+        + _find_few_imports(program)
+        + _find_strange_start(program)
+        + _find_bad_signature(program)
+    )
 
 
 def _find_hidden_code(program: Program) -> list[Finding]:
@@ -33,6 +41,16 @@ def _find_hidden_code(program: Program) -> list[Finding]:
         evidence = f"{shorten(random)} is for code, but parts of it are compressed or encrypted"
         findings.append(Finding("packed", "T1027.002", evidence))
     return findings
+
+
+def _find_few_imports(program: Program) -> list[Finding]:
+    """With GetProcAddress, a program can get every function later. Then the list is worthless."""
+    functions = [name for entry in program.imports for name in entry.functions]
+    if "GetProcAddress" not in functions or len(functions) >= FEW:
+        return []
+    count = f"{len(functions)} function" + ("s" if len(functions) > 1 else "")
+    evidence = f"it imports only {count}, but GetProcAddress can find all others when it runs"
+    return [Finding("few_imports", "T1027.007", evidence)]
 
 
 def _find_strange_start(program: Program) -> list[Finding]:

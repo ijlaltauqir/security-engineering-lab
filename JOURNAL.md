@@ -3,6 +3,55 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-30: 08 peek, what can this program do?
+
+**Built:** `peek` now says what a program can do, for example `can read the clipboard: GetClipboardData (T1115)`. It also searches every
+file with 16 YARA rules, for example for commands that delete backups. Everything has its evidence and a number from MITRE ATT&CK.
+And there is a new finding, `few_imports`. There are 1,653 tests now, before there were 1,414.
+
+**Main idea:** a program cannot read the clipboard by itself. It must ask Windows, and for this it needs the function `GetClipboardData`. So
+the list of imports is like a list of tools. One tool says little: many programs can go through folders, and many can encrypt. But a
+program that does both can encrypt all your files.
+
+**YARA** is a language for texts and bytes that are typical for malware. A rule has texts and a condition, such as `2 of ($machine*)`.
+Analysts share such rules, so it is good to be able to read them.
+
+**Hint or finding:** `can ...` is only a hint, because honest programs can do these things too. A YARA rule is a finding, because
+its texts are very rare in honest files. I did not guess this: I looked at 284,026 honest files, and there were two findings. Both are right.
+
+**Security point:** the plan was the module `yara-python`. It is written in C, and there, a bug in a parser can give the computer to the
+attacker who made the file. So I took YARA-X, the new version in Rust. But it has a trap: I told it to stop after the first place of a text, to save
+memory. Then a rule with "more than 5 times" is never true, and there is no error. Now a test makes sure that no rule counts.
+
+**Mistakes, found by trying it:** I put the texts of my tests at random places into 6,600 honest files, and compared the result with
+the old YARA. Now both are the same. But first:
+
+- The rule for a program in Base64 looked for `This program cannot be run in DOS mode`. But Base64 often has a line break after 64 letters,
+  and this is in the middle of the text. So the most normal case was not found. Now the rule also knows the first bytes, `TVqQ...`.
+- `uv.exe` was "hidden PowerShell", because of the text ` -e _OLD_VIRTUAL_PYTHONHOME`. Base64 has no `_`, so this was easy to correct.
+- My rule for `procdump` needed 10 seconds for a hostile file with 100 MB. Now all rules together need less than 3.
+- `IsDebuggerPresent` sounds dangerous. But 60% of the honest Windows programs have it, because the compiler puts it there. It is not in the table.
+- Two numbers of ATT&CK that I knew are old. Version 19 changed `T1562.001` to `T1685`, and `T1070.001` to `T1685.005`.
+
+I broke the new code in 492 small ways. In the first run, a third of the changes in the table of functions were not noticed: a name with a
+spelling mistake is never found, and nobody sees it. Now every name is in the tests for a second time, and the tests notice 479.
+226,463 files with random damage did not crash it.
+
+**What does not work:** the finding `packed` from an earlier day is wrong more often than I wrote. In my new sample, it is wrong for 7 of 2,532
+honest programs, most of them libraries for encryption. This is in the README now. I have no real malware, so I do not know how much of it the rules find. An attacker who knows them can write
+`vssad^min`, which is the same command for Windows. If the program is packed, or asks for its functions later, the list of imports says little.
+And an article about malware has the same texts as malware: peek has 9 findings in its own `rules.yar`.
+
+**Can you explain it?**
+1. Why does `write code into another process and start it` need two functions? Which honest program has both, and why?
+2. Why is `can ...` no finding, but `few_imports` is one? What does `GetProcAddress` do, and why is it alone not suspicious?
+3. No false alarm in 284,026 honest files: what does this say about the rules, and what does it not say?
+
+**Try it yourself:** in `projects/08-peek`, run `rm -rf demo`, `python tests/samples.py demo` and `peek demo/service.exe`. Then write `vssadmin delete shadows /all` into
+`a.bat`, and `vssad^min del^ete shad^ows /all` into `b.bat`. What does `peek a.bat b.bat` say? Try to write a rule in `rules.yar` that finds both. At
+last, write `GetClipbordData` in `capabilities.py`, without the `a`, and run `pytest`. 3 tests fail. Which one would still fail if somebody else
+made this mistake with a function that has no example?
+
 ## 2026-12-30: 08 peek, which addresses are in this file?
 
 **Built:** `peek` now finds URLs, IP addresses, paths and registry keys in any file, and shows the place of each one. In the text report,

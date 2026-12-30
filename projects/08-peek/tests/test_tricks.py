@@ -33,6 +33,10 @@ def test_the_program_of_the_readme():
         ("writable_code", "the program can write new code into CODE0, CODE1 and run it"),
         ("packed", "CODE0 is for code, but it is empty in the file"),
         ("packed", "CODE1 is for code, but parts of it are compressed or encrypted"),
+        (
+            "few_imports",
+            "it imports only 3 functions, but GetProcAddress can find all others when it runs",
+        ),
     ]
 
 
@@ -62,6 +66,30 @@ def test_dotnet_does_not_excuse_the_other_tricks():
     assert [rule for rule, _ in tricks(windows_program([section], tables=DOTNET))] == [
         "writable_code",
         "packed",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("imports", "found"),
+    [
+        ({"KERNEL32.dll": ["GetProcAddress"]}, True),
+        ({"KERNEL32.dll": ["GetProcAddress"], "USER32.dll": ["a"] * 18}, True),
+        ({"KERNEL32.dll": ["GetProcAddress"], "USER32.dll": ["a"] * 19}, False),
+        ({"KERNEL32.dll": ["GetProcAddress"], "USER32.dll": ["a"] * 200}, False),
+        ({"KERNEL32.dll": ["ExitProcess", "LoadLibraryA"]}, False),  # small, but all is there
+    ],
+)
+def test_few_imports(imports, found):
+    data = windows_program([(".text", "r-x", RETURN)], imports=imports)
+    assert tricks(data) == ([("few_imports", "T1027.007")] if found else [])
+
+
+def test_the_evidence_for_few_imports():
+    imports = {"KERNEL32.dll": ["GetProcAddress"]}
+    data = windows_program([(".text", "r-x", RETURN)], delayed=imports)
+    program, _ = read_program(data)
+    assert [found.evidence for found in find_tricks(program)] == [
+        "it imports only 1 function, but GetProcAddress can find all others when it runs"
     ]
 
 
