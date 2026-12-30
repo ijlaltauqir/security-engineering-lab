@@ -100,11 +100,12 @@ def _read_source(name: str, table: object) -> Source:
         if not isinstance(table["file"], str) or not table["file"] or "\0" in table["file"]:
             raise SettingsError("file must be a path")
         return Source(path=Path(table["file"]), **common)
-    host, port = _read_address(kind, table[kind])
+    host, port = read_address(kind, table[kind])
     return Source(host=host, port=port, allow=_read_allow(table, host), **common)
 
 
-def _read_address(kind: str, value: object) -> tuple[str, int]:
+def read_address(kind: str, value: object) -> tuple[str, int]:
+    """Read where to listen. The kind is only for the message."""
     # Only a number is only for this computer. Who wants more must write it.
     if type(value) is int:
         value = f"127.0.0.1:{value}"

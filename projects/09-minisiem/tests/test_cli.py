@@ -5,6 +5,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -110,6 +112,23 @@ def test_the_output_is_harmless_for_a_terminal(full, capsys):
         (["collect"], "--config"),
         (["collect", "--config", "missing.toml"], "No such file"),
         (["health", "x"], "x"),
+        (["key"], "action"),
+        (["key", "add"], "NAME"),
+        (["key", "add", "Web 01"], "only small letters"),
+        (["key", "add", "web01\n"], "only small letters"),
+        (["key", "revoke", "web01"], "no key 'web01'"),
+        (["serve", "--listen", "web01:8514"], "an IP address and a port"),
+        (["serve", "--listen", "65536"], "an IP address and a port"),
+        (["serve", "--listen", "-1"], "--listen"),
+        (["serve", "--listen", "\u0661"], "an IP address and a port"),
+        (["serve", "--listen", "192.0.2.1:8514"], "everybody on the way could read the keys"),
+        (["serve", "--listen", "0.0.0.0:0"], "everybody on the way could read the keys"),
+        (["serve", "--listen", "[::]:0"], "everybody on the way could read the keys"),
+        (["serve", "--tls-cert", "x"], "only possible together"),
+        (["serve", "--listen", "192.0.2.1:8514", "--tls-key", "x"], "only possible together"),
+        (["serve", "--tls-cert", "x", "--tls-key", "x"], "cannot use the certificate: No such"),
+        (["serve", "--tls-cert", __file__, "--tls-key", __file__], "cannot use the certificate"),
+        (["serve", "--per-minute", "0"], "whole number"),
         ([], "command"),
     ],
 )
@@ -123,8 +142,11 @@ def test_wrong_usage(full, capsys, arguments, why):
     assert why in err
 
 
-@pytest.mark.parametrize("command", [["search"], ["prune", "--days", "1"], ["health"]])
-def test_only_add_creates_a_database(db, capsys, command):
+@pytest.mark.parametrize(
+    "command",
+    [["search"], ["prune", "--days", "1"], ["health"], ["key", "list"], ["key", "revoke", "a"]],
+)
+def test_other_commands_do_not_create_a_database(db, capsys, command):
     assert main([*command, "--db", db]) == 3
     assert "cannot use the database" in capsys.readouterr().err
     assert not os.path.exists(db)
@@ -297,6 +319,121 @@ def test_collect_into_the_file_of_somebody_else(tmp_path, log, capsys):
     # A folder that is not there.
     assert main(["collect", "--config", str(settings), "--db", str(tmp_path / "no" / "x")]) == 3
     assert "cannot use the database" in capsys.readouterr().err
+
+
+def test_keys(db, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "now", lambda: datetime(2026, 12, 30, 12, tzinfo=UTC))
+    assert main(["key", "add", "web01", "--db", db]) == 0
+    key, message = capsys.readouterr()
+    # The key goes to the file, and the message to the terminal.
+    assert key.startswith("minisiem_") and len(key) == 74
+    assert key.strip() not in message and "Nobody can see it a second time" in message
+    assert Path(db).stat().st_mode & 0o777 == 0o600
+
+    assert main(["key", "add", "web01", "--db", db]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "already a key 'web01'" in err
+
+    assert main(["key", "list", "--db", db]) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[1].split() == ["web01", "0", "never", "2026-12-30", "12:00:00"]
+    assert key.strip() not in out
+
+    assert main(["key", "revoke", "web01", "--db", db]) == 0
+    assert "does not work any more" in capsys.readouterr().err
+    assert main(["key", "list", "--db", db]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+@pytest.fixture
+def serving(db):
+    """The real program, on a free port."""
+    command = [sys.executable, "-m", "minisiem", "serve", "--listen", "0", "--db", db]
+    program = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)  # noqa: S603
+    lines = [program.stderr.readline() for _ in range(2)]
+    yield program, lines
+    if program.poll() is None:
+        program.kill()
+    program.communicate()
+
+
+def send_event(address, key):
+    body = b'{"@timestamp": "2026-12-30T08:00:00Z", "message": "hello"}'
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/x-ndjson"}
+    request = urllib.request.Request(address, body, headers)  # noqa: S310 - our own server
+    try:
+        with urllib.request.urlopen(request, timeout=10) as answer:  # noqa: S310
+            return answer.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_serve(serving, db, capsys, number):
+    program, lines = serving
+    assert lines[0].startswith("minisiem: taking events at http://127.0.0.1:")
+    assert "there is no key" in lines[1]
+    address = lines[0].split()[-1]
+
+    # Nobody has ever made a key for this database.
+    assert send_event(address, "minisiem_" + "0" * 64) == 401
+    # A new key works at once, and a revoked one stops at once.
+    main(["key", "add", "web01", "--db", db])
+    key = capsys.readouterr().out.strip()
+    assert send_event(address, key) == 200
+    main(["key", "revoke", "web01", "--db", db])
+    assert send_event(address, key) == 401
+    capsys.readouterr()
+    main(["search", "hello", "--db", db])
+    assert json.loads(capsys.readouterr().out)["minisiem.source"] == "api:web01"
+
+    program.send_signal(number)
+    rest = program.communicate(timeout=10)[1].splitlines()
+    assert rest == [
+        "minisiem: [no key] refused (401): a valid key is necessary (from 127.0.0.1)",
+        "minisiem: stopped",
+    ]
+    assert program.returncode == 0
+    files = sorted(each.name for each in Path(db).parent.glob("siem*"))
+    assert files == ["siem.sqlite3"]  # it was closed, and not killed
+
+
+def test_serve_when_there_is_a_key(db, capsys):
+    main(["key", "add", "web01", "--db", db])
+    command = [sys.executable, "-m", "minisiem", "serve", "--listen", "0", "--db", db]
+    with subprocess.Popen(command, stderr=subprocess.PIPE, text=True) as program:  # noqa: S603
+        first = program.stderr.readline()
+        program.terminate()
+        rest = program.communicate(timeout=10)[1]
+    assert first.startswith("minisiem: taking events at http://127.0.0.1:")
+    assert rest == "minisiem: stopped\n"
+
+
+@pytest.mark.parametrize("option", ["--tls-cert", "--tls-key"])
+def test_serve_with_half_of_a_certificate(db, capsys, option):
+    # Not a server without TLS, when somebody clearly wanted it. The port cannot be used, so that
+    # this test ends also if the check is gone.
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = str(server.getsockname()[1])
+        assert main(["serve", "--listen", port, option, "x", "--db", db]) == 2
+    err = capsys.readouterr().err
+    assert err == "minisiem: --tls-cert and --tls-key are only possible together\n"
+
+
+def test_serve_on_a_port_that_is_in_use(db, capsys):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        assert main(["serve", "--listen", str(port), "--db", db]) == 3
+    err = capsys.readouterr().err
+    assert err.startswith(f"minisiem: cannot listen on 127.0.0.1, port {port}: Address already in")
+    assert not os.path.exists(db)
+
+
+def test_serve_with_the_file_of_somebody_else(log, capsys):
+    before = Path(log).read_text()
+    assert main(["serve", "--listen", "0", "--db", log]) == 3
+    assert "not a database" in capsys.readouterr().err
+    assert Path(log).read_text() == before
 
 
 def run(*arguments, **options):

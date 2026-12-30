@@ -14,15 +14,16 @@ import sys
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
 from pathlib import Path
 
-from minisiem import __version__
+from minisiem import __version__, keys
 from minisiem.collect import Collector, open_socket
 from minisiem.health import judge, load_health
 from minisiem.reader import Summary, read_events
 from minisiem.schema import SchemaError, time
 from minisiem.search import Query, search
-from minisiem.sources import SettingsError, Source, load_sources
+from minisiem.sources import NAME, SettingsError, Source, load_sources, read_address
 from minisiem.storage import WrongFile, add, open_database, prune
 
 EXIT_OK = 0
@@ -34,6 +35,8 @@ MEGABYTE = 1_000_000
 
 HEALTH_TABLE = "{:<20} {:<8} {:>12} {:>9} {:>9}  {:<20}  {}"
 HEALTH_TITLES = ("SOURCE", "STATE", "STORED", "REFUSED", "LOST", "LAST EVENT (UTC)", "WHY")
+KEY_TABLE = "{:<20} {:>12}  {:<20}  {:<20}"
+KEY_TITLES = ("KEY", "STORED", "LAST EVENT (UTC)", "CREATED (UTC)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -66,13 +69,63 @@ def build_parser() -> argparse.ArgumentParser:
     to_collect.add_argument(
         "--config", type=Path, required=True, metavar="FILE", help="the settings of the sources"
     )
-    for command in (to_add, to_collect):
+
+    to_serve = commands.add_parser(
+        "serve",
+        help="take events over HTTP",
+        description="Take events from programs that have a key, until Ctrl+C. They send them with "
+        "POST to /v1/events. The README shows how.",
+        allow_abbrev=False,
+    )
+    to_serve.add_argument(
+        "--listen",
+        type=listen_address,
+        default="8514",
+        metavar="ADDRESS",
+        help="a port, for programs on this computer, or an address and a port, such as "
+        "192.0.2.1:8514 (default: %(default)s)",
+    )
+    to_serve.add_argument("--tls-cert", type=Path, metavar="FILE", help="certificate (PEM)")
+    to_serve.add_argument("--tls-key", type=Path, metavar="FILE", help="its private key (PEM)")
+    to_serve.add_argument(
+        "--per-minute",
+        type=whole_number(1, 1_000_000),
+        default=120,
+        metavar="N",
+        help="how many requests each key may send (default: %(default)s)",
+    )
+    for command in (to_add, to_collect, to_serve):
         command.add_argument(
             "--max-mb",
             type=whole_number(1, 1_000_000),
             default=10_000,
             metavar="N",
             help="refuse new events when the database has this size (default: %(default)s)",
+        )
+
+    to_key = commands.add_parser(
+        "key",
+        help="say who may use 'serve'",
+        description="Create, show and revoke the keys for 'serve'.",
+        allow_abbrev=False,
+    )
+    actions = to_key.add_subparsers(dest="action", required=True)
+    key_add = actions.add_parser(
+        "add",
+        help="create a key",
+        description="Create a key and print it. Nobody can see it a second time.",
+        allow_abbrev=False,
+    )
+    key_revoke = actions.add_parser(
+        "revoke",
+        help="delete a key",
+        description="Delete a key. It stops working at once, also while 'serve' is running.",
+        allow_abbrev=False,
+    )
+    key_list = actions.add_parser("list", help="show all keys", allow_abbrev=False)
+    for command in (key_add, key_revoke):
+        command.add_argument(
+            "name", type=key_name, metavar="NAME", help="who uses it. One key for each program"
         )
 
     to_health = commands.add_parser(
@@ -124,7 +177,8 @@ def build_parser() -> argparse.ArgumentParser:
     to_prune.add_argument(
         "--days", type=whole_number(1, 36_500), required=True, metavar="N", help="keep this many"
     )
-    for command in (to_add, to_collect, to_health, to_search, to_prune):
+    with_database = (to_add, to_collect, to_serve, to_health, to_search, to_prune)
+    for command in (*with_database, key_add, key_revoke, key_list):
         command.add_argument(
             "--db", type=Path, required=True, metavar="FILE", help="the SQLite database"
         )
@@ -155,14 +209,38 @@ def moment(argument: str) -> str:
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
+def listen_address(argument: str) -> tuple[str, int]:
+    port = argument.isascii() and argument.isdigit() and len(argument) <= 5
+    try:
+        return read_address("it", int(argument) if port else argument)
+    except SettingsError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def key_name(argument: str) -> str:
+    if not NAME.fullmatch(argument):
+        raise argparse.ArgumentTypeError("a name has only small letters, digits, '-' and '_'")
+    return argument
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "collect":
             return collect(args.config, args.db, args.max_mb * MEGABYTE)
-        with closing(open_database(args.db, create=args.command == "add")) as db:
+        if args.command == "serve":
+            return serve(args)
+        # Only these two may create a database. For the others, a wrong name is an error.
+        create = args.command == "add" or (args.command == "key" and args.action == "add")
+        with closing(open_database(args.db, create=create)) as db:
             if args.command == "add":
                 return add_files(db, args.files, args.max_mb * MEGABYTE)
+            if args.command == "key":
+                if args.action == "add":
+                    return add_key(db, args.name)
+                if args.action == "revoke":
+                    return delete_key(db, args.name)
+                return show_keys(db)
             if args.command == "health":
                 return show_health(db)
             if args.command == "search":
@@ -243,6 +321,82 @@ async def collect_until_signal(
     await collector.run(stop)
 
 
+def serve(args: argparse.Namespace) -> int:
+    # Here, because FastAPI needs a moment to load, and "search" does not need it at all.
+    from minisiem import api, server
+
+    host, port = args.listen
+    if bool(args.tls_cert) != bool(args.tls_key):
+        say("--tls-cert and --tls-key are only possible together")
+        return EXIT_USAGE
+    if not args.tls_cert and not ip_address(host).is_loopback:
+        say(
+            f"other computers can reach {host}, and everybody on the way could read the keys and "
+            "the events. Use --tls-cert and --tls-key"
+        )
+        return EXIT_USAGE
+    try:
+        tls = server.load_certificate(args.tls_cert, args.tls_key) if args.tls_cert else None
+    except OSError as error:
+        say(f"cannot use the certificate: {error.strerror or error}")
+        return EXIT_USAGE
+    try:
+        sock = server.listen(host, port)
+    except OSError as error:
+        say(f"cannot listen on {host}, port {port}: {error.strerror}")
+        return EXIT_FAILED
+    with (
+        sock,
+        closing(open_database(args.db, create=True)) as writer,
+        closing(open_database(args.db)) as reader,
+    ):
+        writer.execute(keys.TABLE)
+        complaints = api.Complaints(say)
+        ingest = api.Ingest(reader, writer, args.max_mb * MEGABYTE, args.per_minute, now)
+        web = server.make_server(api.create_app(ingest, complaints), complaints, tls)
+        # Before the first message, because somebody who reads it may stop the program right away.
+        server.stop_on_signals(web)
+        name = f"[{host}]" if ":" in host else host
+        say(f"taking events at http{'s' if tls else ''}://{name}:{sock.getsockname()[1]}/v1/events")
+        if not keys.list_keys(reader):
+            say("there is no key, so nobody can send anything. Create one with 'minisiem key add'")
+        web.run(sockets=[sock])
+    say("stopped")
+    return EXIT_OK
+
+
+def add_key(db: sqlite3.Connection, name: str) -> int:
+    try:
+        key = keys.create_key(db, name, now())
+    except keys.NameTaken:
+        say(f"there is already a key {name!r}. Revoke it first, or take another name")
+        return EXIT_USAGE
+    print(key)
+    say(f"this is the key of {name!r}. Nobody can see it a second time, so store it now")
+    return EXIT_OK
+
+
+def delete_key(db: sqlite3.Connection, name: str) -> int:
+    if not keys.revoke_key(db, name):
+        # Not "fine". Somebody who mistypes the name of a stolen key must know that it still works.
+        say(f"there is no key {name!r}, so nothing has changed")
+        return EXIT_USAGE
+    say(f"the key {name!r} does not work any more. Its events stay")
+    return EXIT_OK
+
+
+def show_keys(db: sqlite3.Connection) -> int:
+    print(KEY_TABLE.format(*KEY_TITLES).rstrip())
+    for key in keys.list_keys(db):
+        last = short_time(key.last_event) or "never"
+        print(KEY_TABLE.format(key.name, f"{key.stored:,}", last, short_time(key.created)).rstrip())
+    return EXIT_OK
+
+
+def short_time(text: str) -> str:
+    return text[:19].replace("T", " ")
+
+
 def show_health(db: sqlite3.Connection) -> int:
     found = load_health(db)
     if not found:
@@ -263,7 +417,7 @@ def show_health(db: sqlite3.Connection) -> int:
                 f"{health.stored:,}",
                 f"{health.refused:,}",
                 lost,
-                health.last_event[:19].replace("T", " ") or "never",
+                short_time(health.last_event) or "never",
                 verdict.why,
             ).rstrip()
         )

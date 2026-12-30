@@ -9,7 +9,11 @@ description = "Small SIEM: one place to store and search the events of many prog
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = []
+dependencies = [
+    # The API. A parser for HTTP reads hostile input, and small mistakes in it are real attacks.
+    "fastapi>=0.120",
+    "uvicorn>=0.50",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.8"]

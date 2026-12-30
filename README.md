@@ -15,7 +15,7 @@ and small enough to read in one sitting.
 | 06 | [netsentry](projects/06-netsentry) | Detects scans, ARP spoofing, DNS tunnels, beacons and cleartext passwords in packet captures | Medium | Done |
 | 07 | [honeytrap](projects/07-honeytrap) | SSH and HTTP honeypot in a closed container, with an attack dashboard | Hard | Done |
 | 08 | [peek](projects/08-peek) | Static malware triage: finds disguised files, packed programs and hidden addresses, searches with YARA rules, says what a Windows or Linux program can do, and explains a risk score, without running the file | Hard | Done |
-| 09 | [minisiem](projects/09-minisiem) | Collects logs, runs Sigma rules and correlates alerts. So far: collectors for log files, syslog and JSON, health of every source, one form for all events, search and retention | Hard | In progress |
+| 09 | [minisiem](projects/09-minisiem) | Collects logs, runs Sigma rules and correlates alerts. So far: collectors for log files, syslog and JSON, an HTTP API with a key for each program, health of every source, one form for all events, search and retention | Hard | In progress |
 | 10 | zerogate | Zero-trust reverse proxy in Go | Advanced | Planned |
 
 - [ROADMAP.md](ROADMAP.md) splits each project into small tasks.

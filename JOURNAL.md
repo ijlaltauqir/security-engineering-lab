@@ -3,6 +3,54 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-31: 09 minisiem, events over HTTP with a key
+
+**Built:** `minisiem serve` takes events over HTTP. Every program needs a key, and `minisiem key add`, `list` and `revoke` control them. There
+are limits for the number of requests, for their size, for their time and for the connections. There are 1,286 tests now, before there were 1,150.
+
+**Main idea:** the answer is a promise. `200` means that every event is on the disk. Every other answer means that nothing of this request is
+stored. So the program that sends always knows what to do. For this, a request is one transaction, and one bad line refuses all of it.
+
+**The limit for requests** is called *token bucket*. Think of a bucket with 120 coins. Each request takes one, and every half second a new one
+drops in. So a program can send much at once, but not for long. The answer `429` says how long it has to wait.
+
+**Security point:** the database has only a hash of the key. For passwords, I took Argon2, which is slow. Here I took SHA-256, which is fast, and
+this is right too. People choose passwords, so they can be guessed. The key has 256 random bits, and nobody can guess it. With a slow
+hash, an attacker could send wrong keys to keep my computer busy.
+
+**Mistakes, found by trying it:**
+
+- FastAPI has `Depends()` to call a function before each request, and I used it for the key. But FastAPI could not read the type of it, because the
+  function was inside of another one. It gave no error. It made a parameter `?key=` out of it, and my check did not run. No event came in,
+  but only because of a second error. Now the check is a normal call.
+- Every answer needed 44 ms. I thought that this was the disk, and I was wrong. Linux waited to collect small packets, and the other
+  side waited too. One setting (`TCP_NODELAY`), and it was 0.8 ms.
+- Who stopped `serve` right after its first message killed it, and the database was not closed. A new test found this.
+- One of my tests failed only sometimes. It said that a head of 100 KB is refused. But this is only true if it comes in
+  more than one piece. The test was wrong, and not the program.
+
+uvicorn, the program that reads HTTP, waits for ever for a client that sends nothing. A few of them, and nobody else gets a place. This attack is
+called *Slowloris*. It also believes the header `X-Forwarded-For` from this computer, so everybody here could choose his own address. Both are
+closed in `server.py`. I tried the same tests without my changes, and eight failed.
+
+I broke the new code in 477 small ways, and the tests noticed 426. One of the others was a real hole: a request can have two lengths, a small one and
+"it comes in parts". Without one condition in `api.py`, 2 MB came in with the length 5. The condition was there, but no test. Now there is one.
+
+**What does not work:** if the connection breaks before the answer, the program must send again, and then the events are there twice. I
+killed `serve` six times while it got 80,000 events: none was lost, and 100 were there twice. `health` does not know these programs, so nobody
+gives an alarm if one is silent. And who has the key of `web01` can still say that he is `db01`. Only `minisiem.source` is always true.
+
+**Can you explain it?**
+1. Why is SHA-256 enough for a key, but not for a password? What could an attacker do with a stolen database, in both cases?
+2. A request has 1,000 lines, and line 500 is wrong. Why is it better to store nothing than 999 events? When is it worse?
+3. The key is checked two times, at the beginning and in the transaction. What can happen between them?
+
+**Try it yourself:** in `projects/09-minisiem`, run `python tests/samples.py events.jsonl`, `minisiem key add me --db siem.sqlite3 > me.key` and
+`minisiem serve --db siem.sqlite3 --per-minute 3`. Copy the function `send` from the README into a second terminal, with `me.key` in it. Then run
+`send events.jsonl` five times. Why is there first a `422` and then a `429`, although nothing was ever stored? Now be the attacker: open
+`nc 127.0.0.1 8514`, write nothing, and wait. After how many seconds are you out? Then remove `self._start_timer()` in `connection_made`
+in `server.py`, and try it again.
+
 ## 2026-12-31: 09 minisiem, collecting logs all the time
 
 **Built:** `minisiem collect` reads log files, syslog (UDP and TCP) and JSON lines, all at the same time, until Ctrl+C. A settings file says

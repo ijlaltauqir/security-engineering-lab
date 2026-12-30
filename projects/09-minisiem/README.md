@@ -5,8 +5,8 @@ often in more than one log. Somebody tries passwords on one server, logs in, dow
 for a strange name in the DNS. In four logs with four formats, nobody sees that this is one story.
 
 Ready are: how an event looks, where it is stored, how to find it, when it is deleted, and how it is collected from log
-files, syslog and other programs. The other parts are in the [roadmap](../../ROADMAP.md): an API, Sigma rules, alerts and a
-dashboard.
+files, syslog and other programs, also over HTTP with a key for each program. The other parts are in the
+[roadmap](../../ROADMAP.md): Sigma rules, alerts and a dashboard.
 
 ```console
 $ python tests/samples.py events.jsonl
@@ -39,7 +39,8 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Python 3.11 or newer. minisiem has no dependencies. SQLite comes with Python. To collect UDP, it needs Linux.
+Python 3.11 or newer. SQLite comes with Python. To collect UDP, it needs Linux. Only `serve` needs other packages: FastAPI,
+and uvicorn, which reads HTTP. I did not write this part myself, because small mistakes in a parser for HTTP are real attacks.
 
 ## Commands
 
@@ -47,7 +48,9 @@ Python 3.11 or newer. minisiem has no dependencies. SQLite comes with Python. To
 |---|---|
 | `add FILE... --db DB` | Stores the events of a file, one JSON object in each line. Of each file, either all good lines are stored, or none |
 | `collect --config FILE --db DB` | Reads log files and the network all the time, until Ctrl+C |
-| `health --db DB` | Shows if every source works |
+| `serve --db DB` | Takes events over HTTP from programs that have a key, until Ctrl+C |
+| `key add NAME --db DB`, `key list`, `key revoke NAME` | Says who may use `serve` |
+| `health --db DB` | Shows if every source of `collect` works |
 | `search [WORD]... --db DB` | Prints the events that fit **all** conditions, the newest first |
 | `prune --days N --db DB` | Deletes what arrived more than N days ago |
 
@@ -193,6 +196,94 @@ I measured it on a small server with two processors:
 | `udp`, 100,000 datagrams, 5,000 each second | all are stored |
 | `udp`, 100,000 datagrams at once (0.5 seconds) | 14,179 are stored, and 85,821 are counted as lost |
 
+## Events over HTTP
+
+Syslog has no password, no encryption, and no answer, so a program never knows if its event has arrived. With `serve`, every program
+has its own key and gets an answer, and the way from other computers is always encrypted.
+
+```console
+$ (umask 077; minisiem key add web01 --db siem.sqlite3 > web01.key)
+minisiem: this is the key of 'web01'. Nobody can see it a second time, so store it now
+$ minisiem serve --db siem.sqlite3
+minisiem: taking events at http://127.0.0.1:8514/v1/events
+```
+
+Then send the events from another terminal, one JSON object in each line. With `-H @<(...)`, the key is not in the list of
+processes, which every user of the computer can read. (This needs `bash`.)
+
+```console
+$ send() {
+    curl -H @<(echo "Authorization: Bearer $(cat web01.key)") -H 'Content-Type: application/x-ndjson' \
+        --data-binary @"$1" http://127.0.0.1:8514/v1/events
+}
+$ send events.jsonl
+{"stored":0,"error":"lines that are no events: 1","lines":[{"line":9,"error":"unknown field 'source.adress'"}]}
+$ head -n 8 events.jsonl > events-good.jsonl
+$ send events-good.jsonl
+{"stored":8}
+$ minisiem key list --db siem.sqlite3
+KEY                        STORED  LAST EVENT (UTC)      CREATED (UTC)
+web01                           8  2026-12-30 21:57:36   2026-12-30 21:57:33
+```
+
+**The answer 200 means that every event is on the disk. Every other answer means that nothing of this request is stored.** So
+a program always knows what to do:
+
+| Answer | Why | What the program should do |
+|---|---|---|
+| 200 | Everything is stored | Forget the events |
+| 401 | No key, a wrong one, or a revoked one. It is always the same answer | Ask the owner of minisiem |
+| 411, 415 | No `Content-Length`, or another type than `application/x-ndjson`, or compressed | It must be repaired |
+| 413 | More than 1 MB or 1,000 lines | Send smaller parts |
+| 422 | Some lines are no events. The answer has the first ten of them | Repair these lines, and send all again |
+| 429 | More than `--per-minute` requests (normally 120) with this key | Wait as long as `Retry-After` says |
+| 503 | The database is full, or another program is writing for a long time | Try it again later |
+
+The checks are in the order of their price. Who has no key can only make minisiem calculate one hash and look for it. The limits
+come next, and a body that is too large is refused before it is read. Only then, minisiem looks at the events.
+
+### Keys
+
+The database has only the SHA-256 of a key, so nobody can use a stolen database to send events. For a password, SHA-256 is much
+too fast: an attacker can try billions of them in a second. But he only finds what people choose. A key has 256 random bits, and nobody
+can try so many. A slow hash such as Argon2 would even help the attacker: every wrong key would cost us a lot of time.
+
+`key revoke` works at once, also for a request that is on its way. The key is checked at the beginning, and a second time in
+the same transaction that stores the events.
+
+`minisiem.source` is the name of the key, for example `api:web01`. The sender cannot choose it. So if somebody steals this key and
+sends false events, you know which ones: `minisiem search --where minisiem.source=api:web01`.
+
+### Other computers
+
+With only a port, only this computer can send. For all others, `serve` wants a certificate, because without encryption,
+everybody on the way could read the key. It needs TLS 1.3.
+
+```console
+$ minisiem serve --listen 192.0.2.1:8514 --db siem.sqlite3
+minisiem: other computers can reach 192.0.2.1, and everybody on the way could read the keys and the events. Use --tls-cert and --tls-key
+```
+
+### What uvicorn does not do
+
+I read its code and tried it. Four things were missing or not what I wanted, and all four are in [`server.py`](src/minisiem/server.py):
+
+| uvicorn alone | Now |
+|---|---|
+| It waits for ever for a client that sends nothing, or one byte in a minute (*Slowloris*) | A request and its answer have 60 seconds together |
+| It believes the header `X-Forwarded-For` from this computer, so every program here could choose its own address | It is ignored |
+| If a refused client sends more and more, it reads all of it for ever | This also ends after 60 seconds |
+| One client can take all places | 100 connections, and not more than 20 from one address |
+
+I measured it on a small server with two processors:
+
+| | |
+|---|---|
+| 4 programs, 1,000 events in each request | 100,000 events in 10 seconds, 65 MB of memory |
+| 4 programs, only one event in each request | 1,200 requests in a second |
+
+In both cases, `--per-minute` was very high. With the normal limit, one key can send 2,000 events in a second.
+
 ## How an event looks
 
 One program writes `rhost`, another one `src_ip`, and the third one `client`. A rule would have to know all of them. So
@@ -290,8 +381,20 @@ I measured it with 1,000,000 generated events (351 MB of JSON), on a small serve
   of this project connects them.
 - `health` knows sources, and not computers. If ten servers send to one port and one of them is silent, nobody sees it. Give an
   important server its own port.
-- With TCP, there is no answer that an event is stored. What is still on the way when minisiem or the network stops is lost, and
-  nobody counts it. Files do not have this problem.
+- With `tcp` in `collect`, there is no answer that an event is stored. What is still on the way when minisiem or the network stops
+  is lost, and nobody counts it. Files and `serve` do not have this problem.
+- With `serve`, an event can be there twice. If the connection breaks before the answer comes, the program cannot know if its events are
+  stored, and must send them again. I killed `serve` six times with `kill -9` while it got 80,000 events: none was lost, and
+  100 were there twice.
+- One bad line stops its whole request. This cannot happen because of a text from an attacker, but because of a size: if he makes an
+  event with more than 1 MB, it is refused with 413. The program that sends it should cut long texts.
+- `health` does not know the programs that use `serve`. `key list` shows the last event of each, but nobody gives an alarm.
+- A key says which program sends, and not which computer. Who has the key of `web01` can still write `db01` into `host.name`. Compare it
+  with `minisiem.source`.
+- All programs on this computer have the same address, so one of them can take all 20 places. From the network, somebody with many
+  addresses can take all 100, also without a key.
+- The counters for `--per-minute` are only in the memory, so they begin again when `serve` starts. A new certificate also
+  needs a new start.
 - UDP senders can lie about their address, so `allow` is a weak protection there. Nothing is encrypted. An allowed
   computer can also take all 100 places for connections.
 - If somebody changes a log with an editor or `sed -i`, it is a new file, and all of its lines are stored again.
@@ -312,7 +415,7 @@ I measured it with 1,000,000 generated events (351 MB of JSON), on a small serve
 - `prune` trusts the clock of this computer. If the clock is ten years ahead, it deletes everything.
 - `prune` cannot delete copies: a backup, a snapshot, or old blocks of an SSD. The file does not get smaller either, but
   the space is used again.
-- Who can write to the file can also delete events. Nothing is signed. Only the owner can read the database.
+- Who can write to the file can also delete events, and create keys. Nothing is signed. Only the owner can read the database.
 - It is made for one computer. SQLite in this mode (WAL) does not work on a network drive.
 
 ## Tests
@@ -329,8 +432,12 @@ For the collectors, I used the real programs `logger`, `rsyslog`, `syslog-ng` an
 the file 12 times, and I killed minisiem 17 times with `kill -9`. After this, every line was there exactly once. The tests of this project do the same
 with a small copy of `logrotate`, because these programs are not on every computer.
 
-I also broke the new code in 746 small ways. The tests noticed 662, and then I added tests for the real gaps. Before, I did the same with
-the first part, in 766 small ways, to see if a test notices. 665 are noticed. In the first run, it was 640 of 773, and some of the
+For `serve`, the tests start the real server and attack it: with slow clients, with two lengths in one request, with keys that are
+revoked in the middle, and with a full or locked database. Without the four changes in `server.py`, eight of these tests fail. Outside of
+the tests, I also sent 1,500 requests with random damage over TLS, and killed the program with `kill -9` while it was storing.
+
+I also broke the code in small ways, to see if a test notices. For `serve`, they noticed 426 of 477. For the collectors, it was 662 of 746, and then I
+added tests for the real gaps. Before, I did the same with the first part, in 766 small ways. 665 are noticed. In the first run, it was 640 of 773, and some of the
 others were real gaps, for example a database that is only half created. What is left are mostly texts of messages, default values, and changes
 that make no difference. And 116,000 events with random damage or hostile text did not crash it, and no event was refused because of a text.
 I also compared all names, types and allowed words with the official list of ECS 9.5 (the package `@elastic/ecs`). The tests do not do this,
