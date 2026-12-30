@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from peek import __version__
 from peek.report import Report, as_json, as_text, examine, printable, to_json_line
 from peek.sample import SampleError, read_sample, read_stream
+from peek.strings import SHORTEST
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -22,7 +23,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="peek",
         description="Look at a suspicious file without running it: type, hashes, entropy, the "
-        "structure of a Windows or Linux program, and signs that it hides something.",
+        "structure of a Windows or Linux program, the addresses in it, and signs that it hides "
+        "something.",
         epilog="Exit codes: 0 every file was read, which does not mean that it is harmless, "
         "2 usage error, 3 a file or a part of it could not be read, or the result could not be "
         "written.",
@@ -45,14 +47,29 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="MB",
         help="a larger file is an error, and nothing is said about it (default: 100)",
     )
+    parser.add_argument(
+        "--strings",
+        type=parse_length,
+        metavar="N",
+        help=f"also show every text of N letters or more, in ASCII and UTF-16 (N: {SHORTEST} or "
+        "more)",
+    )
     return parser
 
 
 def parse_size(text: str) -> int:
+    return _parse_number(text, 1) * MEGABYTE
+
+
+def parse_length(text: str) -> int:
+    return _parse_number(text, SHORTEST)
+
+
+def _parse_number(text: str, smallest: int) -> int:
     # isascii: int() would also take digits of other alphabets.
-    if not (text.isascii() and text.isdigit() and int(text) > 0):
-        raise argparse.ArgumentTypeError("this must be a whole number, 1 or more")
-    return int(text) * MEGABYTE
+    if not (text.isascii() and text.isdigit() and int(text) >= smallest):
+        raise argparse.ArgumentTypeError(f"this must be a whole number, {smallest} or more")
+    return int(text)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -65,7 +82,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     code = EXIT_OK
     for path in args.files:
         try:
-            report = look_at(path, args.max_size)
+            report = look_at(path, args.max_size, args.strings)
             output = as_json(report) if args.format == "json" else as_text(report)
             if report.problems:
                 code = EXIT_INCOMPLETE
@@ -85,10 +102,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     return code
 
 
-def look_at(path: str, limit: int) -> Report:
+def look_at(path: str, limit: int, shortest: int | None) -> Report:
     if path == "-":
-        return examine("-", None, read_stream(sys.stdin.buffer, limit))
-    return examine(path, os.path.basename(path), read_sample(path, limit))
+        return examine("-", None, read_stream(sys.stdin.buffer, limit), shortest)
+    return examine(path, os.path.basename(path), read_sample(path, limit), shortest)
 
 
 def fail(message: str) -> int:

@@ -86,7 +86,7 @@ Teaches: executable formats, packing, indicators. Tests use harmless generated f
 - [x] File identification, hashes, size limits and entropy for any file.
 - [x] PE analysis: headers, sections, imports, compile time, imphash, overlay, signature present or not.
 - [x] ELF analysis: segments, symbols, linked libraries, and hardening flags (PIE, NX, RELRO, canary).
-- [ ] ASCII and UTF-16 strings with extraction and defanging of URLs, IPs, paths and registry keys.
+- [x] ASCII and UTF-16 strings with extraction and defanging of URLs, IPs, paths and registry keys.
 - [ ] YARA rules and capability hints from imports, mapped to ATT&CK, each with its evidence.
 - [ ] Explainable risk score, JSON and HTML reports, parsing in a resource-limited subprocess, README.
 

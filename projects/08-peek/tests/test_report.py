@@ -3,8 +3,9 @@ from dataclasses import replace
 
 import pytest
 from linux_samples import QUIT, changed, elf, kernel_module, linux_program, static_elf
-from samples import GIF, PDF, RETURN, dice, pe, signed, windows_program, zip_of
+from samples import GIF, PDF, RETURN, TEXTS, certificate, dice, pe, signed, windows_program, zip_of
 
+from peek import indicators, strings
 from peek.kinds import KINDS
 from peek.report import as_json, as_text, examine, printable
 
@@ -166,6 +167,8 @@ def test_json_report():
             "signature": None,
         },
         "elf": None,
+        "indicators": [],
+        "strings": None,
         "findings": [
             {
                 "rule": "hidden_extension",
@@ -302,6 +305,8 @@ def test_the_text_about_a_linux_program():
         ("exports", "1: helper"),
         ("symbols", "1,234"),
         ("hardening", "PIE yes, NX yes, RELRO full, canary not found"),
+        ("path", "0x200       ascii   /lib64/ld-linux-x86-64.so.2"),
+        ("path", "0x235       ascii   /opt/lib"),
     ]
 
 
@@ -388,8 +393,87 @@ def test_names_in_a_linux_program_cannot_change_the_report():
     data = elf(loader=bad, libraries=[bad], named_entries=[(29, bad)], imports=[bad], exports=[bad])
     text = as_text(examine("a", "a", data))
     assert text.replace("\n", "").isprintable()
-    assert text.count("\n") == len(rows("a", elf(imports=["a"], exports=["b"]))) + 2
+    # One row more for the library folder. The normal program has a row for the path of its loader.
+    normal = rows("a", elf(imports=["a"], exports=["b"]))
+    assert text.count("\n") == 1 + len(normal) + 1 - 1
     assert as_json(examine("a", "a", data))[:-1].isprintable()
+
+
+def test_the_text_about_indicators():
+    data = TEXTS + certificate("http://ocsp.example.com") + b"http://a.example/x"
+    # The order is always the same, and what is in every signed program comes last.
+    assert rows("a", data)[8:] == [
+        ("url", "0x28        utf-16  hxxp[://]updates[.]example[.]com/gate[.]php?id=%s"),
+        ("url", "0x14f       ascii   hxxp[://]a[.]example/x"),
+        ("ip", "0x7c        utf-16  192[.]0[.]2[.]7:4444"),
+        ("registry", r"0x9a        utf-16  Software\Microsoft\Windows\CurrentVersion\Run"),
+        ("path", r"0x0         ascii   C:\Users\dev\loader\Release\loader.pdb"),
+        ("path", r"0xf6        utf-16  %APPDATA%\service.exe"),
+        ("certificate", "url   0x134       ascii   hxxp[://]ocsp[.]example[.]com"),
+    ]
+
+
+def test_json_about_indicators():
+    # A program that blocks addresses needs the real ones.
+    report = json.loads(as_json(examine("a", "a", TEXTS)))
+    assert report["indicators"][1] == {
+        "kind": "url",
+        "value": "http://updates.example.com/gate.php?id=%s",
+        "offset": 40,
+        "encoding": "utf-16",
+    }
+
+
+def test_many_indicators_are_cut_only_in_the_text():
+    urls = " ".join(f"http://example.com/{number}" for number in range(12))
+    data = urls.encode() + b"".join(certificate(f"http://example.com/{n}") for n in range(4))
+    report = examine("a", "a", data)
+    text = as_text(report)
+    assert text.count("\n  url ") == 11
+    assert "\n  url               and 2 more, see --format json\n" in text
+    assert "\n  certificate url   and 1 more, see --format json\n" in text
+    assert len(json.loads(as_json(report))["indicators"]) == 16
+
+
+def test_too_many_indicators_are_a_problem(monkeypatch):
+    monkeypatch.setattr(indicators, "MOST", 1)
+    report = examine("a", "a", b"192.0.2.7 192.0.2.8")
+    assert as_text(report).splitlines()[-1].startswith("  problem           there are more than 1 ")
+
+
+def test_no_address_in_the_text_can_be_opened():
+    # Not only the indicators. The attacker also chose the names in the program.
+    url = "http://a.example/b"
+    data = elf(
+        libraries=[url], imports=[r"\\192.0.2.7\a", url], exports=[url], named_entries=[(29, url)]
+    )
+    text = as_text(examine("a", "a", data, shortest=4)) + as_text(examine("a", "a", url.encode()))
+    assert text.count("hxxp[://]a[.]example/b") >= 7
+    assert r"\\192[.]0[.]2[.]7\a" in text
+    assert "begins            68 74 74 70 3a 2f 2f 61 2e 65 78 61 6d 70 6c 65  hxxp[://]a" in text
+    assert "://" not in text.replace("[://]", "") and "a.example" not in text
+
+
+def test_all_strings_are_only_there_if_somebody_wants_them():
+    data = b"\0\0short\0\0" + "a longer text".encode("utf-16-le")
+    assert not any(label == "string" for label, _ in rows("a", data))
+    assert json.loads(as_json(examine("a", "a", data)))["strings"] is None
+    report = examine("a", "a", data, shortest=5)
+    text = "  string            0x2         ascii   short\n"
+    text += "  string            0x9         utf-16  a longer text\n"
+    assert text in as_text(report)
+    assert json.loads(as_json(report))["strings"] == [
+        {"offset": 2, "encoding": "ascii", "text": "short"},
+        {"offset": 9, "encoding": "utf-16", "text": "a longer text"},
+    ]
+    assert json.loads(as_json(examine("a", "a", data, shortest=50)))["strings"] == []
+
+
+def test_too_many_strings_are_a_problem(monkeypatch):
+    monkeypatch.setattr(strings, "MOST", 1)
+    assert examine("a", "a", b"text\0text", shortest=4).problems == [
+        "there are more than 1 strings, and the others are missing"
+    ]
 
 
 def test_json_is_only_ascii():

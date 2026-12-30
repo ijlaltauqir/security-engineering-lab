@@ -14,7 +14,7 @@ and small enough to read in one sitting.
 | 05 | [vaultlite](projects/05-vaultlite) | Encrypted password vault with Argon2id and AES-GCM. Finds weak and repeated passwords | Medium | Done |
 | 06 | [netsentry](projects/06-netsentry) | Detects scans, ARP spoofing, DNS tunnels, beacons and cleartext passwords in packet captures | Medium | Done |
 | 07 | [honeytrap](projects/07-honeytrap) | SSH and HTTP honeypot in a closed container, with an attack dashboard | Hard | Done |
-| 08 | [peek](projects/08-peek) | Static malware triage: finds disguised files, packed programs and false tables in Windows and Linux programs, without running them | Hard | In progress |
+| 08 | [peek](projects/08-peek) | Static malware triage: finds disguised files, packed programs, false tables and hidden addresses in Windows and Linux programs, without running them | Hard | In progress |
 | 09 | minisiem | Collects logs, runs Sigma rules and correlates alerts | Hard | Planned |
 | 10 | zerogate | Zero-trust reverse proxy in Go | Advanced | Planned |
 

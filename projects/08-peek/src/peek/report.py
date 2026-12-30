@@ -12,8 +12,10 @@ from peek.elf import LinuxProgram, read_elf
 from peek.elftricks import find_elf_tricks
 from peek.entropy import HIGH, SMALLEST_PART, measure
 from peek.identify import identify
+from peek.indicators import Indicator, defang, find_indicators
 from peek.kinds import KINDS, Kind
 from peek.pe import Program, read_program
+from peek.strings import Text, find_strings
 from peek.tricks import find_tricks, shorten
 
 # SHA-256 is the name of a file. MD5 and SHA-1 are broken: two different files can have the same
@@ -22,6 +24,8 @@ HASHES = ("md5", "sha1", "sha256")
 BEGINNING = 16  # as many bytes as one line of a hex editor
 MOST_ROWS = 20  # of sections or libraries in the text. The JSON has all of them
 LONGEST_ROW = 1000  # a hostile file can have a function with a name of 40 MB
+# The order in the text, and how many rows. Signed programs have many addresses in certificates.
+INDICATOR_ROWS = {"url": 10, "ip": 10, "registry": 10, "path": 10, "certificate_url": 3}
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +39,14 @@ class Report:
     parts: list[float]  # the entropy of up to 64 equal parts
     pe: Program | None
     elf: LinuxProgram | None
+    indicators: list[Indicator]
+    strings: list[Text] | None  # None if nobody asked for them
     findings: list[Finding]
     problems: list[str]  # what could not be read. Then the report is not complete
 
 
-def examine(file: str, name: str | None, data: bytes) -> Report:
+def examine(file: str, name: str | None, data: bytes, shortest: int | None = None) -> Report:
+    """Look at everything. With ``shortest``, the report also has all texts of this length."""
     kinds = identify(data)
     entropy, parts = measure(data)
     findings = find_disguises(name, kinds)
@@ -52,6 +59,12 @@ def examine(file: str, name: str | None, data: bytes) -> Report:
         problems += more_problems
     if linux_program:
         findings += find_elf_tricks(linux_program)
+    indicators, more_problems = find_indicators(data)
+    problems += more_problems
+    strings = None
+    if shortest is not None:
+        strings, more_problems = find_strings(data, shortest)
+        problems += more_problems
     return Report(
         file=file,
         size=len(data),
@@ -65,6 +78,8 @@ def examine(file: str, name: str | None, data: bytes) -> Report:
         parts=parts,
         pe=program,
         elf=linux_program,
+        indicators=indicators,
+        strings=strings,
         findings=findings,
         problems=problems,
     )
@@ -84,9 +99,16 @@ def as_text(report: Report) -> str:
         rows += _describe_program(report.pe)
     if report.elf:
         rows += _describe_linux_program(report.elf)
+    for kind, most in INDICATOR_ROWS.items():
+        same = [found for found in report.indicators if found.kind == kind]
+        rows += _cut([(kind.replace("_", " "), _place(it, it.value)) for it in same], most)
+    rows += [("string", _place(found, found.text)) for found in report.strings or []]
     rows += [(found.rule, f"{found.evidence} ({found.technique})") for found in report.findings]
     rows += [("problem", problem) for problem in report.problems]
-    lines = [report.file, *(f"  {label:<16}  {_shorten_row(value)}" for label, value in rows)]
+    # Somebody will copy this into a chat or a mail. So no address in it can be opened with a click.
+    # This is for all rows, because the name of a library can also be an address.
+    rows = [(label, defang(_shorten_row(value))) for label, value in rows]
+    lines = [report.file, *(f"  {label:<16}  {value}" for label, value in rows)]
     return "\n".join(printable(line) for line in lines) + "\n"
 
 
@@ -102,6 +124,9 @@ def as_json(report: Report) -> str:
             "parts": [round(part, 2) for part in report.parts],
             "pe": asdict(report.pe) if report.pe else None,
             "elf": asdict(report.elf) if report.elf else None,
+            # These are not defanged. A program that blocks addresses needs the real ones.
+            "indicators": [asdict(found) for found in report.indicators],
+            "strings": report.strings and [asdict(found) for found in report.strings],
             "findings": [asdict(found) for found in report.findings],
             "problems": report.problems,
         }
@@ -212,11 +237,15 @@ def _describe_time(program: Program) -> str:
     return f"{moment}, but the author can write any time here"
 
 
-def _cut(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    more = len(rows) - MOST_ROWS
+def _place(found: Indicator | Text, text: str) -> str:
+    return f"0x{found.offset:<9x} {found.encoding:<6}  {text}"
+
+
+def _cut(rows: list[tuple[str, str]], most: int = MOST_ROWS) -> list[tuple[str, str]]:
+    more = len(rows) - most
     if more <= 0:
         return rows
-    return [*rows[:MOST_ROWS], (rows[0][0], f"and {more:,} more, see --format json")]
+    return [*rows[:most], (rows[0][0], f"and {more:,} more, see --format json")]
 
 
 def _shorten_row(value: str) -> str:

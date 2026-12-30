@@ -153,6 +153,12 @@ def zip_of(*names, comment=b"", content=b"x"):
     return stream.getvalue()
 
 
+def certificate(url, *, tag=b"\x86", size=None, behind=b"0C\x06\x08"):
+    """The part of a certificate with a URL: a mark, the length, the URL, and then the next part."""
+    size = len(url) if size is None else size
+    return b"0\x25" + tag + bytes([size]) + url.encode() + behind
+
+
 def dice(count):
     """Random bytes, but the same ones in every run."""
     return random.Random(8).randbytes(count)  # noqa: S311  this is not for a secret
@@ -160,6 +166,18 @@ def dice(count):
 
 GIF = b"GIF89a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x01D\0;"  # one pixel
 PDF = b"%PDF-1.7\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
+
+# What a program for a remote attacker often has in it. Here, nothing uses these texts. The first
+# one is ASCII, and the others are UTF-16.
+TEXTS = b"C:\\Users\\dev\\loader\\Release\\loader.pdb\0\0" + "\0".join(
+    [
+        "http://updates.example.com/gate.php?id=%s",
+        "192.0.2.7:4444",
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        r"%APPDATA%\service.exe",
+        "4.0.0.0",
+    ]
+).encode("utf-16-le")
 
 DEMO = {
     # It looks like a packed program: an empty place for code, random bytes, and few imports. Then
@@ -180,6 +198,7 @@ DEMO = {
         ),
         fingerprint=bytes(32),
     ),
+    "service.exe": windows_program([(".text", "r-x", RETURN), (".rdata", "r--", TEXTS)]),
     "cat.gif": GIF + zip_of("META-INF/MANIFEST.MF", "Main.class"),
     "photo_\u202egnp.scr": pe(),
     # The list of sections shows one harmless function. Linux uses another list.

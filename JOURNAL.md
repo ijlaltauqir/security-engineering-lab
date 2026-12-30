@@ -3,6 +3,53 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-30: 08 peek, which addresses are in this file?
+
+**Built:** `peek` now finds URLs, IP addresses, paths and registry keys in any file, and shows the place of each one. In the text report,
+nobody can open an address with a click. With `--strings N`, it also shows every text with N letters or more. There are 1,414 tests now,
+before there were 1,182.
+
+**Main idea:** a program keeps its texts in the file, so you can read them without running it. An address shows where it connects to. The
+key `Software\Microsoft\Windows\CurrentVersion\Run` starts something after every login. A path like `C:\Users\dev\loader\Release\loader.pdb` is from the
+computer of the author. Such things are called *indicators*: you can search for them on other computers, or block them.
+
+**UTF-16:** Windows writes most texts with a zero after each letter, `h.t.t.p`. The program `strings` does not show these if you do not
+ask for them. In my 578 honest Windows programs, 27% of the registry keys are only there in UTF-16. So peek always looks for both.
+
+**Defanging:** `http://example.com` becomes `hxxp[://]example[.]com`. People copy a report into a chat or a mail, and there one click would
+open the page of the attacker. This is for all rows, because he can also name a library `http://...`. The JSON has the real address,
+because a program that blocks it needs that one.
+
+**Security point:** an attacker can write 6,000,000 harmless URLs in front of the real one. A list needs a limit, but a limit must not be
+silent. After 20,000 there is a `problem` and exit code 3. And each kind has its own limit, so many URLs do not hide an IP address.
+
+**Mistakes, found by trying it:** I compared all texts with the program `strings` in 924 programs. All 14.4 million are the same. But first:
+
+- `hkey_hkey_hkey_` again and again: 0.2 MB needed 11 seconds, and 0.4 MB needed 44. Two times more data, four times more time. This is called
+  *quadratic*, and 100 MB would need weeks. My pattern went to the end of the file from every `hkey_`. Now it stops after 30 letters.
+- In a certificate, the next part begins directly behind the URL. So `strings` shows `http://ocsp.digicert.com0C`, and this server does not exist.
+  All 2,969 URLs of this kind had such letters behind them. The certificate says how long the URL is, and now peek reads this.
+- 369 of 578 honest programs have numbers like an IP address. Nearly all are versions, such as `6.12.1.0`. After my rules, 24 are left.
+- I wanted to save the last letter of a text in the other order of the bytes. This rule added a false letter to many normal texts, for
+  example before a Turkish `ı`. I removed it. The gap is in the Limits now.
+
+I broke the new code in 956 small ways, and the tests noticed 888. Then I added tests for the four real gaps. 419,335 files with random
+damage did not crash it.
+
+**What does not work:** most real malware encrypts its texts, and then peek finds nothing. So no address does not mean that a file is
+harmless. It also does not unpack a `.docx` or a packed program. A server without `http://`, such as `evil.example`, is not found, because
+too many normal names look like this. And it is slower now: 100 MB need up to 13 seconds, and a hostile file 26.
+
+**Can you explain it?**
+1. Why does each kind have its own search over the file? What is lost if one pattern looks for paths and URLs together?
+2. peek does not show `4.0.0.0`, but it shows `4.0.0.0:443`. Why? Which address of an attacker can it miss because of this?
+3. Why is there no list of harmless servers such as `github.com`, to make the report shorter?
+
+**Try it yourself:** in `projects/08-peek`, run `rm -rf demo` and `python tests/samples.py demo`. Compare `strings demo/service.exe` with
+`strings -el demo/service.exe` and `peek demo/service.exe`. Then write a text file with `http://my.example/é.exe`, `8.8.8.8` and `8.8.8.0`, and ask peek. What
+is missing, and why? At last, remove the line `and last != 0` in `indicators.py`, and run `pytest`. 5 tests fail. Which mistake is worse for an
+analyst: an address that is false, or one that is missing?
+
 ## 2026-12-30: 08 peek, what is inside a Linux program?
 
 **Built:** `peek` now reads Linux programs (ELF files) too, still without running them. It shows the segments with their rights, the

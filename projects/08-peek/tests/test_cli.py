@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from samples import DEMO, pe
 
-from peek import __version__, cli
+from peek import __version__, cli, strings
 
 README = Path(__file__).parents[1] / "README.md"
 
@@ -129,6 +129,38 @@ def test_a_wrong_maximum_size(run, capsys, size):
     assert "this must be a whole number, 1 or more" in capsys.readouterr().err
 
 
+def test_all_strings(run):
+    code, out, _ = run("--strings", "20", "demo/service.exe")
+    assert code == cli.EXIT_OK
+    found = [
+        line.split("  ")[-1].strip() for line in out.splitlines() if line.startswith("  string ")
+    ]
+    assert found == [
+        r"C:\Users\dev\loader\Release\loader.pdb",
+        "hxxp[://]updates[.]example[.]com/gate[.]php?id=%s",
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        r"%APPDATA%\service.exe",
+    ]
+    _, out, _ = run("--strings=4", "--format=json", "-", stdin=b"\0text")
+    assert json.loads(out)["strings"] == [{"offset": 1, "encoding": "ascii", "text": "text"}]
+
+
+def test_more_strings_than_the_limit(run, monkeypatch):
+    # The report is there, but a script must not think that it is complete.
+    monkeypatch.setattr(strings, "MOST", 2)
+    code, out, err = run("--strings=4", "demo/service.exe", "demo/notes.txt")
+    assert (code, err) == (cli.EXIT_INCOMPLETE, "")
+    assert "there are more than 2 strings, and the others are missing" in out
+
+
+@pytest.mark.parametrize("length", ["3", "0", "-5", "4.5", "", "x", "٤"])
+def test_a_wrong_length_for_strings(run, capsys, length):
+    with pytest.raises(SystemExit) as stop:
+        run(f"--strings={length}", "demo/notes.txt")
+    assert stop.value.code == cli.EXIT_USAGE
+    assert "this must be a whole number, 4 or more" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("arguments", [[], ["--max", "5", "a"], ["--format=xml", "a"]])
 def test_usage_errors(run, arguments):
     with pytest.raises(SystemExit) as stop:
@@ -203,7 +235,7 @@ def test_the_file_does_not_change():
 def test_the_examples_in_the_readme(run):
     example = re.compile(r"^\$ peek (demo/\S+)\n(.*?)(?=^\$|^```)", re.M | re.S)
     examples = example.findall(README.read_text())
-    assert len(examples) == 5
+    assert len(examples) == 6
     for argument, shown in examples:
         (path,) = Path().glob(argument)  # the shell does this
         assert shown == run(str(path))[1]
