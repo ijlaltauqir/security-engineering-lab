@@ -97,7 +97,7 @@ Small SIEM. Python, FastAPI, SQLite.
 Teaches: detection engineering, normalisation, correlation, API security.
 
 - [x] Event schema (a subset of Elastic Common Schema), SQLite storage with full-text search, retention.
-- [ ] Collectors for syslog, JSON lines and files, with back-pressure and per-source health.
+- [x] Collectors for syslog, JSON lines and files, with back-pressure and per-source health.
 - [ ] Ingest API with hashed API keys, rate limits, size limits and strict validation.
 - [ ] Sigma rule loader and matcher for a documented subset. Unsupported rules give an error, never a silent skip.
 - [ ] Rules as code: every rule has a matching and a non-matching test event, enforced by CI.

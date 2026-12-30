@@ -39,6 +39,7 @@ EXAMPLES = {
     "destination.port": (65535, 65535),
     "destination.mac": ("0000.5e00.53af", "00-00-5E-00-53-AF"),
     "destination.domain": (".", "."),
+    "log.syslog.priority": (191, 191),
     "process.pid": (0, 0),
     "file.hash.sha256": (SHA.upper(), SHA),
     "dns.question.name": ("eViL.eXaMpLe.", "evil.example"),

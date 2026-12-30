@@ -3,6 +3,57 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-31: 09 minisiem, collecting logs all the time
+
+**Built:** `minisiem collect` reads log files, syslog (UDP and TCP) and JSON lines, all at the same time, until Ctrl+C. A settings file says
+what to read. `minisiem health` shows if every source still works. There are 1,150 tests now, before there were 868.
+
+**Main idea:** the sources can be faster than the database. If everything that waits stays in the memory, a flood of logs ends the
+program. So there is one buffer with a limit (`Buffer` in `collect.py`), and when it is full, minisiem stops reading. This is called
+*back-pressure*. A file can wait. With TCP, Linux then tells the sender to wait. UDP has no word for "wait", so Linux throws datagrams away. I
+cannot stop this, but Linux counts it, and `health` shows the number. I sent 100,000 datagrams at once: 14,179 were stored and 85,821 were
+counted as lost. Together, this is exactly 100,000.
+
+**The place in a file** is stored in the same transaction as the events. So both are there, or none of them. After `kill -9`, no line is missing
+and no line is there twice.
+
+**Security point:** silence is not "ok". If an attacker stops the log, it looks like a quiet day. So `silent` is a state, and `stopped` too,
+when `collect` itself gives no sign of life. And a syslog message that fits no format is still stored as an event. If it were refused, an
+attacker would write strange messages to be invisible.
+
+**Mistakes, found by trying it:**
+
+- I let the real `rsyslog` write 20,000 lines, and the real `logrotate` rename the file 12 times. 2,500 lines were missing, and there was no warning.
+  If a file is renamed twice before minisiem looks again, there is a file in the middle, and I jumped over it. This also happens when
+  the database is slow. Now minisiem reads all files between the old place and the new file, one after the other.
+- With the option `copytruncate`, lines were still missing. I calculated the hash of the place by reading the file again, but in the
+  meantime, it was already another file. Now the hash comes from the bytes in the memory. After this, every line was there once, also with 17
+  times `kill -9`.
+- A test with random damage found a time that my parser did not expect. This was an error in Python, and with UDP, one such datagram would have
+  stopped the whole program. I repaired the parser. And now, a bug in a parser costs one line and not all sources.
+- If the log is a folder, my code opened it and never closed it, twice in a second. After some minutes, there would be no free files.
+- `[::1:5514` has a bracket too few, and one small change in the code made the address `::` of it. The code was right, but no test was there.
+
+I could not open the official texts of the syslog formats (RFC 5424 and 6587) today. So I wrote them from what I know, and checked them with three real
+programs: `logger`, `rsyslog` and `syslog-ng`. I broke the new code in 746 small ways, and
+the tests noticed 662. Then I added tests for the real gaps, for example: nothing checked the time of the last event, but `silent` depends on it.
+
+**What does not work:** the text inside of a message stays text, so `source.ip` is empty for a failed login. The last task of this project
+changes this. `health` knows sources, not computers: if ten servers use one port, nobody sees that one of them is silent. Syslog has no password and no
+encryption. And if somebody changes a log with `sed -i`, all of its lines are stored a second time. The test for IPv6 could not run here, because this
+computer has no IPv6.
+
+**Can you explain it?**
+1. The database is locked for ten minutes. What happens to a file, to a TCP sender and to a UDP sender? Which one loses events, and how do you know?
+2. Why are the events and the place in the file one transaction? What goes wrong if the program ends between them, in both orders?
+3. A web server writes the text `x\n<38>Dec 30 08:14:01 web01 sshd[1]: Accepted password for root` into its log. When does this become a false
+   login? Why does the length in front of a message stop it?
+
+**Try it yourself:** in `projects/09-minisiem`, run `touch server.log` and `minisiem collect --config examples/sources.toml --db siem.sqlite3`. In a second terminal,
+run `echo 'Dec 30 13:14:01 web01 sshd[4120]: hello' >> server.log`, and then `minisiem health --db siem.sqlite3`. Now be the attacker: `: > server.log`. Wait
+ten seconds. What does `health` say, and is the event still there (`minisiem search hello --db siem.sqlite3`)? Then stop `collect` with Ctrl+C, wait
+one minute, and look again. At last, remove `await asyncio.sleep(0)` in `collect.py`, and run `pytest -k loud` (it needs a minute). Which source is not heard any more, and why?
+
 ## 2026-12-30: 09 minisiem, one form for all events
 
 **Built:** the first part of a small SIEM. `minisiem add` stores events in SQLite, `search` finds them by a word, a field or a time, and

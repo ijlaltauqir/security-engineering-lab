@@ -1,0 +1,23 @@
+# Settings for "minisiem collect". Each source has a name, one of file, udp or tcp, and a format.
+
+[server-log]
+file = "server.log"
+format = "syslog"        # one line of text for each event
+zone = "Asia/Karachi"    # for times without a zone, such as "Dec 30 13:14:01"
+
+[network]
+udp = 5514               # only a number: only programs on this computer can send
+format = "syslog"
+silent_minutes = 60      # "minisiem health" complains after one hour without an event
+
+[programs]
+tcp = 5515
+format = "json"          # events with the names of the Elastic Common Schema
+
+# For other computers, write the address and who may send. Syslog has no password, so use this only
+# in a network that you trust.
+#
+# [office]
+# tcp = "192.0.2.1:5514"
+# format = "syslog"
+# allow = ["192.0.2.10", "192.0.2.64/26"]

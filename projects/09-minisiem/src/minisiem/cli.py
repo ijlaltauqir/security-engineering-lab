@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import fcntl
 import json
 import os
+import signal
+import socket
 import sqlite3
 import sys
 from collections.abc import Callable, Sequence
@@ -13,25 +17,31 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from minisiem import __version__
+from minisiem.collect import Collector, open_socket
+from minisiem.health import judge, load_health
 from minisiem.reader import Summary, read_events
 from minisiem.schema import SchemaError, time
 from minisiem.search import Query, search
+from minisiem.sources import SettingsError, Source, load_sources
 from minisiem.storage import WrongFile, add, open_database, prune
 
 EXIT_OK = 0
-EXIT_BAD_LINES = 1
+EXIT_NOT_OK = 1
 EXIT_USAGE = 2
 EXIT_FAILED = 3
 
 MEGABYTE = 1_000_000
+
+HEALTH_TABLE = "{:<20} {:<8} {:>12} {:>9} {:>9}  {:<20}  {}"
+HEALTH_TITLES = ("SOURCE", "STATE", "STORED", "REFUSED", "LOST", "LAST EVENT (UTC)", "WHY")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="minisiem",
         description="Keep the events of many programs in one place, and search them.",
-        epilog="Exit codes: 0 everything is fine, 1 stored, but some lines are no events, 2 usage "
-        "error, 3 it did not work.",
+        epilog="Exit codes: 0 everything is fine, 1 some lines are no events, or a source is not "
+        "healthy, 2 usage error, 3 it did not work.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -45,12 +55,31 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     to_add.add_argument("files", type=Path, nargs="+", metavar="FILE", help="a file with events")
-    to_add.add_argument(
-        "--max-mb",
-        type=whole_number(1, 1_000_000),
-        default=10_000,
-        metavar="N",
-        help="refuse new events when the database has this size (default: %(default)s)",
+
+    to_collect = commands.add_parser(
+        "collect",
+        help="read logs all the time",
+        description="Read log files, syslog and JSON lines from the network, and store them until "
+        "Ctrl+C. The settings are a TOML file. The README shows one.",
+        allow_abbrev=False,
+    )
+    to_collect.add_argument(
+        "--config", type=Path, required=True, metavar="FILE", help="the settings of the sources"
+    )
+    for command in (to_add, to_collect):
+        command.add_argument(
+            "--max-mb",
+            type=whole_number(1, 1_000_000),
+            default=10_000,
+            metavar="N",
+            help="refuse new events when the database has this size (default: %(default)s)",
+        )
+
+    to_health = commands.add_parser(
+        "health",
+        help="show if every source works",
+        description="Show the sources of 'collect'. The exit code is 1 if one of them is not ok.",
+        allow_abbrev=False,
     )
 
     to_search = commands.add_parser(
@@ -95,7 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     to_prune.add_argument(
         "--days", type=whole_number(1, 36_500), required=True, metavar="N", help="keep this many"
     )
-    for command in (to_add, to_search, to_prune):
+    for command in (to_add, to_collect, to_health, to_search, to_prune):
         command.add_argument(
             "--db", type=Path, required=True, metavar="FILE", help="the SQLite database"
         )
@@ -129,9 +158,13 @@ def moment(argument: str) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "collect":
+            return collect(args.config, args.db, args.max_mb * MEGABYTE)
         with closing(open_database(args.db, create=args.command == "add")) as db:
             if args.command == "add":
                 return add_files(db, args.files, args.max_mb * MEGABYTE)
+            if args.command == "health":
+                return show_health(db)
             if args.command == "search":
                 query = Query(args.words, args.where, args.since, args.until, args.limit)
                 return print_events(db, query)
@@ -158,7 +191,83 @@ def add_files(db: sqlite3.Connection, files: Sequence[Path], max_bytes: int) -> 
             say(f"{str(path)!a}: line {number}: {reason}")
         if summary.bad:
             say(f"{str(path)!a}: lines that are NOT stored: {summary.bad:,}")
-            code = EXIT_BAD_LINES
+            code = EXIT_NOT_OK
+    return code
+
+
+def collect(config: Path, database: Path, max_bytes: int) -> int:
+    try:
+        sources = load_sources(config)
+    except SettingsError as error:
+        say(str(error))
+        return EXIT_USAGE
+    inputs: list[tuple[Source, socket.socket | None]] = []
+    # Two collectors would store every line of a file twice. Not a lock on the database itself,
+    # because SQLite has its own locks there. Linux removes the lock when the program ends.
+    lock = os.open(f"{database}-collector", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"another collector already writes to {str(database)!a}")
+            return EXIT_FAILED
+        for source in sources:
+            try:
+                inputs.append((source, None if source.kind == "file" else open_socket(source)))
+            except OSError as error:
+                say(f"[{source.name}] cannot listen on {source.describe()}: {error.strerror}")
+                return EXIT_FAILED
+        with closing(open_database(database, create=True)) as db:
+            asyncio.run(collect_until_signal(Collector(inputs, db, max_bytes, now, say), inputs))
+    finally:
+        for _, sock in inputs:
+            if sock is not None:
+                sock.close()
+        os.close(lock)
+    say("stopped")
+    return EXIT_OK
+
+
+async def collect_until_signal(
+    collector: Collector, inputs: Sequence[tuple[Source, socket.socket | None]]
+) -> None:
+    stop = asyncio.Event()
+    # Ctrl+C is SIGINT. kill, systemd and docker use SIGTERM.
+    for number in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(number, stop.set)
+    # Only now, because somebody who reads this may stop the program right away.
+    for source, sock in inputs:
+        # Port 0 is "any free port", so ask which one it is.
+        port = f" (port {sock.getsockname()[1]})" if sock is not None and not source.port else ""
+        say(f"[{source.name}] reading {source.format} from {source.describe()!a}{port}")
+    await collector.run(stop)
+
+
+def show_health(db: sqlite3.Connection) -> int:
+    found = load_health(db)
+    if not found:
+        say("no source has ever been collected into this database")
+        return EXIT_NOT_OK
+    code = EXIT_OK
+    lines = [HEALTH_TABLE.format(*HEALTH_TITLES)]
+    for name, health in found.items():
+        verdict = judge(health, now())
+        if verdict.state != "ok":
+            code = EXIT_NOT_OK
+        # Linux counts lost datagrams. For a file and for TCP, there is no such number.
+        lost = f"{health.lost:,}" if health.reads.startswith("udp") else "-"
+        lines.append(
+            HEALTH_TABLE.format(
+                name,
+                verdict.state,
+                f"{health.stored:,}",
+                f"{health.refused:,}",
+                lost,
+                health.last_event[:19].replace("T", " ") or "never",
+                verdict.why,
+            ).rstrip()
+        )
+    print("\n".join(lines))
     return code
 
 

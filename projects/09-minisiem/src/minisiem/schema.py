@@ -163,6 +163,9 @@ FIELDS = {
     "observer.name": Field(domain),
     "log.level": Field(text),
     "log.file.path": Field(text),
+    "log.syslog.priority": Field(number(0, 191)),
+    "log.syslog.procid": Field(text),
+    "log.syslog.msgid": Field(text),
     # Who does it, and to whom?
     "user.name": Field(text),
     "user.domain": Field(text),
@@ -211,6 +214,9 @@ OURS = {
     "event.ingested": Field(time),
     "minisiem.claimed_time": Field(time),  # @timestamp, if it was in the future
     "minisiem.cut": Field(text, many=True),  # the names of the fields that were too long
+    # From where did we get it? host.name is only what the sender says about himself.
+    "minisiem.source": Field(text),  # the name in the settings of "collect"
+    "minisiem.sender": Field(address),
 }
 
 

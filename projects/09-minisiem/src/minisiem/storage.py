@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -86,7 +87,10 @@ def open_database(path: Path, create: bool = False) -> sqlite3.Connection:
     # where nothing was found.
     uri = f"{path.absolute().as_uri()}?mode=rw"
     # None: a transaction begins only where we write BEGIN.
-    db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=WAIT_SECONDS)
+    # check_same_thread: "collect" writes in other threads, but never in two at the same time.
+    db = sqlite3.connect(
+        uri, uri=True, isolation_level=None, timeout=WAIT_SECONDS, check_same_thread=False
+    )
     try:
         if create:
             with db:
@@ -109,21 +113,32 @@ def open_database(path: Path, create: bool = False) -> sqlite3.Connection:
     return db
 
 
-def add(db: sqlite3.Connection, events: Iterable[Event], max_bytes: int) -> int:
-    """Store all of these events or, after any error, none of them. Return how many."""
+@contextmanager
+def writing(db: sqlite3.Connection, max_bytes: int) -> Iterator[None]:
+    """One transaction: everything in the block is stored or, after any error, nothing."""
     # A full database refuses new events and keeps the old ones. If it made room, an attacker
     # could wash away his traces with a flood of harmless events.
     pages = max_bytes // db.execute("PRAGMA page_size").fetchone()[0]
     db.execute(f"PRAGMA max_page_count = {pages}")
-    count = 0
-    # "with db" is one transaction: commit at the end, or rollback after an error.
+    # "with db" is commit at the end, or rollback after an error.
     with db:
         db.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def insert(db: sqlite3.Connection, event: Event) -> None:
+    # json.dumps escapes everything that is not ASCII. So the text is also harmless when
+    # somebody prints it.
+    line = json.dumps(event, separators=(",", ":"))
+    db.execute("INSERT INTO events (fields) VALUES (?)", (line,))
+
+
+def add(db: sqlite3.Connection, events: Iterable[Event], max_bytes: int) -> int:
+    """Store all of these events or, after any error, none of them. Return how many."""
+    count = 0
+    with writing(db, max_bytes):
         for event in events:
-            # json.dumps escapes everything that is not ASCII. So the text is also harmless when
-            # somebody prints it.
-            line = json.dumps(event, separators=(",", ":"))
-            db.execute("INSERT INTO events (fields) VALUES (?)", (line,))
+            insert(db, event)
             count += 1
     return count
 

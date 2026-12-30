@@ -18,10 +18,13 @@ build/
 *.sqlite3-journal
 *.sqlite3-wal
 *.sqlite3-shm
+*.sqlite3-collector
 # real network traffic is personal data
 *.pcap
 *.pcapng
 # the log of a honeypot has addresses and passwords of real people
 events*.jsonl
+# the log from the example settings of minisiem
+projects/09-minisiem/server.log
 # the demo files of peek look like malware, and an antivirus could complain
 projects/08-peek/demo/

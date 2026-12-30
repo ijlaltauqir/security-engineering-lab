@@ -1,7 +1,10 @@
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,6 +13,8 @@ from samples import demo
 
 from minisiem import cli
 from minisiem.cli import main
+from minisiem.health import Health
+from minisiem.sources import load_sources
 from minisiem.storage import Pruned
 
 
@@ -102,6 +107,9 @@ def test_the_output_is_harmless_for_a_terminal(full, capsys):
         (["prune", "--day", "1"], "--day"),
         (["add"], "FILE"),
         (["add", "x", "--max-mb", "0"], "whole number"),
+        (["collect"], "--config"),
+        (["collect", "--config", "missing.toml"], "No such file"),
+        (["health", "x"], "x"),
         ([], "command"),
     ],
 )
@@ -115,7 +123,7 @@ def test_wrong_usage(full, capsys, arguments, why):
     assert why in err
 
 
-@pytest.mark.parametrize("command", [["search"], ["prune", "--days", "1"]])
+@pytest.mark.parametrize("command", [["search"], ["prune", "--days", "1"], ["health"]])
 def test_only_add_creates_a_database(db, capsys, command):
     assert main([*command, "--db", db]) == 3
     assert "cannot use the database" in capsys.readouterr().err
@@ -183,6 +191,112 @@ def test_prune_says_if_a_copy_is_left(full, capsys, monkeypatch):
     monkeypatch.setattr(cli, "prune", lambda db, before: Pruned(5, gone=False))
     assert main(["prune", "--days", "30", "--db", full]) == 3
     assert "still in the -wal file" in capsys.readouterr().err
+
+
+def test_health(full, capsys, monkeypatch):
+    # Not "everything is fine", because nobody collects anything.
+    assert main(["health", "--db", full]) == 1
+    assert "no source has ever been collected" in capsys.readouterr().err
+
+    at = "2026-12-30T12:00:00.000000Z"
+    good = Health("udp 127.0.0.1:1", at, at, 10, stored=1234, last_event=at)
+    monkeypatch.setattr(cli, "load_health", lambda db: {"good": good})
+    monkeypatch.setattr(cli, "now", lambda: datetime(2026, 12, 30, 12, tzinfo=UTC))
+    assert main(["health", "--db", full]) == 0
+    out, err = capsys.readouterr()
+    assert out.splitlines()[1].split() == [
+        "good",
+        "ok",
+        "1,234",
+        "0",
+        "0",
+        "2026-12-30",
+        "12:00:00",
+    ]
+    assert err == ""
+
+    bad = Health("file x", at, at, 10, problem="cannot read")
+    monkeypatch.setattr(cli, "load_health", lambda db: {"bad": bad, "good": good})
+    assert main(["health", "--db", full]) == 1
+    line = capsys.readouterr().out.splitlines()[1]
+    assert line.split() == ["bad", "failing", "0", "0", "-", "never", "cannot", "read"]
+
+
+def test_the_example_settings():
+    path = Path(__file__).parent.parent / "examples" / "sources.toml"
+    assert [source.name for source in load_sources(path)] == ["server-log", "network", "programs"]
+
+
+@pytest.fixture
+def collecting(tmp_path, db):
+    """The real program, with one file and one free port."""
+    (tmp_path / "app.log").write_text("2026-12-30T08:14:01Z web01 app: hello\n")
+    settings = tmp_path / "sources.toml"
+    settings.write_text(
+        f'[log]\nfile = "{tmp_path / "app.log"}"\nformat = "syslog"\n'
+        '[net]\ntcp = 0\nformat = "json"\n'
+    )
+    command = [sys.executable, "-m", "minisiem", "collect", "--config", str(settings), "--db", db]
+    program = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)  # noqa: S603
+    lines = [program.stderr.readline() for _ in range(2)]
+    yield program, lines, settings
+    if program.poll() is None:
+        program.kill()
+    program.communicate()
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_collect(collecting, db, capsys, number):
+    program, lines, settings = collecting
+    assert lines[0].startswith("minisiem: [log] reading syslog from 'file ")
+    assert lines[1].startswith("minisiem: [net] reading json from 'tcp 127.0.0.1:0' (port ")
+    port = int(lines[1].split()[-1].rstrip(")"))
+    with socket.create_connection(("127.0.0.1", port)) as client:
+        client.sendall(b'{"@timestamp": "2026-12-30T08:00:00Z", "message": "hello"}\n')
+
+    # A second one would store every line of the file again.
+    assert main(["collect", "--config", str(settings), "--db", db]) == 3
+    assert "another collector already writes" in capsys.readouterr().err
+
+    end = time.monotonic() + 10
+    found = []
+    while len(found) < 2 and time.monotonic() < end:
+        main(["search", "hello", "--db", db])
+        found = capsys.readouterr().out.splitlines()
+    assert {json.loads(each)["minisiem.source"] for each in found} == {"log", "net"}
+    assert main(["health", "--db", db]) == 0
+
+    program.send_signal(number)
+    assert program.communicate(timeout=10)[1] == "minisiem: stopped\n"
+    assert program.returncode == 0
+    files = sorted(each.name for each in Path(db).parent.glob("siem*"))
+    assert files == ["siem.sqlite3", "siem.sqlite3-collector"]
+    assert {each.stat().st_mode & 0o777 for each in Path(db).parent.glob("siem*")} == {0o600}
+
+
+def test_collect_with_a_port_that_is_in_use(tmp_path, db, capsys):
+    settings = tmp_path / "sources.toml"
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        settings.write_text(f'[a]\ntcp = {port}\nformat = "json"\n')
+        assert main(["collect", "--config", str(settings), "--db", db]) == 3
+    err = capsys.readouterr().err
+    assert err.startswith(
+        f"minisiem: [a] cannot listen on tcp 127.0.0.1:{port}: Address already in"
+    )
+    assert not os.path.exists(db)
+
+
+def test_collect_into_the_file_of_somebody_else(tmp_path, log, capsys):
+    settings = tmp_path / "sources.toml"
+    settings.write_text('[a]\ntcp = 0\nformat = "json"\n')
+    before = Path(log).read_text()
+    assert main(["collect", "--config", str(settings), "--db", log]) == 3
+    assert "not a database" in capsys.readouterr().err
+    assert Path(log).read_text() == before
+    # A folder that is not there.
+    assert main(["collect", "--config", str(settings), "--db", str(tmp_path / "no" / "x")]) == 3
+    assert "cannot use the database" in capsys.readouterr().err
 
 
 def run(*arguments, **options):
