@@ -1,0 +1,207 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const route = `{"host": "wiki.example.com", "upstream": "http://127.0.0.1:9001"}`
+
+func TestTheExampleWorks(t *testing.T) {
+	cfg, err := Load("../../examples/zerogate.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Routes) != 2 || cfg.Routes[0].Upstream.Host != "127.0.0.1:9001" {
+		t.Errorf("routes: %v", cfg.Routes)
+	}
+	// The README says that these are the defaults.
+	if cfg.Limits != defaults().Limits || cfg.Timeouts != defaults().Timeouts {
+		t.Errorf("not the defaults: %+v, %+v", cfg.Limits, cfg.Timeouts)
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	cfg, err := Parse(strings.NewReader(`{"routes": [` + route + `], "timeouts": {"answer": "1500ms"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Listen != "127.0.0.1:8600" {
+		t.Errorf("listen: %s", cfg.Listen)
+	}
+	if cfg.Limits != (Limits{HeaderBytes: 16384, HeaderCount: 100, BodyBytes: 10485760}) {
+		t.Errorf("limits: %+v", cfg.Limits)
+	}
+	// One timeout in the file does not switch off the others.
+	want := Timeouts{
+		Header:  Duration{5 * time.Second},
+		Connect: Duration{5 * time.Second},
+		Answer:  Duration{1500 * time.Millisecond},
+		Total:   Duration{time.Minute},
+		Idle:    Duration{time.Minute},
+	}
+	if cfg.Timeouts != want {
+		t.Errorf("timeouts: %+v", cfg.Timeouts)
+	}
+}
+
+func TestGoodSettings(t *testing.T) {
+	shortest := `{"routes": [` + route + `]}`
+	label := strings.Repeat("a", 63) + "."
+	longest := strings.Repeat(label, 3) + strings.Repeat("a", 61) // 253 letters, the limit of the DNS
+	for _, text := range []string{
+		shortest + strings.Repeat(" ", 1<<20-len(shortest)),
+		`{"routes": [{"host": "` + longest + `", "upstream": "http://127.0.0.1"}]}`,
+		`{"listen": "[::1]:8600", "routes": [` + route + `]}`,
+		`{"listen": "127.0.0.2:0", "routes": [` + route + `]}`,
+		`{"routes": [{"host": "localhost", "upstream": "https://wiki.internal.example/"}]}`,
+		`{"routes": [{"host": "a.b-c.example", "upstream": "http://[::1]:9001"}]}`,
+		`{"routes": [` + route + `], "remove_headers": ["x-company-user", "x-company-"]}`,
+		`{"routes": [` + route + `], "timeouts": {"answer": "60s", "connect": "60s"}}`,
+		`{"routes": [` + route + `], "timeouts": {"total": "1h"}}`,
+		`{"routes": [` + route + `], "limits": {"header_bytes": 1024, "header_count": 10, "body_bytes": 1}}`,
+		`{"routes": [` + route + `], "limits": {"header_bytes": 1048576, "header_count": 1000}}`,
+	} {
+		if _, err := Parse(strings.NewReader(text)); err != nil {
+			t.Errorf("%.300s: %v", text, err)
+		}
+	}
+}
+
+func TestEveryMistakeIsAnError(t *testing.T) {
+	withRoute := func(host, upstream string) string {
+		return `{"routes": [{"host": "` + host + `", "upstream": "` + upstream + `"}]}`
+	}
+	with := func(more string) string {
+		return `{"routes": [` + route + `], ` + more + `}`
+	}
+	const upstream = "http://127.0.0.1:9001"
+
+	for _, test := range []struct{ text, want string }{
+		// The form of the file.
+		{``, "EOF"},
+		{`{"routes": [` + route + `]`, "EOF"},
+		{`{"routes": [` + route + `]} {}`, "after top-level value"},
+		{with(`"lisen": "127.0.0.1:1"`), `unknown object member name "lisen"`},
+		{with(`"Listen": "127.0.0.1:1"`), `unknown object member name "Listen"`},
+		{with(`"limits": {"body": 5}`), `unknown object member name "body"`},
+		{with(`"listen": "127.0.0.1:1", "listen": "127.0.0.1:2"`), `duplicate object member name "listen"`},
+		{with(`"limits": {"body_bytes": "5"}`), "/limits/body_bytes"},
+		{strings.Repeat(" ", 1<<20) + `{}`, "larger than 1048576 bytes"},
+
+		// Nobody is checked yet, so only this computer may come in.
+		{with(`"listen": "0.0.0.0:8600"`), "no login yet"},
+		{with(`"listen": "[::]:8600"`), "no login yet"},
+		{with(`"listen": "192.0.2.1:8600"`), "no login yet"},
+		{with(`"listen": ":8600"`), "an address and a port"},
+		{with(`"listen": "localhost:8600"`), "an address and a port"},
+		{with(`"listen": "127.0.0.1"`), "an address and a port"},
+		{with(`"listen": null`), "an address and a port"},
+
+		// Routes.
+		{`{}`, "at least one"},
+		{`{"routes": []}`, "at least one"},
+		{`{"routes": [` + route + `, ` + route + `]}`, `routes[1]: host: "wiki.example.com" is there twice`},
+		{withRoute("", upstream), "routes[0]: host"},
+		{withRoute("Wiki.example.com", upstream), "small letters"},
+		{withRoute("wiki.example.com:80", upstream), "without a port"},
+		{withRoute("wiki.example.com.", upstream), "small letters"},
+		{withRoute("*.example.com", upstream), "small letters"},
+		{withRoute("a..b", upstream), "small letters"},
+		{withRoute("-a.example", upstream), "small letters"},
+		{withRoute(strings.Repeat("a", 254), upstream), "small letters"},
+		{`{"routes": [{"host": "wiki.example.com"}]}`, "upstream: it is missing"},
+		{`{"routes": [{"host": "wiki.example.com", "upstream": null}]}`, "upstream: it is missing"},
+		{withRoute("a", ""), "http:// or https://"},
+		{withRoute("a", "127.0.0.1:9001"), "first path segment"},
+		{withRoute("a", "ftp://127.0.0.1"), "http:// or https://"},
+		{withRoute("a", "file:///etc/passwd"), "http:// or https://"},
+		{withRoute("a", "http://"), "no host"},
+		{withRoute("a", "http:wiki"), "no host"},
+		{withRoute("a", "http://:9001"), "no host"},
+		{withRoute("a", "http://a:0"), "not a port"},
+		{withRoute("a", "http://a:65536"), "not a port"},
+		{withRoute("a", "http://a:x"), "invalid port"},
+		{withRoute("a", "http://a/app"), "no path"},
+		{withRoute("a", "http://a/?x=1"), "no path"},
+		{withRoute("a", "http://a?"), "no path"},
+		{withRoute("a", "http://a/#x"), "no path"},
+
+		// More headers.
+		{with(`"remove_headers": ["X-User"]`), `remove_headers[0]: "X-User"`},
+		{with(`"remove_headers": ["x-a", "x_b"]`), `remove_headers[1]: "x_b"`},
+		{with(`"remove_headers": ["-"]`), "remove_headers[0]"},
+		{with(`"remove_headers": [""]`), "remove_headers[0]"},
+
+		// Zero means "no limit" in net/http, so it must not come through.
+		{with(`"limits": {"header_bytes": 0}`), "limits: header_bytes: 0"},
+		{with(`"limits": {"header_bytes": 1023}`), "limits: header_bytes: 1023"},
+		{with(`"limits": {"header_bytes": 1048577}`), "limits: header_bytes"},
+		{with(`"limits": {"header_count": 9}`), "limits: header_count: 9"},
+		{with(`"limits": {"header_count": 1001}`), "limits: header_count: 1001"},
+		{with(`"limits": {"body_bytes": 0}`), "limits: body_bytes: 0"},
+		{with(`"limits": null`), "limits: header_bytes: 0"},
+		{with(`"timeouts": null`), "timeouts: header: 0s"},
+		{with(`"timeouts": {"header": "0s"}`), "timeouts: header: 0s"},
+		{with(`"timeouts": {"connect": "0s"}`), "timeouts: connect: 0s"},
+		{with(`"timeouts": {"answer": "-1s"}`), "timeouts: answer: -1s"},
+		{with(`"timeouts": {"total": "0s"}`), "timeouts: total: 0s"},
+		{with(`"timeouts": {"idle": "0s"}`), "timeouts: idle: 0s"},
+		{with(`"timeouts": {"idle": null}`), "timeouts: idle: 0s"},
+		{with(`"timeouts": {"idle": "1h1s"}`), "timeouts: idle: 1h0m1s"},
+		{with(`"timeouts": {"idle": "5"}`), "missing unit"},
+		{with(`"timeouts": {"idle": 5}`), "/timeouts/idle"},
+		{with(`"timeouts": {"answer": "61s"}`), "parts of total"},
+		{with(`"timeouts": {"connect": "61s"}`), "parts of total"},
+	} {
+		_, err := Parse(strings.NewReader(test.text))
+		short := test.text[max(0, len(test.text)-200):]
+		if err == nil {
+			t.Errorf("%s: there is no error", short)
+		} else if !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s:\n got %v\nwant %s", short, err, test.want)
+		}
+	}
+}
+
+func TestAPasswordIsNotInTheMessage(t *testing.T) {
+	const password = "hunter2"
+	for _, address := range []string{"127.0.0.1:9001", "a:x"} {
+		// Put together here, because secretsniff would find a whole URL with a password.
+		upstream := "http://me:" + password + "@" + address
+		_, err := Parse(strings.NewReader(`{"routes": [{"host": "a", "upstream": "` + upstream + `"}]}`))
+		if err == nil || strings.Contains(err.Error(), password) {
+			t.Errorf("%s: %v", address, err)
+		}
+	}
+}
+
+func TestLoadSaysWhichFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		path: "at least one", path + ".missing": "no such file", t.TempDir(): "is a directory",
+	} {
+		_, err := Load(name)
+		if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestValidPort(t *testing.T) {
+	for port, want := range map[string]bool{
+		"1": true, "80": true, "65535": true,
+		"": false, "0": false, "65536": false, "+80": false, "-1": false, " 80": false,
+		"8o": false, "0x50": false, "1_0": false, "٣": false, "99999999999999999999": false,
+	} {
+		if ValidPort(port) != want {
+			t.Errorf("%q: %v", port, !want)
+		}
+	}
+}

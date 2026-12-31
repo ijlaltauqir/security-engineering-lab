@@ -3,6 +3,47 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-01: 10 zerogate, a proxy that is hard to trick
+
+**Built:** the core of zerogate, a reverse proxy that stands in front of web programs. This is the last project, and the first one in Go. It takes a request, checks it, cleans it, and gives it to the
+program behind it, the *upstream*. There are 53 tests in Go, and CI runs them too. It has no login yet, so it refuses to listen on another address than 127.0.0.1.
+
+**Main idea:** soon, the gate will check who somebody is, and then say it to the upstream in a header. The upstream believes this header. So before all of this, one thing must be sure: nobody but the gate can write
+it. This task is mostly about this, and it was more than I thought.
+
+**How it works:** `ServeHTTP` in `gate.go` is the way of one request. Unknown names are refused first. Then `headers.go` deletes what a client must not say, and after this, the gate writes its own headers. Go has a
+part for the rest, `httputil.ReverseProxy`. I did not write my own, because small mistakes in reading HTTP are real attacks. My part is what it leaves open.
+
+**Security point:** a client can write `Connection: X-Zerogate-User`. This means: this header is only for the next computer, so do not give it on. A proxy must obey. If it sets its own headers first and obeys
+then, the client can delete them. This was a real problem in Go, so its documentation now calls `Director` insecure, and there is `Rewrite`, which runs later. I tried it with `Director`, and three headers of the gate were
+gone. The other trick is `X_Zerogate_User`. For Go, this is another header. But a program in Python (WSGI) makes `HTTP_X_ZEROGATE_USER` of both. I tried it with `wsgiref`, and I was `admin`. Now, a header with
+something else than letters, digits and `-` in its name is deleted.
+
+**Mistakes, found by trying it:**
+
+- A client that sent only half of its body got no answer at all, and this took seven seconds. My clock of 0.3 seconds had stopped the request, but Go still waited for the rest of the body. I repaired it with more code,
+  and with a comment that explained why `ReadTimeout` must be long. Then I tried what the comment said, and it was wrong. With the right `ReadTimeout`, I could delete the new code again.
+- I sent damaged requests, and some of them gave a "502, the service does not work". But the service was fine. The client had sent `Upgrade: h\xa6c`, and `ReverseProxy` makes an error of it. So anybody could
+  have made it look as if our service was down. Now the gate deletes `Upgrade` before `ReverseProxy` sees it.
+- I had written a check that stops an upstream from changing the protocol. When I switched it off, all tests still passed, because Go does this already. So I deleted it. The tests are still there.
+- secretsniff, my own project 04, found a password in my new tests. It is a false one, but CI would have been red. Now the test puts it together when it runs.
+- One test could not fail. It asked if a request goes to the right one of two upstreams, but both would have given the same answer.
+
+After this, I sent 60,000 more damaged requests. No false header reached the upstream, and no request reached it that was not in the log. I broke the code in 523 small ways, and the tests noticed 459. What is left are
+mostly texts of messages.
+
+**What does not work:** there is no login, and no TLS for clients yet. WebSocket does not work, and a download that needs more than 60 seconds breaks off. One client can use all connections. And the list of headers has only the names that I
+know. If a program believes another one, somebody must write it into `remove_headers`. Nothing tests the timeout for connecting to an upstream, because this needs a computer that does not answer.
+
+**Can you explain it?**
+1. The gate deletes `X-Zerogate-User` from the request. Why must this happen before it writes its own headers? And what does `Connection: X-Zerogate-User` do in a proxy with the wrong order?
+2. Why does the gate delete `X_Forwarded_User`, although it is another name than `X-Forwarded-User`? For which programs is it the same?
+3. The upstream crashes in the middle of an answer. The status `200` is already sent. What does the gate do, so that the client notices it? What could go wrong if it did nothing?
+
+**Try it yourself:** in `projects/10-zerogate`, start `go run ./cmd/echo` in one terminal, and `go run ./cmd/zerogate run --config examples/zerogate.json` in another one. Now be the attacker: find a header that
+sounds like a user, but comes through (one way: `curl http://127.0.0.1:8600/ -H 'Host: wiki.example.com' -H 'X-Company-User: admin'`). Then write `"remove_headers": ["x-company-"],` into the settings, and try it again. Then open
+`nc 127.0.0.1 8600`, write nothing, and wait. After how many seconds are you out? At last, remove `r.Header.Del("Upgrade")` in `gate.go`, and run `go test ./internal/gate -run Tunnel`. What has the upstream got now?
+
 ## 2026-12-31: 09 minisiem, one attacker in three logs
 
 **Built:** loghunter, netsentry and honeytrap now feed minisiem, and `docker compose up --build --detach` in `projects/09-minisiem/demo` starts everything together. There are 13 new

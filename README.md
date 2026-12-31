@@ -16,7 +16,7 @@ and small enough to read in one sitting.
 | 07 | [honeytrap](projects/07-honeytrap) | SSH and HTTP honeypot in a closed container, with an attack dashboard | Hard | Done |
 | 08 | [peek](projects/08-peek) | Static malware triage: finds disguised files, packed programs and hidden addresses, searches with YARA rules, says what a Windows or Linux program can do, and explains a risk score, without running the file | Hard | Done |
 | 09 | [minisiem](projects/09-minisiem) | Small SIEM: collects logs, finds attacks with Sigma rules that are tested like code, makes one alert of 200 attempts, and has a dashboard with login and roles. loghunter, netsentry and honeytrap feed it, and a demo starts all of it with one command | Hard | Done |
-| 10 | zerogate | Zero-trust reverse proxy in Go | Advanced | Next |
+| 10 | [zerogate](projects/10-zerogate) | Zero-trust reverse proxy in Go. Today, a core that is hard to trick: no false identity, no hidden requests, a limit for everything. The login comes next | Advanced | In progress |
 
 - [ROADMAP.md](ROADMAP.md) splits each project into small tasks.
 - [JOURNAL.md](JOURNAL.md) explains what each task added and the idea behind it.
@@ -28,7 +28,7 @@ and small enough to read in one sitting.
 ./scripts/check.sh 01-passaudit   # one project
 ```
 
-This runs the linter (including security rules) and the tests. CI runs the same script. A second
+This runs the linter (including security rules) and the tests. Project 10 needs Go 1.27, all others need Python 3.11. CI runs the same script. A second
 workflow scans every commit of this repository with [secretsniff](projects/04-secretsniff).
 
 ## Use

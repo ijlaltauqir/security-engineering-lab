@@ -1,0 +1,235 @@
+// Package gate is the reverse proxy: it takes a request, checks it, cleans it, and gives it to
+// the program behind the gate, the upstream.
+package gate
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
+)
+
+const (
+	requestIDHeader = "X-Zerogate-Request-Id"
+
+	grace = 2 * time.Second
+
+	maxAnswerHeaderBytes = 64 << 10
+)
+
+// Gate is the handler for all requests.
+type Gate struct {
+	upstreams map[string]*url.URL // by the public name
+	extra     []string            // more headers to remove
+	bodyBytes int64
+	total     time.Duration
+	transport http.RoundTripper
+	log       *slog.Logger
+}
+
+// New makes a Gate from checked settings.
+func New(cfg config.Config, log *slog.Logger) *Gate {
+	upstreams := map[string]*url.URL{}
+	for _, route := range cfg.Routes {
+		upstreams[route.Host] = route.Upstream.URL
+	}
+	return &Gate{
+		upstreams: upstreams,
+		extra:     cfg.RemoveHeaders,
+		bodyBytes: cfg.Limits.BodyBytes,
+		total:     cfg.Timeouts.Total.Duration,
+		log:       log,
+		// Not http.DefaultTransport. It has no limit for the time until an answer, and it obeys
+		// the variable HTTP_PROXY, so our requests could go to somebody else.
+		transport: &http.Transport{
+			DialContext:            (&net.Dialer{Timeout: cfg.Timeouts.Connect.Duration}).DialContext,
+			TLSHandshakeTimeout:    cfg.Timeouts.Connect.Duration,
+			ResponseHeaderTimeout:  cfg.Timeouts.Answer.Duration,
+			ExpectContinueTimeout:  time.Second,
+			IdleConnTimeout:        cfg.Timeouts.Idle.Duration,
+			MaxResponseHeaderBytes: maxAnswerHeaderBytes,
+			DisableCompression:     true, // give the body on as it is
+		},
+	}
+}
+
+// NewServer puts the Gate into a server with limits. In net/http, most of them are off.
+func NewServer(cfg config.Config, log *slog.Logger) *http.Server {
+	header, total := cfg.Timeouts.Header.Duration, cfg.Timeouts.Total.Duration
+	return &http.Server{
+		Handler:             New(cfg, log),
+		ReadHeaderTimeout:   header,
+		MaxHeaderBytes:      cfg.Limits.HeaderBytes,
+		MaxHeaderValueCount: cfg.Limits.HeaderCount,
+		IdleTimeout:         cfg.Timeouts.Idle.Duration,
+		// The context in ServeHTTP is the clock for a request, because only this one can also stop an
+		// upstream. But it cannot stop a read or a write that waits for the client. These two can.
+		// Reading ends at the same time. Writing has a moment more, to say "this needs too long".
+		ReadTimeout:  total,
+		WriteTimeout: total + grace,
+		ErrorLog:     slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+	}
+}
+
+// exchange is one request and its answer. At the end, it becomes one line in the log.
+type exchange struct {
+	id       string
+	started  time.Time
+	host     string
+	status   int
+	removed  []string // the headers that the client must not send
+	problem  string
+	finished bool
+}
+
+func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ex := &exchange{id: rand.Text(), started: time.Now()}
+	// With defer, there is also a line if ReverseProxy stops with a panic. It does this when an
+	// answer breaks off, so that net/http closes the connection. Otherwise, the client would
+	// believe that he has everything.
+	defer g.write(r, ex)
+
+	name, public, ok := splitHost(r.Host)
+	ex.host = name
+	upstream := g.upstreams[name]
+	switch {
+	case !ok || upstream == nil:
+		refuse(w, ex, http.StatusMisdirectedRequest, "there is no service with this name")
+		return
+	case r.Method == http.MethodConnect || r.Method == http.MethodTrace:
+		// CONNECT asks for a tunnel. The answer to TRACE is the request itself, also with the
+		// headers that only the upstream should see.
+		refuse(w, ex, http.StatusNotImplemented, "this method is not possible")
+		return
+	case r.ContentLength > g.bodyBytes:
+		refuse(w, ex, http.StatusRequestEntityTooLarge, "the body is too large")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), g.total)
+	defer cancel()
+	r = r.Clone(ctx)
+	body := &clientBody{ReadCloser: http.MaxBytesReader(w, r.Body, g.bodyBytes)}
+	r.Body = body
+	// ReverseProxy would allow a change to another protocol, such as WebSocket or h2c. After it, the
+	// connection is a tunnel, and nobody checks what goes through. Without this header, it is a
+	// normal request, and ReverseProxy does not let the upstream change the protocol.
+	r.Header.Del("Upgrade")
+
+	// A ReverseProxy is only a few settings, so each request has its own. This way, these functions
+	// see the variables of this request.
+	proxy := httputil.ReverseProxy{
+		Transport: g.transport,
+		ErrorLog:  slog.NewLogLogger(g.log.With("id", ex.id).Handler(), slog.LevelWarn),
+		// Rewrite, and not Director. After Director, ReverseProxy deletes all headers that the
+		// client names in "Connection". So he could delete the ones that we have just set.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			ex.removed = removeSpoofed(pr.In.Header, pr.Out.Header, g.extra)
+			prepare(pr, upstream, public, ex.id)
+		},
+		ModifyResponse: func(answer *http.Response) error {
+			ex.status = answer.StatusCode
+			answer.Header.Set(requestIDHeader, ex.id)
+			// It tells the browser to use another server for this name, and not the gate.
+			answer.Header.Del("Alt-Svc")
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			fail(w, ex, body, err)
+		},
+	}
+	proxy.ServeHTTP(w, r)
+	ex.finished = true
+}
+
+// prepare changes the request for the upstream. The headers of the client are clean already.
+func prepare(pr *httputil.ProxyRequest, upstream *url.URL, public, id string) {
+	pr.SetURL(upstream)
+	pr.SetXForwarded()
+	// The upstream needs the public name for its links, and not 127.0.0.1:9001.
+	pr.Out.Host = public
+	pr.Out.Header.Set("X-Forwarded-Host", public)
+	pr.Out.Header.Set(requestIDHeader, id)
+	// Trailers are headers that come after the body, so nobody has checked them.
+	pr.Out.Trailer = nil
+}
+
+// fail answers when there is no answer from the upstream. The client gets the kind of the problem.
+// The details are only for the log, because there are addresses of our network in them.
+func fail(w http.ResponseWriter, ex *exchange, body *clientBody, err error) {
+	ex.problem = err.Error()
+	var tooLarge *http.MaxBytesError
+	bodyErr := body.problem()
+
+	switch {
+	case errors.As(bodyErr, &tooLarge):
+		refuse(w, ex, http.StatusRequestEntityTooLarge, "the body is too large")
+	case isTimeout(bodyErr):
+		refuse(w, ex, http.StatusRequestTimeout, "the body came too slowly")
+	case errors.Is(err, context.Canceled):
+		// The client has left. This stops the connection. A normal return would be a "200 OK".
+		ex.problem = "the client left before the answer"
+		panic(http.ErrAbortHandler)
+	case bodyErr != nil:
+		refuse(w, ex, http.StatusBadRequest, "the body is damaged or not complete")
+	case isTimeout(err):
+		refuse(w, ex, http.StatusGatewayTimeout, "the service needs too long")
+	default:
+		refuse(w, ex, http.StatusBadGateway, "the service does not work")
+	}
+}
+
+func isTimeout(err error) bool {
+	var network net.Error
+	return errors.As(err, &network) && network.Timeout()
+}
+
+// refuse sends an answer of our own.
+func refuse(w http.ResponseWriter, ex *exchange, status int, text string) {
+	ex.status = status
+	if ex.problem == "" {
+		ex.problem = text
+	}
+	w.Header().Set(requestIDHeader, ex.id)
+	http.Error(w, fmt.Sprintf("zerogate: %s (request %s)", text, ex.id), status)
+}
+
+// write makes the line for the log. It has no query and no values of headers, because there are
+// often tokens in them.
+func (g *Gate) write(r *http.Request, ex *exchange) {
+	if !ex.finished && ex.problem == "" {
+		ex.problem = "the answer broke off"
+	}
+	level := slog.LevelInfo
+	if ex.problem != "" || len(ex.removed) > 0 {
+		level = slog.LevelWarn
+	}
+	g.log.Log(context.Background(), level, "request",
+		"id", ex.id, "client", r.RemoteAddr, "method", r.Method, "host", ex.host, "path", r.URL.Path,
+		"status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
+		"removed", ex.removed, "problem", ex.problem)
+}
+
+// splitHost takes apart the Host header. It gives the name, to find the route, and the header as the
+// upstream may see it. This is written new, so that no text of the client is in it but the number of
+// the port. An upstream often makes links of it, also for mails with "set a new password".
+func splitHost(header string) (name, public string, ok bool) {
+	name, port, err := net.SplitHostPort(header)
+	if err != nil { // there is no port
+		name = header
+	}
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
+	if err != nil {
+		return name, name, true
+	}
+	return name, net.JoinHostPort(name, port), config.ValidPort(port)
+}
