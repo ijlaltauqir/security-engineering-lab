@@ -3,6 +3,53 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-31: 09 minisiem, rules that are tested like code
+
+**Built:** `minisiem test-rules` compares each rule with its own test events. Next to `rules/ssh_failed_login.yml`, there is now
+`rules/ssh_failed_login.tests.jsonl`. Each line is an event, and says if the rule must find it, and why. A rule without such a file does not pass, and then
+`check.sh` and CI are red. There are 1,634 tests now, before there were 1,595.
+
+**Main idea:** a rule can be correct Sigma and still look for the wrong thing. With `Faild password`, it is silent for ever, and silence looks like a
+quiet day. `check-rules` cannot see this. Only an event that the rule must find can show it. This is called *rules as code*, or *detection as code*.
+
+**How it works:** a rule was one function before. Now it keeps its three parts: `looks_at` (the logsource), `searches`, and `condition`. So
+`rule_tests.py` can ask each part alone. The test event goes through the same code as an event from outside. If `add` would refuse it, the
+test refuses it too.
+
+**Security point:** a test that cannot fail is worse than no test, because everybody believes it. An event from Windows is never found by a rule for
+Linux, also if the rule is wrong. So it does not count as the event that the rule must not find. And in `a or b`, one event for `a` is enough for a
+match, so `b` could be broken. For this reason, each search must fit once, and not fit once. Test events without a rule are a problem too: maybe
+somebody deleted the rule.
+
+**Mistakes, found by trying it:**
+
+- I changed our three rules in 92 small ways that are still correct. My first test events noticed only 61. No event said that it was from Linux, and none
+  needed the word `/wget` in the rule. I added four events and changed two, and then it was 71. Of the other 21, eight are in the rule for cut command
+  lines, six are only capital letters, and seven are details.
+- I added a new rule to see if CI becomes red. It did, but five other tests failed too, because the number 3 was written in them. So a good
+  rule would also have been red. Now a new rule needs two files, and nothing else.
+- I wanted to know if `detect` is slower now. My first measurement said "no", but the folder with the old program was empty, and I had compared
+  the new one with itself. The second one was right: 3.6 seconds for 200,000 events, and 3.8 before.
+
+I broke the new code in 245 small ways, and the tests noticed 225. One of the others looked like a useless condition. But I have Python 3.13 here, and with 3.12,
+which CI uses, the program crashes without it. Now there is a comment. The other gap was real: if a file has only one line, and this line is bad,
+nobody would have noticed two wrong messages after the right one. Now there is a test. I also damaged the files in 60,000 ways, and nothing crashed.
+
+**What does not work:** I wrote the rules and also the events. If I believe something wrong about a log, it is wrong in both, and the test passes. Real
+events are better. If a search has a list of ten words, one of them is enough for `test-rules`. And `wget -P /tmp` is still not found, because the rule looks for `/tmp/`. Now
+there is a line for this, and it begins with `KNOWN GAP`.
+
+**Can you explain it?**
+1. A rule has the condition `a and not b`. One event is found, one is not, and both are right. How can `b` still be wrong? What would an
+   attacker do with it?
+2. Why is an event from Windows no good test for a rule with `product: linux`? Why is it allowed anyway?
+3. Which mistake in a rule can `test-rules` never find? How would you find it?
+
+**Try it yourself:** in `projects/09-minisiem`, write `Faild publickey` into `rules/ssh_failed_login.yml`. What does `minisiem check-rules rules` say, and what does
+`minisiem test-rules rules` say? Repair it. Then close the known gap: change `folder` in `rules/download_to_temp_folder.yml`, so that it also finds `wget -P /tmp`. Which
+line fails now, and why is this good? (One way: `CommandLine|re` with `(/|\s|$)` at the end.) At last, remove `if rule.looks_at(case.event)` in `_find_gaps` in
+`rule_tests.py`, and run `pytest -k another_program`. Which useless test would pass now?
+
 ## 2026-12-31: 09 minisiem, rules that find attacks
 
 **Built:** `minisiem detect` compares the stored events with Sigma rules, and `minisiem check-rules` says which rules can be used. Sigma is a format

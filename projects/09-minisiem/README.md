@@ -5,8 +5,8 @@ often in more than one log. Somebody tries passwords on one server, logs in, dow
 for a strange name in the DNS. In four logs with four formats, nobody sees that this is one story.
 
 Ready are: how an event looks, where it is stored, how to find it, when it is deleted, how it is collected from log
-files, syslog and other programs, also over HTTP with a key for each program, and how Sigma rules find an attack in it. The
-other parts are in the [roadmap](../../ROADMAP.md): alerts and a dashboard.
+files, syslog and other programs, also over HTTP with a key for each program, how Sigma rules find an attack in it, and how
+these rules are tested. The other parts are in the [roadmap](../../ROADMAP.md): alerts and a dashboard.
 
 ```console
 $ python tests/samples.py events.jsonl
@@ -55,6 +55,7 @@ the rules, and RE2 (`google-re2`) for regular expressions.
 | `health --db DB` | Shows if every source of `collect` works |
 | `search [WORD]... --db DB` | Prints the events that fit **all** conditions, the newest first |
 | `check-rules RULE...` | Says which Sigma rules can be used, and what is wrong with the others. A `RULE` is a file or a folder |
+| `test-rules RULE...` | Compares each rule with its own test events. A rule without test events does not pass |
 | `detect RULE... --db DB` | Prints the events that the rules find, in the order in which they arrived |
 | `prune --days N --db DB` | Deletes what arrived more than N days ago |
 
@@ -66,8 +67,8 @@ the rules, and RE2 (`google-re2`) for regular expressions.
 | `--where source.ip=192.0.2.1` | events where this field has exactly this value |
 | `--since 2026-12-30T08:00:00Z`, `--until ...` | a part of the time. A time always needs a zone (`Z` or `+05:00`) |
 
-Exit codes: 0 everything is fine, 1 some lines are no events, some rules cannot be used, or a source is not healthy, 2 usage error, 3 it
-did not work.
+Exit codes: 0 everything is fine, 1 some lines are no events, some rules cannot be used or fail their tests, or a source is not healthy,
+2 usage error, 3 it did not work.
 
 A question with a mistake is an error, and not "no such event". That would sound as if nothing had happened:
 
@@ -393,6 +394,65 @@ minisiem: rules that can be used: 0
 
 One bad rule does not switch off the others. `detect` works with the good ones, but the exit code is 1.
 
+### Rules as code
+
+`check-rules` finds a rule that cannot work. But a rule can be correct Sigma and still look for the wrong thing. If somebody writes `Faild
+password`, the rule is silent for ever, and silence looks like a quiet day. So a rule is tested like a program. Next to
+`rules/ssh_failed_login.yml`, there is `rules/ssh_failed_login.tests.jsonl`. Each line is an event, and says if the rule must find it, and why:
+
+```json
+{"match": true, "why": "a line from syslog", "event": {"@timestamp": "2026-12-30T08:14:01Z", "host.name": "web01", "process.name": "sshd", "message": "Failed password for root from 198.51.100.7 port 40101 ssh2"}}
+{"match": false, "why": "the attacker chose the user name 'Failed password for root'", "event": {"@timestamp": "2026-12-30T08:14:01Z", "host.name": "web01", "process.name": "sshd", "message": "Invalid user Failed password for root from 198.51.100.7 port 40104"}}
+```
+
+```console
+$ minisiem test-rules rules
+RESULT   MATCH  NO MATCH  RULE
+ok           1         1  Command line that is too long for minisiem
+ok           7         8  Download to a folder for temporary files
+ok           4         5  Failed SSH login
+minisiem: rules that can be used: 3
+minisiem: rules that pass their tests: 3
+```
+
+Now somebody writes `contains` for `startswith` in this rule. `check-rules` is content, because it is still a correct rule. `test-rules` is not:
+
+```console
+$ minisiem test-rules rules/ssh_failed_login.yml
+RESULT   MATCH  NO MATCH  RULE
+FAILED       4         5  Failed SSH login
+minisiem: rules that can be used: 1
+minisiem: 'rules/ssh_failed_login.tests.jsonl': line 7: the rule finds this event: "the attacker chose the user name 'Failed password for root'"
+minisiem: rules that do NOT pass their tests: 1
+minisiem: rules that pass their tests: 0
+```
+
+**A test must be able to fail.** Two events are quickly written, and prove nothing if they are the wrong ones. So all of these are also problems:
+
+| Problem | Why |
+|---|---|
+| No event that the rule must find, or none that it must not find | With only the first kind, a rule that finds everything would pass |
+| The rule does not even look at the events that it must not find, because of its `logsource` | It would not find them with any search, so they prove nothing |
+| One of the searches never fits, or always fits | In `understood or text`, one event for `understood` is enough for a match. Nobody would notice a mistake in `text` |
+| Test events without a rule | Maybe somebody deleted the rule, and nobody noticed |
+| An event that `add` would refuse | A test with an event that cannot exist proves nothing. Both use the same code |
+
+**CI is the gate.** One of the normal tests runs `test-rules` on the folder `rules`. So `check.sh` and CI are red if a rule is there without its
+events, or if somebody changes a rule so that it does not find an old attack any more. A new rule needs two files, and no change in the code.
+
+A good source for test events are real ones. `minisiem search` prints them, and this makes a test case of them:
+
+```console
+$ minisiem search curl --db siem.sqlite3 | jq -c '{match: true, why: "from the demo", event: del(."event.ingested")}'
+{"match":true,"why":"from the demo","event":{"@timestamp":"2026-12-30T08:15:02.500000Z","event.module":"auditd","event.category":["process"],"event.type":["start"],"host.name":"web01.example.com","user.name":"deploy","process.command_line":"curl -o /tmp/x http://203.0.113.9/x","process.pid":5120}}
+```
+
+(If the event came from `collect` or `serve`, also delete `minisiem.source` and `minisiem.sender`.) Real events have names and addresses of people. Replace
+them before you put the file into a repository.
+
+A test can also show what a rule does **not** find. One line for the rule about downloads begins with `KNOWN GAP`: `wget -P /tmp` is a download to `/tmp`,
+but the rule looks for `/tmp/`. If somebody repairs the rule, this test fails, and he changes it to `true`.
+
 ### What is supported
 
 | Part of a rule | |
@@ -543,7 +603,10 @@ And with 200,000 of the events from the example:
   gives 500 lines. Alerts are the next tasks.
 - Rules need events with the right fields. If a program sends `process.command_line` without `event.category: process`, the rules for
   `process_creation` do not see it, and there is no message.
-- `check-rules` finds mistakes in a rule, but not a rule that looks for the wrong thing. For this, a rule needs events to test it.
+- `test-rules` is only as good as the events. If I believe something wrong about a log, it is wrong in the rule and in its events, and the test
+  passes. Events of a real program are better than invented ones. All events in `rules/` are invented.
+- Every search needs an event, but not every value in it. If a search has a list of ten words, one of them is enough for `test-rules`.
+- `detect` does not ask if a rule has passed its tests.
 - RE2 is not exactly the same as other programs for regular expressions. `\d` and `\w` know only ASCII, and `$` does not fit in front of a
   line break at the end.
 - In a list, `not` with words is dangerous: if a filter looks for the word `backup` anywhere in the event, an attacker writes `backup` into
@@ -586,7 +649,14 @@ For the rules, I compared minisiem with [pySigma](https://github.com/SigmaHQ/pyS
 40,000 random rules, and 30 random events for each. Both gave the same answer in all 1,185,570 cases. Then I damaged rule files in 400,000
 ways. This found the crash with `!!timestamp`. Now, each of these files gives a rule or an error.
 
-I also broke the code in small ways, to see if a test notices. For the rules, they noticed 808 of 854. For `serve`, it was 426 of 477. For the
+The test events of the rules can be too weak as well. So I changed our three rules in 92 small ways that are still correct Sigma, for example a
+letter less in a word. The events noticed 61. Some of the others were real gaps: no event said that it was from Linux, and none
+needed the word `/wget`. I added four events and changed two, and now it is 71 of 92. Of the other 21, eight are in the rule for cut command
+lines, which has only two events. Six make no difference, because capital and small letters are the same. And seven are details, such as the
+space at the end of `Failed password for `. Then I damaged the files with test events in 60,000 ways. None of them crashed it.
+
+I also broke the code in small ways, to see if a test notices. For `test-rules`, they noticed 225 of 245, and two of the others were real
+gaps. For the rules, they noticed 808 of 854. For `serve`, it was 426 of 477. For the
 collectors, it was 662 of 746, and then I added tests for the real gaps. Before, I did the same with the first part, in 766 small ways. 665 are
 noticed. In the first run, it was 640 of 773, and some of the others were real gaps, for example a database that is only half
 created. What is left are mostly texts of messages, default values, and changes

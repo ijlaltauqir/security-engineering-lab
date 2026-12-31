@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
@@ -16,7 +16,7 @@ from typing import ClassVar
 import yaml
 
 from minisiem.condition import NAME, RESERVED, read_condition
-from minisiem.detection import RuleError, Test, all_of, read_search
+from minisiem.detection import RuleError, Test, read_search
 from minisiem.logsource import read_logsource
 from minisiem.schema import Event
 
@@ -52,12 +52,18 @@ class Rule:
     title: str
     level: str
     techniques: tuple[str, ...]  # of MITRE ATT&CK, such as T1110.001
-    matches: Test
+    looks_at: Test  # the logsource: is this the right kind of event?
+    searches: Mapping[str, Test]
+    condition: Test  # puts the searches together
+
+    def matches(self, event: Event) -> bool:
+        return self.looks_at(event) and self.condition(event)
 
 
 @dataclass
 class Loaded:
     rules: list[Rule] = field(default_factory=list)
+    files: dict[str, Path] = field(default_factory=dict)  # from which file, for the id of a rule
     problems: list[tuple[Path, str]] = field(default_factory=list)  # which file, and why
 
 
@@ -103,16 +109,15 @@ def _yaml_error(problem: str, mark: yaml.Mark) -> yaml.MarkedYAMLError:
 def load_rules(paths: Sequence[Path]) -> Loaded:
     """Read files, and all .yml and .yaml files in folders."""
     loaded = Loaded()
-    seen: dict[str, Path] = {}
     for path in _find_files(paths, loaded.problems):
         try:
-            rule = read_rule(_read_file(path))
-            if rule.id in seen:
-                raise RuleError(f"the same id as {str(seen[rule.id])!a}")
+            rule = read_rule(read_file(path))
+            if rule.id in loaded.files:
+                raise RuleError(f"the same id as {str(loaded.files[rule.id])!a}")
         except RuleError as error:
             loaded.problems.append((path, str(error)))
         else:
-            seen[rule.id] = path
+            loaded.files[rule.id] = path
             loaded.rules.append(rule)
     return loaded
 
@@ -142,7 +147,7 @@ def _add(problems: list[tuple[Path, str]], error: OSError) -> None:
     problems.append((Path(error.filename), f"cannot read it: {error.strerror}"))
 
 
-def _read_file(path: Path) -> bytes:
+def read_file(path: Path) -> bytes:
     try:
         # A pipe with the name of a rule would wait for ever.
         if path.exists() and not path.is_file():
@@ -175,9 +180,8 @@ def read_rule(data: bytes) -> Rule:
     _check_word(raw, "level", LEVELS)
     _check_word(raw, "status", STATUSES)
     _check_word(raw, "taxonomy", ("sigma",))
-    return Rule(
-        rule_id, raw["title"], raw["level"], _read_techniques(raw.get("tags")), _read_test(raw)
-    )
+    techniques = _read_techniques(raw.get("tags"))
+    return Rule(rule_id, raw["title"], raw["level"], techniques, *_read_tests(raw))
 
 
 def _read_yaml(data: bytes) -> object:
@@ -206,9 +210,9 @@ def _read_techniques(tags: object) -> tuple[str, ...]:
     return tuple(techniques)
 
 
-def _read_test(raw: dict[str, object]) -> Test:
+def _read_tests(raw: dict[str, object]) -> tuple[Test, dict[str, Test], Test]:
     try:
-        right_event, names = read_logsource(raw["logsource"])
+        looks_at, names = read_logsource(raw["logsource"])
     except RuleError as error:
         raise RuleError(f"logsource: {error}") from error
     detection = raw["detection"]
@@ -230,7 +234,7 @@ def _read_test(raw: dict[str, object]) -> Test:
         condition = read_condition(detection["condition"], searches)
     except RuleError as error:
         raise RuleError(f"detection: condition: {error}") from error
-    return all_of([right_event, condition])
+    return looks_at, searches, condition
 
 
 def detect(rules: Sequence[Rule], event: Event) -> list[Rule]:

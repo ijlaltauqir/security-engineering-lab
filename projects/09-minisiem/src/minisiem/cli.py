@@ -22,6 +22,7 @@ from minisiem import __version__, keys
 from minisiem.collect import Collector, open_socket
 from minisiem.health import judge, load_health
 from minisiem.reader import Summary, read_events
+from minisiem.rule_tests import file_for, find_lost_files, try_rule
 from minisiem.rules import Loaded, Rule, detect, load_rules
 from minisiem.schema import SchemaError, time
 from minisiem.search import Query, search
@@ -41,6 +42,8 @@ KEY_TABLE = "{:<20} {:>12}  {:<20}  {:<20}"
 KEY_TITLES = ("KEY", "STORED", "LAST EVENT (UTC)", "CREATED (UTC)")
 RULE_TABLE = "{:<14} {:<20} {}"
 RULE_TITLES = ("LEVEL", "ATT&CK", "RULE")
+TEST_TABLE = "{:<8} {:>5} {:>9}  {}"
+TEST_TITLES = ("RESULT", "MATCH", "NO MATCH", "RULE")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -48,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="minisiem",
         description="Keep the events of many programs in one place, and search them.",
         epilog="Exit codes: 0 everything is fine, 1 some lines are no events, some rules cannot be "
-        "used, or a source is not healthy, 2 usage error, 3 it did not work.",
+        "used or fail their tests, or a source is not healthy, 2 usage error, 3 it did not work.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -176,6 +179,13 @@ def build_parser() -> argparse.ArgumentParser:
         description="Read Sigma rules, and say what is wrong with them. It needs no database.",
         allow_abbrev=False,
     )
+    to_test = commands.add_parser(
+        "test-rules",
+        help="test rules with events",
+        description="Compare each rule with the test events in the file next to it. For ssh.yml, "
+        "this is ssh.tests.jsonl. Without this file, a rule does not pass. It needs no database.",
+        allow_abbrev=False,
+    )
     to_detect = commands.add_parser(
         "detect",
         help="find events with rules",
@@ -183,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
         "order in which the events arrived.",
         allow_abbrev=False,
     )
-    for command in (to_check, to_detect):
+    for command in (to_check, to_test, to_detect):
         command.add_argument(
             "rules", type=Path, nargs="+", metavar="RULE", help="a rule, or a folder with rules"
         )
@@ -254,6 +264,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "check-rules":
         return check_rules(args.rules)
+    if args.command == "test-rules":
+        return test_rules(args.rules)
     try:
         if args.command == "collect":
             return collect(args.config, args.db, args.max_mb * MEGABYTE)
@@ -488,6 +500,30 @@ def check_rules(paths: Sequence[Path]) -> int:
     for rule in loaded.rules:
         print(RULE_TABLE.format(rule.level, " ".join(rule.techniques), rule.title))
     return report_problems(loaded)
+
+
+def test_rules(paths: Sequence[Path]) -> int:
+    loaded = load_rules(paths)
+    results = [try_rule(rule, loaded.files[rule.id], now()) for rule in loaded.rules]
+    print(TEST_TABLE.format(*TEST_TITLES))
+    for result in results:
+        word = "FAILED" if result.problems else "ok"
+        counts = result.count(match=True), result.count(match=False)
+        print(TEST_TABLE.format(word, *counts, result.rule.title))
+    code = report_problems(loaded)
+    for result in results:
+        for problem in result.problems:
+            say(f"{str(result.path)!a}: {problem}")
+    # The files of rules that cannot be used are not lost. These rules are already a problem.
+    rule_files = [*loaded.files.values(), *(path for path, _ in loaded.problems)]
+    lost = find_lost_files(paths, used={file_for(path) for path in rule_files})
+    for path in lost:
+        say(f"{str(path)!a}: there is no rule for these events")
+    failed = sum(bool(result.problems) for result in results)
+    if failed:
+        say(f"rules that do NOT pass their tests: {failed:,}")
+    say(f"rules that pass their tests: {len(results) - failed:,}")
+    return EXIT_NOT_OK if failed or lost else code
 
 
 def report_problems(loaded: Loaded) -> int:

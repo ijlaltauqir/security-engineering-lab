@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -439,6 +440,8 @@ def test_serve_with_the_file_of_somebody_else(log, capsys):
 # --- rules
 
 RULES = str(Path(__file__).parent.parent / "rules")
+# Not a fixed number. A new rule needs two files in this folder, and no change here.
+COUNT = len(list(Path(RULES).rglob("*.yml")))
 
 
 @pytest.fixture
@@ -453,16 +456,96 @@ def test_check_rules(bad_rule, capsys):
     out, err = capsys.readouterr()
     assert out.splitlines()[0].split() == ["LEVEL", "ATT&CK", "RULE"]
     assert "low            T1110                Failed SSH login" in out.splitlines()
-    assert err == "minisiem: rules that can be used: 3\n"
+    assert err == f"minisiem: rules that can be used: {COUNT}\n"
 
     assert main(["check-rules", RULES, bad_rule]) == 1
     out, err = capsys.readouterr()
-    assert len(out.splitlines()) == 4
+    assert len(out.splitlines()) == COUNT + 1
     assert err.splitlines() == [
         f"minisiem: {bad_rule!r}: not valid YAML",
         "minisiem: rules that are NOT used: 1",
-        "minisiem: rules that can be used: 3",
+        f"minisiem: rules that can be used: {COUNT}",
     ]
+
+
+def test_our_rules_pass_their_tests(capsys):
+    """This is the gate. check.sh runs it, and so does CI. A rule without test events stops here."""
+    code = main(["test-rules", RULES])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert out.splitlines()[0].split() == ["RESULT", "MATCH", "NO", "MATCH", "RULE"]
+    # Every file in the folder is in the table, so none was skipped.
+    assert [line.split()[0] for line in out.splitlines()[1:]] == ["ok"] * COUNT
+    assert err.splitlines()[-1] == f"minisiem: rules that pass their tests: {COUNT}"
+
+
+@pytest.fixture
+def two_rules(tmp_path):
+    """A folder with a copy of two rules, and their test events."""
+    folder = tmp_path / "rules"
+    folder.mkdir()
+    for name in ("download_to_temp_folder", "ssh_failed_login"):
+        for ending in (".yml", ".tests.jsonl"):
+            shutil.copy(Path(RULES, name + ending), folder)
+    return folder
+
+
+def failed(capsys, folder):
+    """What the program says about a folder with a mistake, without the names of the folders."""
+    assert main(["test-rules", str(folder)]) == 1
+    out, err = capsys.readouterr()
+    return out, err.replace("minisiem: ", "").replace(f"{folder}/", "").splitlines()
+
+
+def test_a_new_rule_without_tests(two_rules, capsys):
+    (two_rules / "ssh_failed_login.tests.jsonl").unlink()
+    out, err = failed(capsys, two_rules)
+    assert "FAILED       0         0  Failed SSH login" in out.splitlines()
+    assert err == [
+        "rules that can be used: 2",
+        "'ssh_failed_login.tests.jsonl': cannot read it: No such file or directory",
+        "rules that do NOT pass their tests: 1",
+        "rules that pass their tests: 1",
+    ]
+
+
+def test_somebody_breaks_a_rule(two_rules, capsys):
+    path = two_rules / "ssh_failed_login.yml"
+    path.write_text(path.read_text().replace("message|startswith", "message|contains"))
+    assert main(["check-rules", str(path)]) == 0  # It is still a valid rule.
+    capsys.readouterr()
+    out, err = failed(capsys, two_rules)
+    assert "FAILED       4         5  Failed SSH login" in out.splitlines()
+    assert err[1].startswith("'ssh_failed_login.tests.jsonl': line 7: the rule finds this event: ")
+
+
+def test_somebody_deletes_a_rule(two_rules, capsys):
+    (two_rules / "ssh_failed_login.yml").unlink()
+    _, err = failed(capsys, two_rules)
+    assert err == [
+        "rules that can be used: 1",
+        "'ssh_failed_login.tests.jsonl': there is no rule for these events",
+        "rules that pass their tests: 1",
+    ]
+
+
+def test_a_rule_that_cannot_be_used_does_not_pass(two_rules, capsys):
+    (two_rules / "ssh_failed_login.yml").write_text("title: a")
+    _, err = failed(capsys, two_rules)
+    # One problem, and not also "there is no rule for these events".
+    assert err == [
+        "'ssh_failed_login.yml': id is missing",
+        "rules that are NOT used: 1",
+        "rules that can be used: 1",
+        "rules that pass their tests: 1",
+    ]
+
+
+@pytest.mark.parametrize("path", [".", "missing"])
+def test_no_rules_at_all_is_not_a_pass(tmp_path, monkeypatch, capsys, path):
+    monkeypatch.chdir(tmp_path)
+    assert main(["test-rules", path]) == 1
+    assert capsys.readouterr().err.endswith("minisiem: rules that pass their tests: 0\n")
 
 
 def test_detect(full, capsys):

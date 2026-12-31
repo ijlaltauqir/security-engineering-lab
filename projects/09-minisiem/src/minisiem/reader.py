@@ -52,15 +52,18 @@ def _is_too_long(line: bytes) -> bool:
 
 
 def parse_line(line: bytes, now: datetime) -> Event:
+    return parse_event(parse_json(line), now)
+
+
+def parse_json(line: bytes) -> object:
     if _is_too_long(line):
         raise SchemaError(f"a line with more than {LONGEST_LINE:,} bytes")
     try:
         # "replace", because one wrong byte in a user name must not hide the event.
-        raw = json.loads(line.decode("utf-8", "replace"), object_pairs_hook=_no_repeats)
+        return json.loads(line.decode("utf-8", "replace"), object_pairs_hook=_no_repeats)
     except (ValueError, RecursionError) as error:
         # Hostile input can also do the second one: ten thousand "[" are enough.
         raise SchemaError("not valid JSON") from error
-    return parse_event(raw, now)
 
 
 def _no_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
