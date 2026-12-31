@@ -103,7 +103,7 @@ Teaches: detection engineering, normalisation, correlation, API security.
 - [x] Rules as code: every rule has a matching and a non-matching test event, enforced by CI.
 - [x] Correlation over time windows, alert deduplication, alert states.
 - [x] Dashboard with login (Argon2id), CSRF protection, roles and audit log.
-- [ ] Feed it from loghunter, netsentry and honeytrap, with a docker-compose demo and README.
+- [x] Feed it from loghunter, netsentry and honeytrap, with a docker-compose demo and README.
 
 ## 10 zerogate (Advanced)
 

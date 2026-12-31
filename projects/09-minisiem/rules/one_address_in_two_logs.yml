@@ -1,0 +1,30 @@
+title: The same address in two different logs
+id: 1b97a0f3-3cb6-4c6c-a5d0-0c5cb5fb0e93
+status: experimental
+description: >
+  One failed login is normal, and a port scan is normal too. But if the same address is in two of
+  these logs, then somebody is interested in us. No single program can see this.
+references:
+  - https://attack.mitre.org/techniques/T1595/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.reconnaissance
+  - attack.t1595
+correlation:
+  type: value_count
+  rules:
+    - ssh_failed_login
+    - honeypot_event
+    - port_scan
+  group-by: source.ip
+  timespan: 1d
+  condition:
+    field: event.module      # sshd, honeytrap or netsentry
+    gte: 2
+  # A port scan alone is an alert too. The others are parts of more correlations.
+  generate: true
+falsepositives:
+  - Our own scanner.
+  - Many people behind one address, such as an office.
+level: high

@@ -1,19 +1,24 @@
-"""Read events from a file with one JSON object in each line."""
+"""Read events from lines and from files, in every format that minisiem knows."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, tzinfo
 from typing import BinaryIO
 
+from minisiem import sshd, tools
 from minisiem.schema import Event, SchemaError, parse_event
+from minisiem.syslog import parse_syslog
 
 # A command line on Linux can have 2 MB, and in JSON one character can need six ("\u001b").
 LONGEST_LINE = 16 * 1024 * 1024
 # Remember only the first ones, because all lines of a large file can be bad.
 MOST_PROBLEMS = 10
+# The formats of a file for "add". A report of netsentry is one object for the whole file, and all
+# others have one object in each line.
+FILE_FORMATS = ("json", "honeytrap", "netsentry")
 
 
 @dataclass
@@ -27,16 +32,39 @@ class Summary:
             self.problems.append((number, reason))
 
 
-def read_events(file: BinaryIO, summary: Summary, clock: Callable[[], datetime]) -> Iterator[Event]:
+def read_events(
+    file: BinaryIO, summary: Summary, clock: Callable[[], datetime], format: str = "json"
+) -> Iterator[Event]:
     """Give all events, and write into the summary which lines are no events."""
-    for number, line in enumerate(_lines(file), start=1):
+    is_report = format == "netsentry"
+    lines = iter([file.read(LONGEST_LINE)]) if is_report else _lines(file)
+    for number, line in enumerate(lines, start=1):
         # Not only isspace(). A line can begin with 16 MB of spaces, and then have an event in it.
-        if line.isspace() and not _is_too_long(line):
+        # And an empty report is no report. Maybe netsentry has crashed.
+        if line.isspace() and not _is_too_long(line) and not is_report:
             continue
         try:
-            yield parse_line(line, clock())
+            events = understand(line, format, clock())
         except SchemaError as error:
             summary.add(number, str(error))
+        else:
+            yield from events
+
+
+def understand(line: bytes, format: str, now: datetime, zone: tzinfo | None = None) -> list[Event]:
+    """Return the events of one line. This can be none, or more than one.
+
+    All of them go through parse_event(), also if one of our own tools has written the line.
+    """
+    if format == "syslog":
+        found = sshd.translate(parse_syslog(line, now, zone))
+    elif format == "honeytrap":
+        found = tools.from_honeytrap(parse_json(line))
+    elif format == "netsentry":
+        found = tools.from_netsentry(parse_json(line))
+    else:
+        return [parse_line(line, now)]
+    return [parse_event(raw, now) for raw in found]
 
 
 def _lines(file: BinaryIO) -> Iterator[bytes]:

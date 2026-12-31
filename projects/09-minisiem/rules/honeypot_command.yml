@@ -1,0 +1,22 @@
+title: Commands in the honeypot
+id: 4892efd8-baa0-4d79-88a9-4cca8132fec3
+status: experimental
+description: >
+  Somebody guessed the false password, and believes that he is on a real server. His commands show
+  what he would do on ours.
+references:
+  - https://attack.mitre.org/techniques/T1059/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.execution
+  - attack.t1059
+logsource:
+  service: honeytrap
+detection:
+  command:
+    event.action: command
+  condition: command
+falsepositives:
+  - Somebody of us who tries the honeypot.
+level: medium

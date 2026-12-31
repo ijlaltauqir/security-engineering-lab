@@ -1,0 +1,22 @@
+title: The honeypot does not work
+id: c0eaf89a-b5c3-4416-9ead-ac989a7f07e1
+status: experimental
+description: >
+  There was an error in a trap, or the honeypot has stopped, but nobody told it to. Maybe an attacker
+  has found a mistake in it, or its log is full.
+author: ijlaltauqir
+date: 2026-12-31
+logsource:
+  service: honeytrap
+detection:
+  error:
+    event.action: error
+  stopped:
+    event.action: stopped
+  # Ctrl+C, or "docker stop".
+  wanted:
+    labels.reason: signal
+  condition: error or (stopped and not wanted)
+falsepositives:
+  - The disk is full for another reason.
+level: medium

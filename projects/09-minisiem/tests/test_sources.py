@@ -69,6 +69,18 @@ def test_other_computers_only_with_a_list(load, address):
     assert not source.allows("192.0.2.8")
 
 
+def test_the_log_of_the_honeypot(load):
+    [source] = load('[a]\nfile = "/log/events.jsonl"\nformat = "honeytrap"')
+    assert source.format == "honeytrap"
+
+
+@pytest.mark.parametrize("name", ["netsentry", "Honeytrap", "", 1])
+def test_a_format_that_does_not_exist(load, name):
+    # netsentry writes one report for a capture. This is for "add", and not for "collect".
+    with pytest.raises(SettingsError, match="one of: syslog, json, honeytrap"):
+        load(f'[a]\nfile = "/a"\nformat = {name!r}')
+
+
 def test_more_than_one(load):
     text = """
     [a]

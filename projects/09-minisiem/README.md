@@ -4,10 +4,84 @@ A small SIEM (*security information and event management*): one place for the ev
 often in more than one log. Somebody tries passwords on one server, logs in, downloads a program, and this program asks
 for a strange name in the DNS. In four logs with four formats, nobody sees that this is one story.
 
-Ready are: how an event looks, where it is stored, how to find it, when it is deleted, how it is collected from log
-files, syslog and other programs, also over HTTP with a key for each program, how Sigma rules find an attack in it, how
-these rules are tested, how many events become one alert, and a [dashboard](#dashboard) for the people who work with them. The last part is in
-the [roadmap](../../ROADMAP.md): the connection to the other projects.
+minisiem collects events from log files, syslog and HTTP, brings them into one form, and stores them. [Rules](#rules) find attacks in them,
+many events become one [alert](#alerts), and people work with the alerts in a [dashboard](#dashboard). Three other projects of this repository are its
+[eyes](#the-other-projects): loghunter, netsentry and honeytrap.
+
+## The demo
+
+This needs Docker, and nothing else. The first time, it takes some minutes:
+
+```console
+$ cd projects/09-minisiem/demo
+$ docker compose up --build --detach
+$ docker compose ps --all --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
+SERVICE     STATUS                      PORTS
+alerts      Up 25 seconds
+attacker    Exited (0) 24 seconds ago
+collect     Up 26 seconds (healthy)
+dashboard   Up 25 seconds               127.0.0.1:8515->8515/tcp
+firewall    Up 28 seconds (healthy)     127.0.0.1:2222->2222/tcp, 127.0.0.1:8080->8080/tcp
+honeytrap   Up 26 seconds
+office      Exited (0) 24 seconds ago
+$ docker compose exec dashboard python -m minisiem user add ijlal --role analyst --db /siem/siem.sqlite3
+kfOyyei4qTTasFnE9erImIiX
+minisiem: this is the password of 'ijlal'. Nobody can see it a second time
+minisiem: 'ijlal' should change it after the first login, so that only he knows it
+```
+
+Open `https://127.0.0.1:8515/` and log in. The browser warns you, because nobody has signed the certificate. This is right here.
+
+![The dashboard with eight alerts. Seven of them are about the address 203.0.113.50, and one about 192.0.2.10](docs/demo.png)
+
+One person, 203.0.113.50, did all of this, and each program has seen only a part of it. (The numbers are from the picture. Yours can be different.)
+
+| When | What he did | Who saw it | Alert |
+|---|---|---|---|
+| 25 minutes ago | He looked for open ports of the server web01 | netsentry, in a capture of the network | 1 |
+| 18 minutes ago | He tried 35 passwords there, and one more was right | loghunter, in the log of web01 | 6, 7, 8 |
+| 15 minutes ago | A program on web01 (192.0.2.10) calls its master every 20 seconds | netsentry | 2 |
+| now | He found the honeypot, guessed a password, and wanted to download something | honeytrap | 3, 4 |
+| | **The same address is in all three logs** | **only minisiem** | **5** |
+
+The first three are invented ([`make_data.py`](demo/make_data.py)), and netsentry and loghunter really read them. The last one is real traffic: a small program
+([`attacker.py`](demo/attacker.py)) visits the real honeypot. This stays inside of your computer.
+
+There is also a trick in the log of web01. His user name was `root from 192.0.2.20 port 22 ssh2`, so this line has two addresses. 192.0.2.20 belongs to a colleague. minisiem did not
+believe it, and the colleague is in no alert.
+
+Now be a visitor too. After about ten seconds, there is a new alert about 203.0.113.1. This is you, because this is the address that Docker gives to your computer:
+
+```console
+$ curl -s http://127.0.0.1:8080/.env | head -1
+APP_ENV=production
+$ docker compose logs --no-log-prefix alerts | grep '^{' | tail -1 | jq -c '[.level, .title, .subject]'
+["low","Somebody visits the honeypot",{"source.ip":"203.0.113.1"}]
+$ docker compose down --volumes        # stop it, and delete everything
+```
+
+### The containers
+
+| Container | Does | Network | Can write to |
+|---|---|---|---|
+| `collect` | `collect` | none | the database |
+| `alerts` | `alert update`, every 10 seconds | none | the database |
+| `dashboard` | `dashboard` | its own. The attacker is not in it | the database, `/tmp` |
+| `office` | makes the invented data, and gives it to netsentry. Then it ends | none | the database, its data |
+| `honeytrap`, `firewall` | [project 07](../07-honeytrap#in-a-container), with all of its walls | the "internet" of the demo | the log of the honeypot |
+| `attacker` | visits the honeypot, and ends | the "internet" of the demo | nothing |
+
+- **`collect` and `alerts` have no network.** They take apart what attackers write. If somebody finds a bug there, he cannot send anything out. The dashboard shows these texts too, but your
+  browser must reach it, so it has a network, and with it a way out.
+- **The honeypot cannot reach minisiem.** They only share its log, and `collect` can only read it. So nobody can change the evidence through minisiem.
+- All of them run without root, without special rights, and with a filesystem that is read-only.
+- **An intruder in the honeypot can write into its log.** I tried it: lines that are not as expected are refused, and `health` shows it. In my first version, the dashboard waited until
+  `collect` was *healthy*. So one false line would have kept the dashboard away for an hour, after each start. Now nobody waits for this.
+- If you have a real honeypot in `projects/07-honeytrap`, its file `.env` opens the ports to the internet. The demo ignores this file, and always listens on 127.0.0.1.
+
+## The first steps
+
+Without Docker, and with only a few events:
 
 ```console
 $ python tests/samples.py events.jsonl
@@ -41,16 +115,17 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Python 3.11 or newer. SQLite comes with Python. To collect UDP, it needs Linux. It needs five other packages, four of them for parts that I
+Python 3.11 or newer. SQLite comes with Python. To collect UDP, it needs Linux. It needs six other packages, four of them for parts that I
 should not write myself: FastAPI and uvicorn for `serve` and `dashboard`, because small mistakes in a parser for HTTP are real attacks, PyYAML to
-read the rules, RE2 (`google-re2`) for regular expressions, and `argon2-cffi` for passwords. The fifth one is [passaudit](../01-passaudit), project 01 of
-this repository. It says if a new password is easy to guess.
+read the rules, RE2 (`google-re2`) for regular expressions, and `argon2-cffi` for passwords. The other two are projects of this repository.
+[passaudit](../01-passaudit) says if a new password is easy to guess, and [loghunter](../03-loghunter) understands the messages of SSH.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `add FILE... --db DB` | Stores the events of a file, one JSON object in each line. Of each file, either all good lines are stored, or none |
+| `add FILE... --format honeytrap`, `--format netsentry` | The same for the log of the honeypot, and for a report of netsentry |
 | `collect --config FILE --db DB` | Reads log files and the network all the time, until Ctrl+C |
 | `serve --db DB` | Takes events over HTTP from programs that have a key, until Ctrl+C |
 | `key add NAME --db DB`, `key list`, `key revoke NAME` | Says who may use `serve` |
@@ -89,7 +164,7 @@ minisiem: unknown field 'source.adress'
 ## Collecting logs
 
 A [settings file](examples/sources.toml) says what to read. Each source has a name, one of `file`, `udp` or `tcp`, and a
-format: `syslog` for normal log lines, or `json` for events with the names below.
+format: `syslog` for normal log lines, `json` for events with the names below, or `honeytrap` for [the log of the honeypot](#the-other-projects).
 
 ```toml
 [server-log]
@@ -125,16 +200,16 @@ $ echo '{"@timestamp": "2026-12-30T08:14:09Z", "user": "root"}' > /dev/tcp/127.0
 $ minisiem search --db siem.sqlite3 | jq -c 'del(."event.ingested")'
 {"@timestamp":"2026-12-30T08:14:09.000000Z","user.name":"root","source.ip":"198.51.100.7","minisiem.source":"programs","minisiem.sender":"127.0.0.1"}
 {"@timestamp":"2026-12-30T08:14:05.000000Z","log.syslog.priority":13,"log.level":"notice","host.name":"fw1","process.name":"filter","process.pid":7,"message":"blocked 198.51.100.7","minisiem.source":"network","minisiem.sender":"127.0.0.1"}
-{"@timestamp":"2026-12-30T08:14:01.000000Z","host.name":"web01","process.name":"sshd","process.pid":4120,"message":"Failed password for root from 198.51.100.7 port 40101 ssh2","minisiem.source":"server-log"}
+{"@timestamp":"2026-12-30T08:14:01.000000Z","host.name":"web01","process.name":"sshd","process.pid":4120,"message":"Failed password for root from 198.51.100.7 port 40101 ssh2","event.module":"sshd","event.category":["authentication"],"event.action":"ssh-failed","event.outcome":"failure","user.name":"root","source.ip":"198.51.100.7","source.port":40101,"labels.method":"password","minisiem.source":"server-log"}
 $ minisiem health --db siem.sqlite3
 SOURCE               STATE          STORED   REFUSED      LOST  LAST EVENT (UTC)      WHY
-network              ok                  1         0         0  2026-12-30 18:14:41
-programs             trouble             1         1         -  2026-12-30 18:14:41   unknown field 'user'
-server-log           ok                  1         0         -  2026-12-30 18:14:41
+network              ok                  1         0         0  2026-12-31 18:13:49
+programs             trouble             1         1         -  2026-12-31 18:13:49   unknown field 'user'
+server-log           ok                  1         0         -  2026-12-31 18:13:49
 ```
 
-The three times had three forms, and now they are the same. The fourth line had a wrong name, so its sender must be
-repaired. `health` shows this, and ends with the exit code 1.
+The three times had three forms, and now they are the same. The line of `sshd` was only a text, and now it has fields such as `source.ip`. The fourth line had a wrong
+name, so its sender must be repaired. `health` shows this, and ends with the exit code 1.
 
 `host.name` is only what the sender says about itself. `minisiem.sender` is the address where it really came from (with UDP,
 even this can be false).
@@ -208,6 +283,7 @@ I measured it on a small server with two processors:
 | | |
 |---|---|
 | `file` or `tcp`, 100,000 lines | 15 seconds, 61 MB of memory. All are stored |
+| `file`, 100,000 lines of `sshd`, which loghunter reads | 21 seconds, 85 MB of memory. All are stored |
 | `udp`, 100,000 datagrams, 5,000 each second | all are stored |
 | `udp`, 100,000 datagrams at once (0.5 seconds) | 14,179 are stored, and 85,821 are counted as lost |
 
@@ -299,6 +375,46 @@ I measured it on a small server with two processors:
 
 In both cases, `--per-minute` was very high. With the normal limit, one key can send 2,000 events in a second.
 
+## The other projects
+
+Each of them sees something that minisiem alone does not see:
+
+| Project | What it gives | How it gets into minisiem |
+|---|---|---|
+| [loghunter](../03-loghunter) | It understands the messages of `sshd`: who, from where, and did it work? | By itself. minisiem uses it for every syslog line from `sshd`, from files and from the network |
+| [honeytrap](../07-honeytrap) | Everything that a client does in the honeypot | `format = "honeytrap"` in the settings of `collect`, or `add --format honeytrap` |
+| [netsentry](../06-netsentry) | Port scans, ARP spoofing, DNS tunnels, beacons and passwords without encryption, in a capture | `add --format netsentry`, once for each capture |
+
+```console
+$ netsentry detect --format json office.pcapng > report.json
+$ minisiem add report.json --format netsentry --db siem.sqlite3
+minisiem: 'report.json': 3 events stored
+```
+
+They have their own names for everything, and [`sshd.py`](src/minisiem/sshd.py) and [`tools.py`](src/minisiem/tools.py) turn them into ours. After this, all events go through the same check as events from
+outside. None of these tools is trusted, because all of them write down what attackers send.
+
+**loghunter is not a second program here.** It could read `auth.log` itself and write its results into another file. But then, somebody would have to remember what is already done, and after a
+crash, lines would be missing or be there twice. `collect` has solved this already. So minisiem only asks loghunter what a message means.
+
+| Message of `sshd` | What the event says |
+|---|---|
+| A login, or an attempt | `event.outcome` is `success` or `failure`, with `user.name` and `source.ip` |
+| `message repeated 4 times: [ Failed password ... ]` | Four events. Normally, rsyslog on Ubuntu writes this. If it were one, five attempts would be two events, and the rule that waits for five would be silent |
+| `Invalid user`, `Partial`, `Failed none` | No `event.outcome`, because these are no attempts. If they were a `failure`, one attempt would count twice |
+| Two addresses, and nobody knows which one is false | `labels.not_understood` says why, and there is a rule for it. The text stays |
+
+**The passwords stay in the honeypot.** Its log has real ones, from people who tried the wrong server. A SIEM is read by many people and kept for a long time, so `password` and `bait` are not copied. If the
+password was in the address (`/login?password=...`), everything after the `?` is left out. The line `data` has everything that a client sent, so it is not copied at all. For all of this, look into the original log.
+
+**A quiet honeypot and a dead one look the same.** But honeytrap writes every minute that it is alive. With `silent_minutes = 5`, `health` shows after five minutes that it has stopped.
+
+**netsentry must give the whole report.** Its normal output has one line for each alert, and `add` refuses it: these lines do not say if the whole capture was read. A report does, so there is always one event about
+the capture, and a rule for the case that a part of it is missing. Of a report with a mistake, nothing is stored.
+
+**An attacker must not choose if his event is stored.** I looked for values that he can choose and minisiem would refuse, and found one with the real honeypot: in SSH, "please connect me to port 4,294,967,295" is
+possible. This is no port, so the event would have been refused, and with it his attempt. Now it is stored, and the number is in `labels.port`.
+
 ## How an event looks
 
 One program writes `rhost`, another one `src_ip`, and the third one `client`. A rule would have to know all of them. So
@@ -369,17 +485,30 @@ The `condition` puts the searches together. With the events from the beginning:
 ```console
 $ minisiem check-rules rules
 LEVEL          ATT&CK               ALERT  RULE
+high           T1557.002            no     ARP spoofing
+medium         T1071                yes    Program that calls home regularly
+medium                              yes    A capture could not be read completely
+medium         T1040                yes    Password without encryption
 medium         T1027                yes    Command line that is too long for minisiem
+high           T1071.004            yes    Data in DNS questions
 medium         T1105                yes    Download to a folder for temporary files
+medium         T1059                yes    Commands in the honeypot
+low            T1595                no     Contact with the honeypot
+medium                              yes    The honeypot does not work
+low            T1046                yes    Port scan
 low            T1110                no     Failed SSH login
 informational  T1078                no     SSH login
+medium                              yes    SSH message that nobody understands
+high           T1557.002            yes    A computer says that it is another one
+low            T1595                yes    Somebody visits the honeypot
+high           T1595                yes    The same address in two different logs
 medium         T1110.001            yes    Many failed SSH logins from one address
 medium         T1110.003            yes    Failed SSH logins of many users from one address
 high           T1110.001 T1078      yes    SSH login after many failed ones
-minisiem: rules that can be used: 7
+minisiem: rules that can be used: 20
 $ minisiem detect rules --db siem.sqlite3 | jq -c '[.event_id, .rule.level, .rule.title, .event."user.name"]'
-minisiem: rules that can be used: 7
-minisiem: correlations that are not used here, but only in 'alert update': 3
+minisiem: rules that can be used: 20
+minisiem: correlations that are not used here, but only in 'alert update': 6
 minisiem: events checked: 8, matches: 6
 [1,"low","Failed SSH login","admin"]
 [2,"low","Failed SSH login","root"]
@@ -437,6 +566,9 @@ make four attempts at 8:09 and four at 8:11, and nobody would see eight.
 **A correlation can use another one.** [`rules/ssh_login_after_many_failed.yml`](rules/ssh_login_after_many_failed.yml) looks for "many failed logins"
 first, and then for a login that works, from the same address. This is the alert that somebody should read first.
 
+**A correlation can look at more than one kind of log.** [`rules/one_address_in_two_logs.yml`](rules/one_address_in_two_logs.yml) counts how many different logs have the same address in one day: failed logins, the honeypot,
+and port scans. Two are enough. Each of these alone happens all day on the internet, so their level is `low`. Together, they are `high`.
+
 **Events do not always arrive in the right order.** A computer was offline, and sends its log an hour later. So the window goes by the time in the
 event. A late event can also complete a window that ends after it.
 
@@ -459,17 +591,13 @@ password`, the rule is silent for ever, and silence looks like a quiet day. So a
 ```
 
 ```console
-$ minisiem test-rules rules
-RESULT   MATCH  NO MATCH  RULE
-ok           1         1  Command line that is too long for minisiem
-ok           7         8  Download to a folder for temporary files
-ok           4         5  Failed SSH login
-ok           3         5  SSH login
+$ minisiem test-rules rules | tail -4
+minisiem: rules that can be used: 20
+minisiem: rules that pass their tests: 20
+ok           3         4  The same address in two different logs
 ok           2         3  Many failed SSH logins from one address
 ok           1         3  Failed SSH logins of many users from one address
 ok           2         4  SSH login after many failed ones
-minisiem: rules that can be used: 7
-minisiem: rules that pass their tests: 7
 ```
 
 Now somebody writes `contains` for `startswith` in this rule. `check-rules` is content, because it is still a correct rule. `test-rules` is not:
@@ -565,7 +693,8 @@ for the fields. Our own names are always possible too.
 
 - The product is `linux`, `macos` or `windows`. It is compared with `host.os.type`. Many programs do not send this field. Their events
   are checked too, because if a rule ignored them, nobody would notice. This can give false alarms.
-- The service is `sshd`, `sudo`, `cron` or `auditd`. It is compared with `event.module` and, for syslog, with `process.name`.
+- The service is `sshd`, `sudo`, `cron` or `auditd`. It is compared with `event.module` and, for syslog, with `process.name`. `honeytrap` and `netsentry` are possible too. They
+  are not from Sigma, so another SIEM needs a small change for these rules.
 
 ### How an attacker could hide from a rule
 
@@ -596,7 +725,7 @@ $ python tests/samples.py attack.jsonl attack
 $ minisiem add attack.jsonl --db siem.sqlite3
 minisiem: 'attack.jsonl': 204 events stored
 $ minisiem alert update rules --db siem.sqlite3 | jq -c '[.id, .level, .title, .events]'
-minisiem: rules that can be used: 7
+minisiem: rules that can be used: 20
 minisiem: events checked: 212, alerts with new events: 4
 minisiem: alerts that are new or open again: 4
 [1,"medium","Download to a folder for temporary files",1]
@@ -621,7 +750,7 @@ minisiem: events: 197, from 2026-12-30 08:15:44 to 2026-12-30 08:19:01
 So he has the password of `backup`. (Alert 4 has 197 events, because the fifth attempt is the first one that makes "many".) The attacker from the beginning of this page is not
 in alert 2. He needed only four attempts, and the limit is five. But alert 1 is about him.
 
-`alert update` only checks what is new. So run it again and again, for example every minute with `cron`. It writes the alerts that are new or open again to standard
+`alert update` only checks what is new. So run it again and again, for example every minute with `cron`, or in a loop as in [the demo](demo/compose.yaml). It writes the alerts that are new or open again to standard
 output, one line of JSON for each. Another program can send them to somebody.
 
 ### One attack, one alert
@@ -809,7 +938,7 @@ And with 200,000 of the events from the example:
 | `detect` with 3 rules | 3.4 seconds, 31 MB of memory |
 | `detect` with 100 rules | 59 seconds, 32 MB of memory |
 
-`alert update` with our 7 rules, also with 200,000 events, 10 in each second:
+`alert update` with the 7 rules for SSH and downloads, also with 200,000 events, 10 in each second:
 
 | | |
 |---|---|
@@ -819,9 +948,20 @@ And with 200,000 of the events from the example:
 
 ## Limits
 
-- From a syslog line, it takes the time, the computer, the program and its number. What is inside of the message stays text:
-  `source.ip` is empty for `Failed password for root from 198.51.100.7`. `loghunter` can read these messages, and the last task
-  of this project connects them.
+- From a syslog line, it takes the time, the computer, the program and its number. Only the login messages of `sshd` are understood completely. For all other programs, what is
+  inside of the message stays text, so `source.ip` is empty.
+- In syslog, every user of a computer can write false lines with the name `sshd`: `logger -t sshd "Accepted password for root from ..."`. loghunter knows the real writer only from journald, and minisiem
+  does not read its format.
+- A line for more than 100 repeated attempts gives 100 events. The real number is in `labels.repeated`.
+- `Partial` means that a password or a key was right, and only the second factor is missing. The event is stored, but no rule looks for it.
+- The passwords in the honeypot are not copied, but what somebody types into the wrong field is: a password as a user name, or in a command.
+- honeytrap gives each visitor another false password, and can see if somebody else uses it. minisiem cannot, because it does not get the passwords.
+- netsentry and honeytrap must be on this computer, or somebody must bring their files here. In the demo, they share a folder. `serve` only knows events in our own form.
+- netsentry works with finished captures. Between the attack and the alert, somebody must stop the capture and run it.
+- If the same report is added twice, its events are there twice. An alert then has more events, but it is still one alert.
+- A scan from a whole IPv6 network has no `source.ip`, so no correlation can connect it with other logs.
+- The rule for two logs is easy to avoid with another address for each step. And many people behind one address, such as an office, can look like one attacker.
+- The demo is for one computer. The images are not signed, and nobody updates them by itself.
 - `health` knows sources, and not computers. If ten servers send to one port and one of them is silent, nobody sees it. Give an
   important server its own port.
 - With `tcp` in `collect`, there is no answer that an event is stored. What is still on the way when minisiem or the network stops
@@ -875,7 +1015,7 @@ And with 200,000 of the events from the example:
 - Rules need events with the right fields. If a program sends `process.command_line` without `event.category: process`, the rules for
   `process_creation` do not see it, and there is no message.
 - `test-rules` is only as good as the events. If I believe something wrong about a log, it is wrong in the rule and in its events, and the test
-  passes. Events of a real program are better than invented ones. All events in `rules/` are invented.
+  passes. Events of a real program are better than invented ones. The events in `rules/` are invented, but those for the honeypot and netsentry have the form of real ones.
 - Every search needs an event, but not every value in it. If a search has a list of ten words, one of them is enough for `test-rules`.
 - `detect` and `alert update` do not ask if a rule has passed its tests.
 - `test-rules` needs a correlation and its rules together, so give it the folder and not one file.
@@ -903,7 +1043,12 @@ And with 200,000 of the events from the example:
 
 ```bash
 ../../scripts/check.sh 09-minisiem
+MINISIEM_CONTAINER=1 .venv/bin/pytest tests/test_demo.py     # also starts the demo. This needs Docker
 ```
+
+For the other projects, the tests use the real programs and no copies of their output: they run netsentry with the captures from its own tests, and start the HTTP trap of honeytrap and visit it. So if somebody
+changes a name there, a test here fails. One test goes the whole way of the demo without Docker. With Docker, others look at the walls: they try to connect from one container to the others, try to write into eight folders, write a
+false line into the log of the honeypot, and start everything a second time. CI runs all of them.
 
 The tests kill the program while it writes, fill the database, write from two sides at the same time, and look for deleted
 names in the bytes of the files. One test compares 300 searches with a simple loop over all events. It found a real

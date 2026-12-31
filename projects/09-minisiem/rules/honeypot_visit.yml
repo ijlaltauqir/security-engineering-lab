@@ -1,0 +1,23 @@
+title: Somebody visits the honeypot
+name: honeypot_visit
+id: b67b9263-c138-4656-87c6-a84a54180740
+status: experimental
+description: >
+  Nobody has a reason to be there. One address gives one alert, also if it tries a thousand users.
+references:
+  - https://attack.mitre.org/techniques/T1595/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.reconnaissance
+  - attack.t1595
+correlation:
+  type: event_count
+  rules: honeypot_event
+  group-by: source.ip
+  timespan: 1h
+  condition:
+    gte: 1
+falsepositives:
+  - Our own scanner, or somebody who mistyped an address.
+level: low

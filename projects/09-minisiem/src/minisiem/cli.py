@@ -23,7 +23,7 @@ from pathlib import Path
 from minisiem import __version__, alerts, audit, keys
 from minisiem.collect import Collector, open_socket
 from minisiem.health import judge, load_health
-from minisiem.reader import Summary, read_events
+from minisiem.reader import FILE_FORMATS, Summary, read_events
 from minisiem.rule_tests import file_for, find_lost_files, try_correlation, try_rule
 from minisiem.rules import Loaded, Rule, detect, load_rules
 from minisiem.schema import SchemaError, time
@@ -77,6 +77,13 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     to_add.add_argument("files", type=Path, nargs="+", metavar="FILE", help="a file with events")
+    to_add.add_argument(
+        "--format",
+        choices=FILE_FORMATS,
+        default="json",
+        help="json: events (default). honeytrap: the log of the honeypot. netsentry: the output "
+        "of 'netsentry detect --format json'",
+    )
 
     to_collect = commands.add_parser(
         "collect",
@@ -413,7 +420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         create = args.command == "add" or is_new
         with closing(open_database(args.db, create=create)) as db:
             if args.command == "add":
-                return add_files(db, args.files, args.max_mb * MEGABYTE)
+                return add_files(db, args.files, args.format, args.max_mb * MEGABYTE)
             if args.command == "key":
                 if args.action == "add":
                     return add_key(db, args.name)
@@ -444,13 +451,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     return EXIT_FAILED
 
 
-def add_files(db: sqlite3.Connection, files: Sequence[Path], max_bytes: int) -> int:
+def add_files(db: sqlite3.Connection, files: Sequence[Path], format: str, max_bytes: int) -> int:
     code = EXIT_OK
     for path in files:
         summary = Summary()
         try:
             with open(path, "rb") as file:
-                count = add(db, read_events(file, summary, now), max_bytes)
+                count = add(db, read_events(file, summary, now, format), max_bytes)
         except OSError as error:
             say(f"cannot read {str(path)!a}: {error.strerror}. Nothing of it is stored")
             return EXIT_FAILED

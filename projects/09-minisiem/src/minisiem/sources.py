@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 Network = IPv4Network | IPv6Network
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-FORMATS = ("syslog", "json")
+FORMATS = ("syslog", "json", "honeytrap")
 KINDS = ("file", "tcp", "udp")
 KNOWN = (*KINDS, "format", "allow", "zone", "silent_minutes")
 THIS_COMPUTER = (ip_network("127.0.0.0/8"), ip_network("::1"))
@@ -85,7 +85,7 @@ def _read_source(name: str, table: object) -> Source:
     if len(kinds) != 1:
         raise SettingsError(f"needs exactly one of: {', '.join(KINDS)}")
     if table.get("format") not in FORMATS:
-        raise SettingsError(f"needs a format: {' or '.join(FORMATS)}")
+        raise SettingsError(f"needs a format, one of: {', '.join(FORMATS)}")
     [kind] = kinds
     common = {
         "name": name,

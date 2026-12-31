@@ -1,0 +1,22 @@
+title: Data in DNS questions
+id: 76bbfb53-10f8-4664-9404-ccc983fde4b3
+status: experimental
+description: >
+  netsentry has found a DNS tunnel. A program on this computer sends data out, in a way that nearly
+  every firewall allows.
+references:
+  - https://attack.mitre.org/techniques/T1071/004/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.command-and-control
+  - attack.t1071.004
+logsource:
+  service: netsentry
+detection:
+  tunnel:
+    event.action: dns_tunnel
+  condition: tunnel
+falsepositives:
+  - Some virus scanners ask for the hash of a file in this way.
+level: high

@@ -74,6 +74,9 @@ SERVICES = {
     # Since OpenSSH 9.8, another program handles the login.
     "sshd": ["sshd", "sshd-session", "sshd-auth"],
     "sudo": ["sudo"],
+    # Not from Sigma. These are other projects of this repository.
+    "honeytrap": ["honeytrap"],
+    "netsentry": ["netsentry"],
 }
 
 

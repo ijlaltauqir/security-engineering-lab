@@ -23,10 +23,10 @@ jobs:
           python-version: "3.12"
       - run: ./scripts/check.sh
 
-  # The same checks for honeytrap, and also the tests that build its containers and attack them.
+  # The same checks for the projects with containers, and also the tests that build and attack them.
   containers:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,3 +37,6 @@ jobs:
       - run: ./scripts/check.sh 07-honeytrap
         env:
           HONEYTRAP_CONTAINER: "1"
+      - run: ./scripts/check.sh 09-minisiem
+        env:
+          MINISIEM_CONTAINER: "1"

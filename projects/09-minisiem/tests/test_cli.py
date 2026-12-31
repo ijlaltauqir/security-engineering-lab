@@ -67,6 +67,25 @@ def test_a_file_without_a_mistake(db, tmp_path, capsys):
     assert capsys.readouterr().err == f"minisiem: {str(good)!r}: 1 events stored\n"
 
 
+def test_add_the_log_of_the_honeypot(db, capsys):
+    log = str(Path(__file__).parent / "honeypot.jsonl")
+    assert main(["add", log, "--format", "honeytrap", "--db", db]) == 0
+    assert capsys.readouterr().err == f"minisiem: {log!r}: 24 events stored\n"
+    # As normal events, it is wrong, and nothing is stored.
+    assert main(["add", log, "--db", db]) == 1
+    assert "0 events stored" in capsys.readouterr().err
+
+
+def test_add_a_report_that_is_none(db, tmp_path, capsys):
+    path = tmp_path / "report.json"
+    path.write_text('{"alert": "beacon"}\n')
+    assert main(["add", str(path), "--format", "netsentry", "--db", db]) == 1
+    err = capsys.readouterr().err
+    assert "0 events stored" in err and "netsentry detect --format json" in err
+    with pytest.raises(SystemExit):
+        main(["add", str(path), "--format", "syslog", "--db", db])
+
+
 @pytest.mark.parametrize(
     ("arguments", "found"),
     [
@@ -761,7 +780,8 @@ def test_detect(full, capsys):
     }
     assert found[5]["event"]["user.name"] == "deploy"
     # It must say that a part of the rules does nothing here.
-    unused = "minisiem: correlations that are not used here, but only in 'alert update': 3"
+    count = sum("\ncorrelation:" in path.read_text() for path in Path(RULES).glob("*.yml"))
+    unused = f"minisiem: correlations that are not used here, but only in 'alert update': {count}"
     assert err.splitlines()[-2:] == [unused, "minisiem: events checked: 8, matches: 6"]
 
 

@@ -1,0 +1,23 @@
+title: A computer says that it is another one
+id: 68c383b7-9561-4b39-8c40-e6e76243b0f0
+status: experimental
+description: >
+  One alert for each network card. Without this rule, a second attacker would be in the alert of
+  the first one.
+references:
+  - https://attack.mitre.org/techniques/T1557/002/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.credential-access
+  - attack.t1557.002
+correlation:
+  type: event_count
+  rules: arp_spoofing
+  group-by: source.mac
+  timespan: 1h
+  condition:
+    gte: 1
+falsepositives:
+  - Two routers that share one address, for the case that one of them breaks.
+level: high

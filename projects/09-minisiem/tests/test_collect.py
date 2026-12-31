@@ -18,11 +18,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from minisiem import collect, health
+from minisiem import collect, health, reader
 from minisiem.collect import Buffer, Collector, Entry, open_socket
 from minisiem.health import Health, judge, load_health
 from minisiem.sources import Source
 from minisiem.storage import open_database
+from minisiem.tools import NOT_COPIED
 
 BIG = 1_000_000_000
 AT = "2026-12-30T08:14:01Z"
@@ -212,6 +213,80 @@ async def test_a_long_syslog_message_is_cut_and_not_refused(db):
 
 
 @in_loop
+async def test_one_line_can_be_several_events(db):
+    login = "Failed password for root from 198.51.100.7 port 40101 ssh2"
+    many = f"<38>1 {AT} web01 sshd 7 - - message repeated 4 times: [ {login}]\n".encode()
+    async with running(db, source("tcp")) as run:
+        await send(run.at["a"], many + line("next"))
+        await until(lambda: len(events(db)) == 5)
+    *attempts, _ = events(db)
+    assert {each["source.ip"] for each in attempts} == {"198.51.100.7"}
+    # Where it came from is in every one of them.
+    assert {each["minisiem.source"] for each in attempts} == {"a"}
+    assert {each["minisiem.sender"] for each in attempts} == {"127.0.0.1"}
+    assert load_health(db)["a"].stored == 5
+
+
+@in_loop
+async def test_a_line_with_many_events_needs_more_room(db, monkeypatch):
+    # The buffer has a limit in bytes. If this line counted only once, a sender could use a hundred
+    # times more memory than the limit allows.
+    login = "Failed password for root from 198.51.100.7 port 40101 ssh2"
+    many = f"<38>1 {AT} web01 sshd 7 - - message repeated 100 times: [ {login}]\n".encode()
+    sizes = {}
+    async with running(db, source("tcp")) as run:
+        put = run.it._buffer.put
+
+        async def watch(entry):
+            sizes[len(entry.events)] = entry.size
+            await put(entry)
+
+        monkeypatch.setattr(run.it._buffer, "put", watch)
+        await send(run.at["a"], many + line("one") + b"\n")
+        await until(lambda: len(events(db)) == 101)
+    length = len(many) - 1
+    assert sizes[100] == 100 * (length + collect.EVENT_BYTES)
+    assert sizes[1] == len(line("one")) + collect.EVENT_BYTES
+    assert sizes[0] == collect.EVENT_BYTES  # the end of the connection
+
+
+HONEYPOT = (Path(__file__).parent / "honeypot.jsonl").read_bytes()
+
+
+@in_loop
+async def test_the_log_of_the_honeypot(db, tmp_path):
+    log = tmp_path / "events.jsonl"
+    pot = source("file", "honeytrap", path=log)
+    lines = HONEYPOT.splitlines(keepends=True)
+    log.write_bytes(b"".join(lines[:20]))
+    async with running(db, pot):
+        await until(lambda: events(db))
+    # The end of the first part is a line that is not copied. It must not be read again.
+    before = len(events(db))
+    with log.open("ab") as file:
+        file.write(b"".join(lines[20:]) + b"rubbish from an intruder\n")
+    async with running(db, pot) as run:
+        await until(lambda: load_health(db)["a"].refused == 1)
+    expected = [each for each in map(json.loads, lines) if each["event"] not in NOT_COPIED]
+    assert [each["event.action"] for each in events(db)] == [each["event"] for each in expected]
+    assert 0 < before < len(expected)
+    assert run.said == ["[a] not valid JSON"]
+    assert load_health(db)["a"].stored == len(expected)
+
+
+@in_loop
+async def test_lines_that_are_not_copied_are_no_trouble(db, tmp_path):
+    log = tmp_path / "events.jsonl"
+    data = b'{"time": "2026-12-30T08:00:00Z", "event": "data", "id": "x", "data": "secret"}\n'
+    log.write_bytes(data * 3)
+    async with running(db, source("file", "honeytrap", path=log)) as run:
+        await until(lambda: load_health(db)["a"].place is not None)
+        await until(lambda: load_health(db)["a"].place.position == 3 * len(data))
+    now = load_health(db)["a"]
+    assert (now.stored, now.refused, now.trouble, run.said) == (0, 0, "", [])
+
+
+@in_loop
 async def test_a_connection_that_breaks_in_the_middle_of_a_line(db):
     async with running(db, source("tcp")) as run:
         sock = socket.create_connection(run.at["a"])
@@ -245,8 +320,8 @@ async def test_a_bug_does_not_stop_the_others(db, tmp_path, monkeypatch, kind):
             raise ZeroDivisionError
         return parse_syslog(data, now, zone)
 
-    parse_syslog = collect.parse_syslog
-    monkeypatch.setattr(collect, "parse_syslog", broken)
+    parse_syslog = reader.parse_syslog
+    monkeypatch.setattr(reader, "parse_syslog", broken)
     log = tmp_path / "app.log"
     log.touch()
     more = {"path": log} if kind == "file" else {}

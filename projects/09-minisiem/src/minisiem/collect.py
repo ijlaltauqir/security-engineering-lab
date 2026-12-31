@@ -39,11 +39,10 @@ from minisiem.health import (
     save_rows,
     to_rows,
 )
-from minisiem.reader import parse_line
-from minisiem.schema import Event, SchemaError, address, format_time, parse_event
+from minisiem.reader import understand
+from minisiem.schema import Event, SchemaError, address, format_time
 from minisiem.sources import Source
 from minisiem.storage import insert, writing
-from minisiem.syslog import parse_syslog
 
 CHUNK = 64 * 1024
 MOST_BYTES = 32 * 1024 * 1024
@@ -71,7 +70,7 @@ class Entry:
 
     source: str
     size: int
-    event: Event | None = None
+    events: Sequence[Event] = ()  # mostly one
     refused: str = ""  # why it is no event
     place: Place | None = None
 
@@ -266,10 +265,10 @@ class Collector:
     async def _put(
         self, source: Source, line: bytes, sender: str = "", place: Place | None = None
     ) -> None:
-        event, refused = None, ""
+        events, refused = [], ""
         if line.strip():
             try:
-                event = self._parse(source, line)
+                events = self._parse(source, line)
             except SchemaError as error:
                 refused = str(error)
             except Exception as error:
@@ -277,23 +276,22 @@ class Collector:
                 # all other sources with it.
                 place_of_bug = traceback.extract_tb(error.__traceback__)[-1]
                 refused = f"a bug: {type(error).__name__} in {place_of_bug.name}"
-            else:
+            for event in events:
                 event["minisiem.source"] = source.name
                 if sender:
                     event["minisiem.sender"] = sender
         # Also an empty line has an entry, because of its place.
-        await self._buffer.put(Entry(source.name, len(line) + EVENT_BYTES, event, refused, place))
+        size = max(1, len(events)) * (len(line) + EVENT_BYTES)
+        await self._buffer.put(Entry(source.name, size, events, refused, place))
 
     async def _put_refused(self, source: Source, why: str) -> None:
         await self._buffer.put(Entry(source.name, EVENT_BYTES, refused=why))
 
-    def _parse(self, source: Source, line: bytes) -> Event:
-        now = self._clock()
-        if source.format == "syslog":
-            return parse_event(parse_syslog(line, now, source.zone), now)
-        if len(line) > LONGEST:
+    def _parse(self, source: Source, line: bytes) -> list[Event]:
+        # A syslog message that is cut off is still a text. Half of a JSON object is nothing.
+        if source.format != "syslog" and len(line) > LONGEST:
             raise SchemaError(f"a line with more than {LONGEST:,} bytes")
-        return parse_line(line, now)
+        return understand(line, source.format, self._clock(), source.zone)
 
     # --- the database
 
@@ -322,7 +320,7 @@ class Collector:
         for entry in entries:
             self._count(entry)
         self._count_lost()
-        events = [entry.event for entry in entries if entry.event is not None]
+        events = [event for entry in entries for event in entry.events]
         failed = False
         while True:
             now = self._clock()
@@ -360,9 +358,9 @@ class Collector:
 
     def _count(self, entry: Entry) -> None:
         health = self._health[entry.source]
-        if entry.event is not None:
-            health.stored += 1
-            health.last_event = str(entry.event["event.ingested"])
+        if entry.events:
+            health.stored += len(entry.events)
+            health.last_event = str(entry.events[-1]["event.ingested"])
         elif entry.refused:
             health.refused += 1
             self._note(health, entry.source, entry.refused)

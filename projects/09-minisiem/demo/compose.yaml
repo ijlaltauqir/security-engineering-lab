@@ -1,0 +1,139 @@
+# docker compose up --build --detach
+#
+# The whole way of an attack: a server and a network with invented traces, a real honeypot with a real
+# visitor, and minisiem, which gets all of it. The README explains it.
+name: minisiem-demo
+
+# "firewall" and "honeytrap" from project 07, with all of their walls.
+include:
+  - path: ../../07-honeytrap/compose.yaml
+    env_file: honeytrap.env
+
+# The same for all parts of minisiem. Each one is its own container, with only what it needs.
+x-minisiem: &minisiem
+  image: minisiem-demo
+  build: &build
+    context: ..
+    dockerfile: demo/Dockerfile
+    target: minisiem
+    additional_contexts: &contexts
+      passaudit: ../../01-passaudit/src
+      loghunter: ../../03-loghunter/src
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ipc: none
+  mem_limit: 256m
+  pids_limit: 32
+  restart: unless-stopped
+
+services:
+  # Reads the logs of others, so it reads what attackers write. It has no network at all.
+  collect:
+    <<: *minisiem
+    command: [collect, --config, /sources.toml, --db, /siem/siem.sqlite3]
+    network_mode: none
+    volumes:
+      - ./sources.toml:/sources.toml:ro
+      - siem:/siem
+      - office:/data:ro
+      # Only for reading. The original log is the evidence.
+      - log:/log:ro
+    depends_on: [honeytrap]
+    # For "docker compose ps". No other container may wait for it: an intruder in the honeypot can write
+    # rubbish into the log, and this makes it "unhealthy". Then the dashboard would not start.
+    healthcheck:
+      test: [CMD, python, -m, minisiem, health, --db, /siem/siem.sqlite3]
+      interval: 30s
+      retries: 1
+      start_period: 60s
+      start_interval: 2s
+
+  # Compares the new events with the rules, again and again.
+  alerts:
+    <<: *minisiem
+    entrypoint: [sh, -c]
+    command:
+      - while sleep 10; do python -m minisiem alert update rules --db /siem/siem.sqlite3; done
+    network_mode: none
+    volumes: [siem:/siem]
+    depends_on: [collect]
+
+  dashboard:
+    <<: *minisiem
+    entrypoint: [sh, -c]
+    # Without encryption, minisiem does not listen on another address than 127.0.0.1. And in a
+    # container, nobody can reach that one. So each start makes a new certificate. Nobody has signed
+    # it, and the browser warns you.
+    command:
+      - >-
+        umask 077 &&
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30
+        -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1
+        -keyout /tmp/key.pem -out /tmp/certificate.pem 2>/dev/null &&
+        until test -s /siem/siem.sqlite3; do sleep 1; done &&
+        exec python -m minisiem dashboard --listen 0.0.0.0:8515 --name 127.0.0.1
+        --tls-cert /tmp/certificate.pem --tls-key /tmp/key.pem --db /siem/siem.sqlite3
+    # Not the network of the honeypot, because the attacker is there.
+    networks: [people]
+    ports: ["127.0.0.1:8515:8515"]
+    tmpfs: [/tmp]
+    volumes: [siem:/siem]
+    depends_on: [collect]
+
+  # The invented part: the log of a server, and a capture of its network. It ends when this is done.
+  office:
+    <<: *minisiem
+    image: minisiem-demo-office
+    build:
+      <<: *build
+      target: office
+      additional_contexts:
+        <<: *contexts
+        netsentry: ../../06-netsentry/src
+        captures: ../../06-netsentry/tests
+    entrypoint: [sh, -c]
+    # Only once. A second "docker compose up" would store the same report again.
+    command:
+      - |
+        test -e /data/report.json && exit 0
+        python make_data.py /data || exit 1
+        python -m netsentry detect --format json /data/office.pcapng > /data/report.json
+        python -m minisiem add --format netsentry /data/report.json --db /siem/siem.sqlite3
+    network_mode: none
+    restart: "no"
+    volumes:
+      - siem:/siem
+      - office:/data
+    depends_on: [honeytrap]
+
+  # Visits the honeypot, and ends. This is real traffic, but only inside of this computer.
+  attacker:
+    build:
+      context: ../../07-honeytrap
+      target: honeytrap
+    entrypoint: [python, /attacker.py, firewall, "8080", "2222"]
+    environment: {USER: attacker}    # the SSH client asks for it, and the image has no name for 10001
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ipc: none
+    volumes: ["./attacker.py:/attacker.py:ro"]
+    networks:
+      default:
+        ipv4_address: 203.0.113.50
+    depends_on: [honeytrap]
+
+networks:
+  # The "internet" of the demo. These addresses are only for documentation (RFC 5737), so nobody real
+  # has one. The honeypot sees them, and they fit to the invented log.
+  default:
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
+  people:
+
+volumes:
+  siem:
+  office:

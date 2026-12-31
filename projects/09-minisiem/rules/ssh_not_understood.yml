@@ -1,0 +1,17 @@
+title: SSH message that nobody understands
+id: 74bb832c-b4fa-4e92-92fd-1886b8d0a517
+status: experimental
+description: >
+  It begins like a login, but loghunter cannot say who it was. Maybe an attacker has written a false
+  address into it. Or sshd has a new version, and then minisiem is blind for its logins.
+author: ijlaltauqir
+date: 2026-12-31
+logsource:
+  service: sshd
+detection:
+  unclear:
+    labels.not_understood|exists: true
+  condition: unclear
+falsepositives:
+  - A new version of OpenSSH with other texts.
+level: medium

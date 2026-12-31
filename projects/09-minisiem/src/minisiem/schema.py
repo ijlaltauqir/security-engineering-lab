@@ -26,6 +26,7 @@ Event = dict[str, Value]
 LONGEST_TEXT = 32_768
 # In one field, and also the labels of one event.
 MOST_VALUES = 100
+LAST_PORT = 65_535
 # No name in FIELDS has more dots.
 MOST_DOTS = 2
 # Clocks are never exactly the same.
@@ -141,7 +142,7 @@ class Field:
     many: bool = False  # a list. One value without a list is fine too
 
 
-port = Number(0, 65_535)
+port = Number(0, LAST_PORT)
 process_id = Number(0, 2**32 - 1)
 
 FIELDS = {

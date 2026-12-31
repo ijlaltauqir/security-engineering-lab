@@ -1,0 +1,4 @@
+{"match": true, "why": "a mistake in a trap", "event": {"@timestamp": "2026-12-30T08:14:01Z", "event.module": "honeytrap", "event.action": "error", "event.kind": "state", "labels.reason": "UnicodeError in _login", "source.ip": "203.0.113.50"}}
+{"match": true, "why": "nothing can be recorded any more", "event": {"@timestamp": "2026-12-30T08:14:01Z", "event.module": "honeytrap", "event.action": "stopped", "event.kind": "state", "labels.reason": "the log is full"}}
+{"match": false, "why": "somebody stopped it", "event": {"@timestamp": "2026-12-30T08:14:01Z", "event.module": "honeytrap", "event.action": "stopped", "event.kind": "state", "labels.reason": "signal"}}
+{"match": false, "why": "it is alive", "event": {"@timestamp": "2026-12-30T08:14:01Z", "event.module": "honeytrap", "event.action": "status", "event.kind": "state", "labels.trap_errors": "0"}}

@@ -1,0 +1,21 @@
+title: Program that calls home regularly
+id: 42bd6c9f-4c7a-4cee-9da4-598584237953
+status: experimental
+description: >
+  netsentry has found connections like a clock. Malware asks its master for new commands like this.
+references:
+  - https://attack.mitre.org/techniques/T1071/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.command-and-control
+  - attack.t1071
+logsource:
+  service: netsentry
+detection:
+  beacon:
+    event.action: beacon
+  condition: beacon
+falsepositives:
+  - Programs that look for updates or new mail.
+level: medium

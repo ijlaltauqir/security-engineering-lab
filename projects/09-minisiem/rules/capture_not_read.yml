@@ -1,0 +1,20 @@
+title: A capture could not be read completely
+id: 7453c647-4cca-4ea7-b8aa-3fa64e116ee1
+status: experimental
+description: >
+  netsentry could not read a part of a capture. An attack in this part is not found, so "no alert"
+  means nothing here.
+author: ijlaltauqir
+date: 2026-12-31
+logsource:
+  service: netsentry
+detection:
+  capture:
+    event.action: capture_read
+  # Not "failure". What is not a clear yes is a no.
+  complete:
+    event.outcome: success
+  condition: capture and not complete
+falsepositives:
+  - A capture that was stopped in the middle of a packet.
+level: medium

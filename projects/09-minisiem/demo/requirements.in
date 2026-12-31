@@ -1,0 +1,7 @@
+# The packages that minisiem needs, without the projects of this repository. The Dockerfile copies
+# those from their folders. A test compares this list with pyproject.toml.
+fastapi>=0.120
+uvicorn>=0.50
+PyYAML>=6.0.2
+google-re2>=1.1.20251105
+argon2-cffi>=25.1

@@ -1,0 +1,10 @@
+# What "collect" reads in the demo.
+
+[web01]
+file = "/data/auth.log"
+format = "syslog"
+
+[honeytrap]
+file = "/log/events.jsonl"
+format = "honeytrap"
+silent_minutes = 5       # the honeypot writes every minute that it is alive

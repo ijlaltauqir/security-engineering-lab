@@ -1,0 +1,23 @@
+title: Port scan
+name: port_scan
+id: 210445ba-e61d-4a2e-a882-8f549fae8f5d
+status: experimental
+description: >
+  netsentry has found a scan in a capture. Somebody wants to know which doors are open. On the
+  internet, this happens all day. But it is the first step of many attacks.
+references:
+  - https://attack.mitre.org/techniques/T1046/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.discovery
+  - attack.t1046
+logsource:
+  service: netsentry
+detection:
+  scan:
+    event.action: port_scan
+  condition: scan
+falsepositives:
+  - Our own scanner, and programs that look for printers.
+level: low

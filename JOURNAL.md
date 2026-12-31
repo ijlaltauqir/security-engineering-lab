@@ -3,6 +3,46 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-31: 09 minisiem, one attacker in three logs
+
+**Built:** loghunter, netsentry and honeytrap now feed minisiem, and `docker compose up --build --detach` in `projects/09-minisiem/demo` starts everything together. There are 13 new
+rules, so now there are 20. With this, project 09 is done. There are 2,139 tests now, before there were 2,008. 8 of them need Docker, and CI runs them.
+
+**Main idea:** each program sees only a part. netsentry sees a port scan, loghunter sees failed logins, and honeytrap sees a visitor. On the internet, each of these happens all day, so their level is
+*low*. But the same address in two of these logs is somebody who is interested in us. The rule `one_address_in_two_logs` finds this, and no single program can. This is why people have a SIEM.
+
+**How it works:** every tool has its own names, and `sshd.py` and `tools.py` turn them into ours. After this, the events go through the same check as events from strangers. loghunter does not run as a second program:
+minisiem only asks it what a message of `sshd` means. So no line is lost or there twice after a crash, because `collect` had solved this already.
+
+**Security point:** the passwords stay in the honeypot. Its log has real ones, from people who tried the wrong server, and a SIEM is read by many people. And the container that reads the texts of attackers has no
+network. If somebody finds a bug there, he cannot send anything out.
+
+**Mistakes, found by trying it:**
+
+- My demo had a hole. The dashboard waited until `collect` was *healthy*. But a false line in the log of the honeypot makes it "unhealthy" for an hour. So an intruder in the honeypot could have kept the dashboard away.
+  A test found it, because it waited for ever. Now nobody waits for this.
+- In SSH, a client can say "connect me to port 4,294,967,295". This is no port, so minisiem would have refused the event, and the attacker would have been invisible. I saw it in the code, and then I tried it with the
+  real honeypot.
+- `message repeated 4 times` is one line for four attempts, and rsyslog on Ubuntu writes this. Now it becomes four events. But the first version made nothing at all of "repeated 0 times", so one false line could disappear.
+- My own check refused my own rule. `test-rules` said that no case has all three logs and still must not match. It was right.
+
+I broke the new code in 378 small ways, and the tests noticed 346. Three gaps were real, for example the limit for the memory: a line for 100 events must also count 100 times. Now it is 350. What is left are mostly texts
+of messages. I also sent 60,000 damaged lines, and each one gave events or a reason.
+
+**What does not work:** the first part of the demo is invented, only the visit in the honeypot is real. netsentry needs a finished capture, so its alerts come late. Somebody who takes another address for each step is not
+found by the new rule. The dashboard container has a way to the internet, because your browser must reach it. And I could not get the official Python image here, because Docker Hub was blocked. I tested with an image that I
+made myself, with the same Python version. CI builds with the real one, but only after the push.
+
+**Can you explain it?**
+1. A port scan is `low`, a failed login is `low`, and a visit in the honeypot is `low`. Why is the same address in two of them `high`? Who could be a false alarm?
+2. `Failed password for invalid user root from 192.0.2.20 port 22 ssh2 from 203.0.113.50 port 40200 ssh2`: who did it, and how do you know? What would happen to the colleague if the program was wrong?
+3. Why does minisiem refuse a line with a wrong name, but never because of a text that the attacker has chosen?
+
+**Try it yourself:** start the demo as the README says, and log in to the dashboard. Open the alert *The same address in two different logs*, and find an event of each of the three logs. Then be an intruder:
+`docker compose exec honeytrap python -c "print('rubbish', file=open('/log/events.jsonl', 'a'))"`. What do `docker compose ps` and the page *Sources* say after one minute? Now try to send something out from `collect`:
+`docker compose exec collect python -c "import socket; socket.create_connection(('192.0.2.1', 80), 5)"`. At last, write `gte: 3` in `rules/one_address_in_two_logs.yml`, and run `minisiem test-rules rules`. Which
+attackers would you miss?
+
 ## 2026-12-31: 09 minisiem, a dashboard with a login
 
 **Built:** `minisiem dashboard` shows alerts and events in a browser. `minisiem user` creates people with one of three roles, and `minisiem audit` prints who did what. The history of an

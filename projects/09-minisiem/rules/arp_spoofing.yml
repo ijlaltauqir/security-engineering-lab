@@ -1,0 +1,23 @@
+title: ARP spoofing
+name: arp_spoofing
+id: 7969a15f-1719-40df-9289-0d03116ae62b
+status: experimental
+description: >
+  netsentry has found a computer that says it is another one. Then it can read the traffic of the
+  others. It has no IP address that can be trusted, so another rule makes one alert for each MAC.
+references:
+  - https://attack.mitre.org/techniques/T1557/002/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.credential-access
+  - attack.t1557.002
+logsource:
+  service: netsentry
+detection:
+  spoofing:
+    event.action: arp_spoofing
+  condition: spoofing
+falsepositives:
+  - Two routers that share one address, for the case that one of them breaks.
+level: high

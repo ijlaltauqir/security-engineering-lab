@@ -1,0 +1,24 @@
+title: Contact with the honeypot
+name: honeypot_event
+id: 3493dc67-c542-4689-8acf-5b6d6c53e3d3
+status: experimental
+description: >
+  Something that a client did in honeytrap: a connection, a request, a login or a command. Nobody
+  should ever use this server. There can be thousands of these, so another rule makes one alert.
+references:
+  - https://attack.mitre.org/techniques/T1595/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.reconnaissance
+  - attack.t1595
+logsource:
+  service: honeytrap
+detection:
+  # What the honeypot says about itself is "state".
+  client:
+    event.kind: event
+  condition: client
+falsepositives:
+  - Our own scanner, or somebody who mistyped an address.
+level: low
