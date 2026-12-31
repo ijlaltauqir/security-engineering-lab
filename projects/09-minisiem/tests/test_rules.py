@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from samples import NOON, demo, raw
 
-from minisiem import rules
+from minisiem import correlation, rules
 from minisiem.detection import MODIFIERS, RuleError
 from minisiem.logsource import CATEGORIES, PRODUCTS, SERVICES
 from minisiem.reader import parse_line
@@ -92,12 +92,12 @@ def test_the_parts_for_people():
         assert read_rule(rule(**everything, status=status, taxonomy="sigma", tags=[])).id == ID
 
 
-@pytest.mark.parametrize("name", rules.NEEDED)
+@pytest.mark.parametrize("name", [*rules.NEEDED, *rules.FOR_EVENTS])
 def test_something_is_missing(name):
     assert refused(rule(**{name: None})) == f"{name} is missing"
 
 
-@pytest.mark.parametrize("name", ["correlation", "filter", "action", "detecton", "scope", "\x1b"])
+@pytest.mark.parametrize("name", ["filter", "action", "detecton", "scope", "\x1b"])
 def test_a_part_that_is_not_supported(name):
     assert refused(rule(**{name: "x"})).startswith(f"{name!a} is not supported. Supported: title, ")
 
@@ -108,6 +108,8 @@ def test_a_part_that_is_not_supported(name):
         ({"title": "a\x1b[2J"}, "title: must be one line of text"),
         ({"title": "a\nb"}, "title: must be one line of text"),
         ({"title": ["a"]}, "title: must be one line of text"),
+        ({"name": "a\x1b[2J"}, "name: must be one line of text"),
+        ({"name": ["a"]}, "name: must be one line of text"),
         ({"id": "1"}, "id: must be a UUID"),
         ({"id": ID + "\n"}, "id: must be a UUID"),
         ({"id": [ID]}, "id: must be a UUID"),
@@ -343,6 +345,109 @@ def test_a_file_that_is_too_large(tmp_path):
     assert problem(path) == (path, "more than 1,000,000 bytes")
 
 
+# --- correlations
+
+
+def counting(number, *needed, name="", **parts):
+    """A file with a correlation. Its id ends with this number."""
+    kind = {"type": "temporal"} if len(needed) > 1 else {"type": "event_count"}
+    if kind["type"] == "event_count":
+        kind["condition"] = {"gte": "5"}
+    raw = {"title": f"Number {number}", "id": f"{ID[:-1]}{number}", "level": "low"}
+    raw["correlation"] = {**kind, "rules": list(needed), "timespan": "10m", **parts}
+    return json.dumps({**raw, "name": name} if name else raw).encode()
+
+
+@pytest.fixture
+def folder(tmp_path):
+    """A function that writes files into a folder and loads them."""
+
+    def load(**files):
+        for old in tmp_path.iterdir():
+            old.unlink()
+        for name, data in files.items():
+            (tmp_path / f"{name}.yml").write_bytes(data)
+        loaded = load_rules([tmp_path])
+        return loaded, {path.stem: reason for path, reason in loaded.problems}
+
+    return load
+
+
+def test_a_correlation_finds_its_rule(folder):
+    for needed in ("base", ID):
+        loaded, problems = folder(a=counting(2, needed), b=rule(name="base"))
+        assert problems == {}
+        [found] = loaded.correlations
+        assert (found.title, found.level, found.rules) == ("Number 2", "low", (ID,))
+        assert loaded.files.keys() == {ID, OTHER_ID}
+
+
+def test_the_order_of_correlations(folder):
+    loaded, problems = folder(
+        a=counting(4, "three", "base"),
+        b=counting(3, "two", name="three"),
+        c=counting(2, "base", name="two"),
+        d=rule(name="base"),
+    )
+    assert problems == {}
+    assert [each.title for each in loaded.correlations] == ["Number 2", "Number 3", "Number 4"]
+    assert loaded.correlations[2].rules == (f"{ID[:-1]}3", ID)
+
+
+def test_a_correlation_without_its_rule(folder):
+    loaded, problems = folder(a=counting(2, "base", "other"), b=rule(name="base"))
+    reason = "it is not here, it cannot be used, or it needs this correlation too"
+    assert problems == {"a": f"correlation: rules: no 'other': {reason}"}
+    assert (loaded.correlations, list(loaded.files)) == ([], [ID])
+    # A rule with a mistake takes its correlations with it, and all of them say so.
+    _, problems = folder(
+        a=counting(2, "base", name="two"), b=counting(3, "two"), c=rule(name="base", level="x")
+    )
+    assert problems.keys() == {"a", "b", "c"}
+    assert "no 'base'" in problems["a"] and "no 'two'" in problems["b"]
+
+
+def test_correlations_that_need_each_other(folder):
+    loaded, problems = folder(
+        a=counting(2, "three", name="two"),
+        b=counting(3, "two", name="three"),
+        c=counting(4, "four", name="four"),
+        d=rule(name="base"),
+        e=counting(5, "base"),
+    )
+    assert problems.keys() == {"a", "b", "c"}
+    # The others still work.
+    assert [each.title for each in loaded.correlations] == ["Number 5"]
+
+
+def test_the_same_rule_with_its_name_and_its_id(folder):
+    loaded, problems = folder(a=counting(2, "base", ID), b=rule(name="base"))
+    assert problems == {
+        "a": "correlation: rules: a rule is there twice, with its name and with its id"
+    }
+    assert loaded.correlations == []
+
+
+def test_two_rules_with_one_name(folder, tmp_path):
+    # A correlation could take the wrong one.
+    _, problems = folder(a=rule(name="base"), b=rule(id=OTHER_ID, name="base"))
+    assert problems == {"b": f"the same name as {str(tmp_path / 'a.yml')!r}"}
+    _, problems = folder(a=rule(), b=rule(id=OTHER_ID, name=ID))
+    assert problems == {"b": f"the same name as {str(tmp_path / 'a.yml')!r}"}
+    _, problems = folder(a=rule(), b=rule(id=OTHER_ID))
+    assert problems == {}
+
+
+def test_a_correlation_with_a_mistake():
+    message = refused(counting(2, "base", timespan="10"))
+    assert message.startswith("correlation: timespan: '10' is not possible")
+    both = json.loads(counting(2, "base")) | {"detection": {}}
+    assert refused(json.dumps(both).encode()).startswith("'detection' is not supported")
+    assert refused(rule(correlation="x")).startswith("'logsource' is not supported")
+    alone = {"title": "A test", "id": ID, "level": "low", "correlation": None}
+    assert refused(json.dumps(alone).encode()) == "correlation is missing"
+
+
 # --- the rules of this project. Their own test events are in rules/*.tests.jsonl
 
 
@@ -359,8 +464,10 @@ def titles(ours, one_event):
 
 def test_our_rules_and_the_demo(ours):
     events = [parse_line(line.encode(), NOON) for line in demo()[:8]]
-    failed, download = "Failed SSH login", "Download to a folder for temporary files"
-    assert [titles(ours, each) for each in events] == [[failed]] * 4 + [[], [download], [], []]
+    failed, worked = "Failed SSH login", "SSH login"
+    download = "Download to a folder for temporary files"
+    found = [titles(ours, each) for each in events]
+    assert found == [[failed]] * 4 + [[worked], [download], [], []]
 
 
 def test_an_attacker_who_hides_behind_spaces(ours):
@@ -377,4 +484,6 @@ def test_every_name_in_the_readme():
     section = readme.partition("## Rules")[2].partition("\n## ")[0]
     words = set(re.findall(r"`([^`\s]+)`", section))
     names = {name for each in CATEGORIES.values() for name in each.names}
-    assert {*rules.KNOWN, *MODIFIERS, *CATEGORIES, *PRODUCTS, *SERVICES, *names} <= words
+    assert {*rules.NEEDED, *rules.FOR_EVENTS, *rules.KNOWN} <= words
+    assert {*MODIFIERS, *CATEGORIES, *PRODUCTS, *SERVICES, *names} <= words
+    assert {*correlation.KNOWN, *correlation.KINDS} <= words

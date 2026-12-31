@@ -9,21 +9,23 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
 import yaml
 
 from minisiem.condition import NAME, RESERVED, read_condition
+from minisiem.correlation import Correlation, read_parts
 from minisiem.detection import RuleError, Test, read_search
 from minisiem.logsource import read_logsource
 from minisiem.schema import Event
 
-NEEDED = ("title", "id", "level", "logsource", "detection")
+NEEDED = ("title", "id", "level")
+# What a rule for single events needs too. A correlation has the part "correlation" instead.
+FOR_EVENTS = ("logsource", "detection")
 # These are for people. minisiem does not need them.
 FOR_PEOPLE = (
-    "name",
     "description",
     "references",
     "author",
@@ -34,7 +36,7 @@ FOR_PEOPLE = (
     "falsepositives",
     "fields",
 )
-KNOWN = (*NEEDED, "tags", "status", "taxonomy", *FOR_PEOPLE)
+KNOWN = ("name", "tags", "status", "taxonomy", *FOR_PEOPLE)
 
 LEVELS = ("informational", "low", "medium", "high", "critical")
 STATUSES = ("stable", "test", "experimental", "deprecated", "unsupported")
@@ -49,6 +51,7 @@ YAML_TYPES = (YAML_NULL, YAML_TEXT, "tag:yaml.org,2002:seq", "tag:yaml.org,2002:
 @dataclass(frozen=True)
 class Rule:
     id: str
+    name: str  # for correlations, because nobody can read an id. It can be empty
     title: str
     level: str
     techniques: tuple[str, ...]  # of MITRE ATT&CK, such as T1110.001
@@ -63,8 +66,24 @@ class Rule:
 @dataclass
 class Loaded:
     rules: list[Rule] = field(default_factory=list)
+    # Each one comes after the rules and correlations that it needs.
+    correlations: list[Correlation] = field(default_factory=list)
     files: dict[str, Path] = field(default_factory=dict)  # from which file, for the id of a rule
     problems: list[tuple[Path, str]] = field(default_factory=list)  # which file, and why
+
+    def with_alerts(self) -> set[str]:
+        """Return the ids of the rules that give alerts.
+
+        This is as in Sigma. A rule that is only a part of a correlation gives no alert of its own,
+        except if the correlation has "generate: true". And the level "informational" is for normal
+        things that a correlation needs, such as a login that works.
+        """
+        silent = {part for each in self.correlations if not each.generate for part in each.rules}
+        return {
+            rule.id
+            for rule in (*self.rules, *self.correlations)
+            if rule.level != "informational" and rule.id not in silent
+        }
 
 
 class RuleYaml(yaml.SafeLoader):
@@ -109,17 +128,48 @@ def _yaml_error(problem: str, mark: yaml.Mark) -> yaml.MarkedYAMLError:
 def load_rules(paths: Sequence[Path]) -> Loaded:
     """Read files, and all .yml and .yaml files in folders."""
     loaded = Loaded()
+    correlations: list[Correlation] = []
+    known: dict[str, Path] = {}  # ids and names
     for path in _find_files(paths, loaded.problems):
         try:
             rule = read_rule(read_file(path))
-            if rule.id in loaded.files:
-                raise RuleError(f"the same id as {str(loaded.files[rule.id])!a}")
+            for what, key in (("id", rule.id), ("name", rule.name)):
+                if key in known:
+                    raise RuleError(f"the same {what} as {str(known[key])!a}")
         except RuleError as error:
             loaded.problems.append((path, str(error)))
+            continue
+        known.update({key: path for key in (rule.id, rule.name) if key})
+        loaded.files[rule.id] = path
+        if isinstance(rule, Correlation):
+            correlations.append(rule)
         else:
-            loaded.files[rule.id] = path
             loaded.rules.append(rule)
+    _connect(loaded, correlations)
     return loaded
+
+
+def _connect(loaded: Loaded, waiting: list[Correlation]) -> None:
+    """Find the rules of each correlation. A correlation can also need another correlation."""
+    ids = {key: rule.id for rule in loaded.rules for key in (rule.id, rule.name)}
+    problems: dict[str, str] = {}
+    while ready := [each for each in waiting if all(name in ids for name in each.rules)]:
+        for each in ready:
+            waiting.remove(each)
+            rules = tuple(ids[name] for name in each.rules)
+            if len(set(rules)) < len(rules):
+                problems[each.id] = "a rule is there twice, with its name and with its id"
+                continue
+            ids[each.id] = ids[each.name] = each.id
+            loaded.correlations.append(replace(each, rules=rules))
+    # What is left can never work. Two correlations that need each other are here too.
+    for each in waiting:
+        missing = next(name for name in each.rules if name not in ids)
+        problems[each.id] = (
+            f"no {missing!a}: it is not here, it cannot be used, or it needs this correlation too"
+        )
+    for number, reason in problems.items():
+        loaded.problems.append((loaded.files.pop(number), f"correlation: rules: {reason}"))
 
 
 def _find_files(paths: Sequence[Path], problems: list[tuple[Path, str]]) -> Iterator[Path]:
@@ -161,19 +211,23 @@ def read_file(path: Path) -> bytes:
     return data
 
 
-def read_rule(data: bytes) -> Rule:
+def read_rule(data: bytes) -> Rule | Correlation:
     raw = _read_yaml(data)
     if not isinstance(raw, dict):
         raise RuleError("not a Sigma rule")
+    needed = (*NEEDED, *(("correlation",) if "correlation" in raw else FOR_EVENTS))
     for name in raw:
-        if name not in KNOWN:
-            raise RuleError(f"{name!a} is not supported. Supported: {', '.join(KNOWN)}")
-    for name in NEEDED:
+        if name not in needed and name not in KNOWN:
+            supported = ", ".join((*needed, *KNOWN))
+            raise RuleError(f"{name!a} is not supported. Supported: {supported}")
+    for name in needed:
         if raw.get(name) is None:
             raise RuleError(f"{name} is missing")
     # The title goes to the terminal. A rule from the internet could clear the screen with it.
-    if not isinstance(raw["title"], str) or not raw["title"].isprintable():
-        raise RuleError("title: must be one line of text")
+    for name in ("title", "name"):
+        value = raw.get(name, "")
+        if not isinstance(value, str) or not value.isprintable():
+            raise RuleError(f"{name}: must be one line of text")
     rule_id = str(raw["id"]).lower()
     if not UUID.fullmatch(rule_id):
         raise RuleError("id: must be a UUID, such as the output of 'uuidgen'")
@@ -181,7 +235,13 @@ def read_rule(data: bytes) -> Rule:
     _check_word(raw, "status", STATUSES)
     _check_word(raw, "taxonomy", ("sigma",))
     techniques = _read_techniques(raw.get("tags"))
-    return Rule(rule_id, raw["title"], raw["level"], techniques, *_read_tests(raw))
+    about = (rule_id, raw.get("name", ""), raw["title"], raw["level"], techniques)
+    if "correlation" not in raw:
+        return Rule(*about, *_read_tests(raw))
+    try:
+        return Correlation(*about, **read_parts(raw["correlation"]))
+    except RuleError as error:
+        raise RuleError(f"correlation: {error}") from error
 
 
 def _read_yaml(data: bytes) -> object:

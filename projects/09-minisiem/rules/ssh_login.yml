@@ -1,0 +1,31 @@
+title: SSH login
+name: ssh_login
+id: c59bd830-cb61-417e-b95b-3e788566313e
+status: experimental
+description: >
+  Somebody logged in with SSH. This is normal, so it gives no alert. But a correlation can ask what
+  happened before it.
+references:
+  - https://attack.mitre.org/techniques/T1078/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.initial-access
+  - attack.t1078
+logsource:
+  product: linux
+  service: sshd
+detection:
+  # From a program that has already understood the message.
+  understood:
+    event.category: authentication
+    event.outcome: success
+  # A normal line from syslog.
+  text:
+    message|startswith:
+      - 'Accepted password for '
+      - 'Accepted publickey for '
+  condition: understood or text
+falsepositives:
+  - Every normal login.
+level: informational

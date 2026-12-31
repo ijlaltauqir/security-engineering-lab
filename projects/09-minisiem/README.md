@@ -5,8 +5,9 @@ often in more than one log. Somebody tries passwords on one server, logs in, dow
 for a strange name in the DNS. In four logs with four formats, nobody sees that this is one story.
 
 Ready are: how an event looks, where it is stored, how to find it, when it is deleted, how it is collected from log
-files, syslog and other programs, also over HTTP with a key for each program, how Sigma rules find an attack in it, and how
-these rules are tested. The other parts are in the [roadmap](../../ROADMAP.md): alerts and a dashboard.
+files, syslog and other programs, also over HTTP with a key for each program, how Sigma rules find an attack in it, how
+these rules are tested, and how many events become one alert. The other parts are in the [roadmap](../../ROADMAP.md): a
+dashboard, and the connection to the other projects.
 
 ```console
 $ python tests/samples.py events.jsonl
@@ -30,7 +31,7 @@ $ minisiem search --where host.name=web01.example.com --since 2026-12-30T08:14:0
 ```
 
 He guessed the password of `deploy`, and less than a minute later, `deploy` downloaded a program. Nobody can look for this by hand
-every day, so there are [rules](#rules).
+every day, so there are [rules](#rules) and [alerts](#alerts).
 
 ## Install
 
@@ -56,8 +57,12 @@ the rules, and RE2 (`google-re2`) for regular expressions.
 | `search [WORD]... --db DB` | Prints the events that fit **all** conditions, the newest first |
 | `check-rules RULE...` | Says which Sigma rules can be used, and what is wrong with the others. A `RULE` is a file or a folder |
 | `test-rules RULE...` | Compares each rule with its own test events. A rule without test events does not pass |
-| `detect RULE... --db DB` | Prints the events that the rules find, in the order in which they arrived |
-| `prune --days N --db DB` | Deletes what arrived more than N days ago |
+| `detect RULE... --db DB` | Prints the events that the rules find, in the order in which they arrived. This is to try rules |
+| `alert update RULE... --db DB` | Checks the events that are new since the last time, and makes alerts. Prints the ones that are new or open again |
+| `alert list [--all] --db DB` | Shows the alerts that are not closed, the most important one first |
+| `alert show ALERT --db DB` | Prints the events of an alert, and what happened to it |
+| `alert set ALERT STATE [--why TEXT] --db DB` | Changes the state: `open`, `acknowledged` or `closed` |
+| `prune --days N --db DB` | Deletes what arrived more than N days ago, and alerts that were closed before this |
 
 | Condition for `search` | Finds |
 |---|---|
@@ -67,8 +72,8 @@ the rules, and RE2 (`google-re2`) for regular expressions.
 | `--where source.ip=192.0.2.1` | events where this field has exactly this value |
 | `--since 2026-12-30T08:00:00Z`, `--until ...` | a part of the time. A time always needs a zone (`Z` or `+05:00`) |
 
-Exit codes: 0 everything is fine, 1 some lines are no events, some rules cannot be used or fail their tests, or a source is not healthy,
-2 usage error, 3 it did not work.
+Exit codes: 0 everything is fine, 1 some lines are no events, some rules cannot be used or fail their tests, a source is not healthy,
+or an alert is open, 2 usage error, 3 it did not work.
 
 A question with a mistake is an error, and not "no such event". That would sound as if nothing had happened:
 
@@ -359,18 +364,24 @@ The `condition` puts the searches together. With the events from the beginning:
 
 ```console
 $ minisiem check-rules rules
-LEVEL          ATT&CK               RULE
-medium         T1027                Command line that is too long for minisiem
-medium         T1105                Download to a folder for temporary files
-low            T1110                Failed SSH login
-minisiem: rules that can be used: 3
+LEVEL          ATT&CK               ALERT  RULE
+medium         T1027                yes    Command line that is too long for minisiem
+medium         T1105                yes    Download to a folder for temporary files
+low            T1110                no     Failed SSH login
+informational  T1078                no     SSH login
+medium         T1110.001            yes    Many failed SSH logins from one address
+medium         T1110.003            yes    Failed SSH logins of many users from one address
+high           T1110.001 T1078      yes    SSH login after many failed ones
+minisiem: rules that can be used: 7
 $ minisiem detect rules --db siem.sqlite3 | jq -c '[.event_id, .rule.level, .rule.title, .event."user.name"]'
-minisiem: rules that can be used: 3
-minisiem: events checked: 8, matches: 5
+minisiem: rules that can be used: 7
+minisiem: correlations that are not used here, but only in 'alert update': 3
+minisiem: events checked: 8, matches: 6
 [1,"low","Failed SSH login","admin"]
 [2,"low","Failed SSH login","root"]
 [3,"low","Failed SSH login","deploy"]
 [4,"low","Failed SSH login","deploy"]
+[5,"informational","SSH login","deploy"]
 [6,"medium","Download to a folder for temporary files","deploy"]
 ```
 
@@ -381,18 +392,56 @@ somebody wrote `failed` for `failure`, and somebody else forgot one of his searc
 
 ```console
 $ minisiem check-rules rules/new.yml
-LEVEL          ATT&CK               RULE
+LEVEL          ATT&CK               ALERT  RULE
 minisiem: 'rules/new.yml': detection: understood: 'event.outcome': not one of: failure, success, unknown
 minisiem: rules that are NOT used: 1
 minisiem: rules that can be used: 0
 $ minisiem check-rules rules/new.yml
-LEVEL          ATT&CK               RULE
+LEVEL          ATT&CK               ALERT  RULE
 minisiem: 'rules/new.yml': detection: condition: the search 'folder' is never used
 minisiem: rules that are NOT used: 1
 minisiem: rules that can be used: 0
 ```
 
-One bad rule does not switch off the others. `detect` works with the good ones, but the exit code is 1.
+One bad rule does not switch off the others. `detect` and `alert update` work with the good ones, but the exit code is 1.
+
+### Correlations: rules that count
+
+One failed login is normal. Five from the same address in ten minutes are not. No single event shows this, so there is a second kind of rule.
+It looks at what other rules have found. This is a part of [`rules/ssh_many_failed_logins.yml`](rules/ssh_many_failed_logins.yml):
+
+```yaml
+correlation:
+  type: event_count
+  rules: ssh_failed_login     # the name of another rule
+  group-by: source.ip         # count for each address
+  timespan: 10m
+  condition:
+    gte: 5                    # five or more
+```
+
+| `type` | The correlation is complete if, in one window, there are |
+|---|---|
+| `event_count` | enough events |
+| `value_count` | enough different values of a field. `condition` also needs this `field`, such as `user.name` |
+| `temporal` | events of all rules in the list |
+| `temporal_ordered` | events of all rules in the list, in this order |
+
+The window slides: for each event, minisiem looks at the ten minutes before it. With fixed windows (8:00 to 8:10, 8:10 to 8:20), an attacker could
+make four attempts at 8:09 and four at 8:11, and nobody would see eight.
+
+**A correlation can use another one.** [`rules/ssh_login_after_many_failed.yml`](rules/ssh_login_after_many_failed.yml) looks for "many failed logins"
+first, and then for a login that works, from the same address. This is the alert that somebody should read first.
+
+**Events do not always arrive in the right order.** A computer was offline, and sends its log an hour later. So the window goes by the time in the
+event. A late event can also complete a window that ends after it.
+
+**Which rules give alerts?** This is as in Sigma. A rule that is only a part of a correlation gives no alert of its own, or each mistyped password would be one.
+With `generate: true` in the correlation, its rules give alerts too. The level `informational` never gives one: a login that works is
+normal, but the correlation needs it. `check-rules` shows the answer for each rule in the column `ALERT`.
+
+An event without the field in `group-by` is not ignored. All of these events are one group, `{"source.ip": null}`. This can give a false
+alarm. But if they were ignored, nobody would notice that a program forgets the address.
 
 ### Rules as code
 
@@ -411,8 +460,12 @@ RESULT   MATCH  NO MATCH  RULE
 ok           1         1  Command line that is too long for minisiem
 ok           7         8  Download to a folder for temporary files
 ok           4         5  Failed SSH login
-minisiem: rules that can be used: 3
-minisiem: rules that pass their tests: 3
+ok           3         5  SSH login
+ok           2         3  Many failed SSH logins from one address
+ok           1         3  Failed SSH logins of many users from one address
+ok           2         4  SSH login after many failed ones
+minisiem: rules that can be used: 7
+minisiem: rules that pass their tests: 7
 ```
 
 Now somebody writes `contains` for `startswith` in this rule. `check-rules` is content, because it is still a correct rule. `test-rules` is not:
@@ -422,7 +475,7 @@ $ minisiem test-rules rules/ssh_failed_login.yml
 RESULT   MATCH  NO MATCH  RULE
 FAILED       4         5  Failed SSH login
 minisiem: rules that can be used: 1
-minisiem: 'rules/ssh_failed_login.tests.jsonl': line 7: the rule finds this event: "the attacker chose the user name 'Failed password for root'"
+minisiem: 'rules/ssh_failed_login.tests.jsonl': line 7: the rule finds this: "the attacker chose the user name 'Failed password for root'"
 minisiem: rules that do NOT pass their tests: 1
 minisiem: rules that pass their tests: 0
 ```
@@ -436,6 +489,18 @@ minisiem: rules that pass their tests: 0
 | One of the searches never fits, or always fits | In `understood or text`, one event for `understood` is enough for a match. Nobody would notice a mistake in `text` |
 | Test events without a rule | Maybe somebody deleted the rule, and nobody noticed |
 | An event that `add` would refuse | A test with an event that cannot exist proves nothing. Both use the same code |
+
+**A correlation is tested with a list of events.** Its test cases have `events` and not `event`. They go into an empty database, and then the same code
+runs as for `alert update`. And here, `test-rules` can do more. It makes small mistakes in the correlation: one more or one less, half of the timespan or twice as much,
+no `group-by`, no order. If all cases still pass, they are too weak. So the cases must be close to the limit: five events in exactly ten
+minutes, and five with the last one a second too late. In this run, somebody had changed 5 to 6:
+
+```console
+$ minisiem test-rules rules 2>&1 | grep many_failed_logins
+minisiem: 'rules/ssh_many_failed_logins.tests.jsonl': line 1: the rule does not find this: 'five in exactly ten minutes'
+minisiem: 'rules/ssh_many_failed_logins.tests.jsonl': line 2: the rule does not find this: 'they do not arrive in the right order'
+minisiem: 'rules/ssh_many_failed_logins.tests.jsonl': nobody would notice this mistake: 5 and not 6
+```
 
 **CI is the gate.** One of the normal tests runs `test-rules` on the folder `rules`. So `check.sh` and CI are red if a rule is there without its
 events, or if somebody changes a rule so that it does not find an old attack any more. A new rule needs two files, and no change in the code.
@@ -457,12 +522,13 @@ but the rule looks for `/tmp/`. If somebody repairs the rule, this test fails, a
 
 | Part of a rule | |
 |---|---|
-| Necessary | `title`, `id` (a UUID), `level`, `logsource`, `detection` |
-| Checked | `status`, `tags` (`attack.t1110.001` becomes the technique of ATT&CK), `taxonomy` (only `sigma`) |
-| For people, not checked | `name`, `description`, `references`, `author`, `date`, `modified`, `license`, `related`, `falsepositives`, `fields` |
+| Necessary | `title`, `id` (a UUID), `level`, and `logsource` with `detection`, or `correlation` |
+| Checked | `name` (only one rule can have it), `status`, `tags` (`attack.t1110.001` becomes the technique of ATT&CK), `taxonomy` (only `sigma`) |
+| For people, not checked | `description`, `references`, `author`, `date`, `modified`, `license`, `related`, `falsepositives`, `fields` |
 | Conditions | `and`, `or`, `not`, `( )`, `1 of them`, `all of them`, `1 of filter_*`, `all of selection_*` |
 | Values | a text, a number, a list, `null` (the field is not there), `*` (any text), `?` (one character) |
 | Searches | fields with values, a list of these, or words without a field, which can be anywhere in the event |
+| Correlations | `type`, `rules` (names or ids), `group-by`, `timespan` (`s`, `m`, `h`, `d`, at most `30d`), `condition` (`gte` or `gt`), `generate` |
 
 | Modifier | Meaning |
 |---|---|
@@ -474,8 +540,9 @@ but the rule looks for `/tmp/`. If somebody repairs the rule, this test fails, a
 | `lt`, `lte`, `gt`, `gte` | a smaller or a larger number |
 | `exists` | `true` or `false`: is this field in the event? |
 
-Not supported are, for example, `windash`, `base64offset`, `fieldref`, `neq`, more than one rule in a file, and correlations. The last ones
-are a later task of this project.
+Not supported are, for example, `windash`, `base64offset`, `fieldref`, `neq`, and more than one rule in a file. In a correlation, it is `aliases`,
+`lt`, `lte`, `eq`, and the types that calculate a sum or an average. "Fewer than five" would be true in each quiet minute, and there is no event that could
+start a check.
 
 ### Which events a rule looks at
 
@@ -514,6 +581,78 @@ of them makes the library crash, and then no rule at all would have worked.
 **YAML has surprises.** Normally, `no` means *false*, `010` is 8, and `22:22` is 1342. If a name is there twice, the library takes the
 last one and forgets the first one. So a rule could look for something else than its author wanted. Here, only `null` has a
 meaning, everything else is a text, and the same name twice is an error.
+
+## Alerts
+
+`detect` prints one line for each event. An attack with 200 attempts would be 200 lines, and nobody reads them. `alert update` makes alerts of them. Here,
+somebody tries 200 passwords with six users, and one of them is right:
+
+```console
+$ python tests/samples.py attack.jsonl attack
+$ minisiem add attack.jsonl --db siem.sqlite3
+minisiem: 'attack.jsonl': 204 events stored
+$ minisiem alert update rules --db siem.sqlite3 | jq -c '[.id, .level, .title, .events]'
+minisiem: rules that can be used: 7
+minisiem: events checked: 212, alerts with new events: 4
+minisiem: alerts that are new or open again: 4
+[1,"medium","Download to a folder for temporary files",1]
+[2,"medium","Many failed SSH logins from one address",200]
+[3,"medium","Failed SSH logins of many users from one address",200]
+[4,"high","SSH login after many failed ones",197]
+$ minisiem alert list --db siem.sqlite3
+minisiem: last 'alert update': 2026-12-31 10:15:30 (UTC). Newer events: 0
+ALERT  STATE         LEVEL      EVENTS  LAST SEEN (UTC)       WHAT
+    4  open          high          197  2026-12-30 08:19:01   SSH login after many failed ones {"source.ip": "203.0.113.50"}
+    3  open          medium        200  2026-12-30 08:18:59   Failed SSH logins of many users from one address {"source.ip": "203.0.113.50"}
+    2  open          medium        200  2026-12-30 08:18:59   Many failed SSH logins from one address {"source.ip": "203.0.113.50"}
+    1  open          medium          1  2026-12-30 08:15:02   Download to a folder for temporary files {"host.name": "web01.example.com", "user.name": "deploy"}
+$ minisiem alert show 4 --db siem.sqlite3 | jq -c '[.event."@timestamp"[11:19], .event."event.outcome", .event."user.name"]' | tail -2
+minisiem: alert 4, high: SSH login after many failed ones {"source.ip": "203.0.113.50"}
+minisiem: 2026-12-31 10:15:30 open: 'new'
+minisiem: events: 197, from 2026-12-30 08:15:44 to 2026-12-30 08:19:01
+["08:18:59","failure","admin"]
+["08:19:01","success","backup"]
+```
+
+So he has the password of `backup`. (Alert 4 has 197 events, because the fifth attempt is the first one that makes "many".) The attacker from the beginning of this page is not
+in alert 2. He needed only four attempts, and the limit is five. But alert 1 is about him.
+
+`alert update` only checks what is new. So run it again and again, for example every minute with `cron`. It writes the alerts that are new or open again to standard
+output, one line of JSON for each. Another program can send them to somebody.
+
+### One attack, one alert
+
+An alert is everything that the same rule finds about the same *subject*, until somebody closes it. For a correlation, the subject are the fields in `group-by`. For all other
+rules, it is the computer, the user and the address (`host.name`, `user.name`, `source.ip`). If a rule needs other fields, write a correlation with `gte: 1` and the right `group-by`.
+
+This is called *deduplication*, and it is dangerous. An alert that takes in everything can hide the next attack. So it depends on the state:
+
+| State | Meaning | What a new event does |
+|---|---|---|
+| `open` | nobody has looked at it | goes into this alert |
+| `acknowledged` | somebody works on it | goes into this alert. But after more than one day, the alert is `open` again, because he has not seen what happens now |
+| `closed` | it is done. This needs a reason (`--why`) | makes a new alert. A closed one never takes in anything |
+
+```console
+$ minisiem alert set 2 closed --why "the same attack as alert 4" --db siem.sqlite3
+minisiem: alert 2 with 200 events is closed: Many failed SSH logins from one address {"source.ip": "203.0.113.50"}
+```
+
+The database itself refuses a second alert about the same subject that is not closed (a `UNIQUE` index). So two programs cannot make it twice, and nobody has to remember it in the code.
+
+### How an attacker could hide from the alerts
+
+| His trick | What minisiem does |
+|---|---|
+| He makes a flood of events, until the database is full | New events are refused, but alerts are still stored. They have no limit |
+| He sends an event from the year 1. "Ten minutes before" is an error in Python, and no rule would work any more | Times are numbers here, so this is only a small number |
+| He sends events from 1970, so that his alert is at the end of the list | The list goes by the level and by the number of the alert. He cannot choose them |
+| He takes the name `root", "source.ip": "192.0.2.1`, so that his alert looks like another one | The subject is JSON, and in JSON, a quotation mark in a name is escaped |
+| He waits until his alert is old, and `prune` deletes it | `prune` only deletes closed alerts. It says how many old ones are not closed |
+| Somebody makes a mistake in a rule, and it does nothing for a week | Each rule remembers how far it is. After the repair, it gets the events of this week |
+
+**No alert must not mean that nobody looks.** So `alert list` says when the last update was, and how many events came after it. If there was never one, this
+is an error, and not an empty list.
 
 ## Two times
 
@@ -568,6 +707,14 @@ And with 200,000 of the events from the example:
 | `detect` with 3 rules | 3.4 seconds, 31 MB of memory |
 | `detect` with 100 rules | 59 seconds, 32 MB of memory |
 
+`alert update` with our 7 rules, also with 200,000 events, 10 in each second:
+
+| | |
+|---|---|
+| 10,000 failed logins from 200 addresses, and 190,000 other events | 4 seconds, 29 MB of memory |
+| 200,000 failed logins from one address | 12 seconds, 34 MB of memory. This is one alert for each of two rules |
+| 100 more events after this | 0.15 seconds |
+
 ## Limits
 
 - From a syslog line, it takes the time, the computer, the program and its number. What is inside of the message stays text:
@@ -599,14 +746,25 @@ And with 200,000 of the events from the example:
 - Between two looks at a file, there is half a second. Somebody who deletes his line in this time has won.
 - An unknown field is an error, so events of other ECS programs may need a small change before `add`.
 - `add` stores a file again if you use it twice.
-- `detect` runs once and only prints what it finds. It does not remember what it has already shown, and one attack with 500 attempts
-  gives 500 lines. Alerts are the next tasks.
+- An attacker who knows the rules can stay below them: four attempts, and then a break of ten minutes. Or he uses many addresses, and each one makes one
+  attempt. A second correlation with `group-by: user.name` and a longer timespan would find the last one.
+- `alert update` runs once. If nobody starts it again, there are no new alerts. `alert list` shows this, but only to somebody who looks.
+- With a `closed` alert, the next event in the same window makes a new one at once. This is right for an attack, but a nuisance for a false alarm. Then it is better to
+  change the rule.
+- An attacker with many addresses can make many alerts. In a test, 20,000 addresses gave 20,000 alerts for one rule. The same is true for user names, in rules without a
+  correlation. They have the level of their rule, so they do not cover the worse ones.
+- If somebody changes a rule, it does not look at the old events again. Use `detect` for this. A new rule does look at all old events, so it can find
+  attacks that are long over.
+- If an event arrives late, and the window was complete without it, it can be missing in the alert.
+- `value_count` counts `root` and `Root` as two users. On Linux, they are two.
+- The history of an alert says when and why, but not who. This needs a login, which is a part of the next task.
 - Rules need events with the right fields. If a program sends `process.command_line` without `event.category: process`, the rules for
   `process_creation` do not see it, and there is no message.
 - `test-rules` is only as good as the events. If I believe something wrong about a log, it is wrong in the rule and in its events, and the test
   passes. Events of a real program are better than invented ones. All events in `rules/` are invented.
 - Every search needs an event, but not every value in it. If a search has a list of ten words, one of them is enough for `test-rules`.
-- `detect` does not ask if a rule has passed its tests.
+- `detect` and `alert update` do not ask if a rule has passed its tests.
+- `test-rules` needs a correlation and its rules together, so give it the folder and not one file.
 - RE2 is not exactly the same as other programs for regular expressions. `\d` and `\w` know only ASCII, and `$` does not fit in front of a
   line break at the end.
 - In a list, `not` with words is dangerous: if a filter looks for the word `backup` anywhere in the event, an attacker writes `backup` into
@@ -655,7 +813,17 @@ needed the word `/wget`. I added four events and changed two, and now it is 71 o
 lines, which has only two events. Six make no difference, because capital and small letters are the same. And seven are details, such as the
 space at the end of `Failed password for `. Then I damaged the files with test events in 60,000 ways. None of them crashed it.
 
-I also broke the code in small ways, to see if a test notices. For `test-rules`, they noticed 225 of 245, and two of the others were real
+For the correlations, I did the same with the SQL that pySigma makes for SQLite: 600 random correlations, and 6 random lists of events for each. minisiem got
+the events in another order and in small parts, and pySigma got all at once. Both found the same 17,823 windows. (Three differences are wanted, so I
+left them out: pySigma ignores events without the field in `group-by`, it also reports a window at an event without the field that is counted, and an order at events that come after
+the last step.) One of the normal tests compares
+the windows with a simple loop, and another one shows that the order of arrival makes no difference.
+
+Then I killed `alert update` nine times with `kill -9` while another program added 40,000 events. After this, it had the same alerts with the same events as a run without any
+break. I also damaged the three files with correlations in 121,000 ways, and each one gave a rule or an error.
+
+I also broke the code in small ways, to see if a test notices. For the correlations and alerts, they noticed 908 of 962. One of the others was a
+real gap: after a new rule, a closed alert could have come back, and no test said so. For `test-rules`, they noticed 225 of 245, and two of the others were real
 gaps. For the rules, they noticed 808 of 854. For `serve`, it was 426 of 477. For the
 collectors, it was 662 of 746, and then I added tests for the real gaps. Before, I did the same with the first part, in 766 small ways. 665 are
 noticed. In the first run, it was 640 of 773, and some of the others were real gaps, for example a database that is only half

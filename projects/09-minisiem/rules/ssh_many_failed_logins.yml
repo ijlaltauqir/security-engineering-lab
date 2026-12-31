@@ -1,0 +1,24 @@
+title: Many failed SSH logins from one address
+name: ssh_many_failed_logins
+id: 22530d59-d45c-41ed-9005-fa1315728be5
+status: experimental
+description: >
+  Somebody guesses passwords. One failed login is normal, and five in ten minutes are not.
+references:
+  - https://attack.mitre.org/techniques/T1110/001/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.credential-access
+  - attack.t1110.001
+correlation:
+  type: event_count
+  rules: ssh_failed_login
+  group-by: source.ip
+  timespan: 10m
+  condition:
+    gte: 5
+falsepositives:
+  - A program that still has an old password.
+  - Many people behind one address, such as an office.
+level: medium

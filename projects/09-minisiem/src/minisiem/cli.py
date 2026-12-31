@@ -13,16 +13,16 @@ import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
 
-from minisiem import __version__, keys
+from minisiem import __version__, alerts, keys
 from minisiem.collect import Collector, open_socket
 from minisiem.health import judge, load_health
 from minisiem.reader import Summary, read_events
-from minisiem.rule_tests import file_for, find_lost_files, try_rule
+from minisiem.rule_tests import file_for, find_lost_files, try_correlation, try_rule
 from minisiem.rules import Loaded, Rule, detect, load_rules
 from minisiem.schema import SchemaError, time
 from minisiem.search import Query, search
@@ -40,10 +40,14 @@ HEALTH_TABLE = "{:<20} {:<8} {:>12} {:>9} {:>9}  {:<20}  {}"
 HEALTH_TITLES = ("SOURCE", "STATE", "STORED", "REFUSED", "LOST", "LAST EVENT (UTC)", "WHY")
 KEY_TABLE = "{:<20} {:>12}  {:<20}  {:<20}"
 KEY_TITLES = ("KEY", "STORED", "LAST EVENT (UTC)", "CREATED (UTC)")
-RULE_TABLE = "{:<14} {:<20} {}"
-RULE_TITLES = ("LEVEL", "ATT&CK", "RULE")
+RULE_TABLE = "{:<14} {:<20} {:<6} {}"
+RULE_TITLES = ("LEVEL", "ATT&CK", "ALERT", "RULE")
 TEST_TABLE = "{:<8} {:>5} {:>9}  {}"
 TEST_TITLES = ("RESULT", "MATCH", "NO MATCH", "RULE")
+ALERT_TABLE = "{:>5}  {:<12}  {:<8}  {:>7}  {:<20}  {}"
+ALERT_TITLES = ("ALERT", "STATE", "LEVEL", "EVENTS", "LAST SEEN (UTC)", "WHAT")
+# An attacker can choose a user name with 32,768 letters.
+LONGEST_SUBJECT = 200
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -51,7 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="minisiem",
         description="Keep the events of many programs in one place, and search them.",
         epilog="Exit codes: 0 everything is fine, 1 some lines are no events, some rules cannot be "
-        "used or fail their tests, or a source is not healthy, 2 usage error, 3 it did not work.",
+        "used or fail their tests, a source is not healthy, or an alert is open, 2 usage error, "
+        "3 it did not work.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -129,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Delete a key. It stops working at once, also while 'serve' is running.",
         allow_abbrev=False,
     )
-    key_list = actions.add_parser("list", help="show all keys", allow_abbrev=False)
+    actions.add_parser("list", help="show all keys", allow_abbrev=False)
     for command in (key_add, key_revoke):
         command.add_argument(
             "name", type=key_name, metavar="NAME", help="who uses it. One key for each program"
@@ -190,10 +195,59 @@ def build_parser() -> argparse.ArgumentParser:
         "detect",
         help="find events with rules",
         description="Compare the stored events with Sigma rules, and print what they find, in the "
-        "order in which the events arrived.",
+        "order in which the events arrived. This is to try rules. It makes no alerts.",
         allow_abbrev=False,
     )
-    for command in (to_check, to_test, to_detect):
+
+    to_alert = commands.add_parser(
+        "alert",
+        help="make alerts, and work with them",
+        description="An alert is everything that a rule finds about the same computer, user or "
+        "address, until somebody closes it.",
+        allow_abbrev=False,
+    )
+    alert_actions = to_alert.add_subparsers(dest="action", required=True)
+    alert_update = alert_actions.add_parser(
+        "update",
+        help="check the new events with rules",
+        description="Compare all events that are new since the last time with Sigma rules and "
+        "correlations. Print the alerts that are new or open again.",
+        allow_abbrev=False,
+    )
+    alert_list = alert_actions.add_parser(
+        "list",
+        help="show alerts",
+        description="Show the alerts that are not closed, the most important one first. The exit "
+        "code is 1 if one of them is open.",
+        allow_abbrev=False,
+    )
+    alert_list.add_argument("--all", action="store_true", help="show closed alerts too")
+    alert_list.add_argument(
+        "--limit",
+        type=whole_number(1, 100_000),
+        default=100,
+        metavar="N",
+        help="show only the first ones (default: %(default)s)",
+    )
+    alert_show = alert_actions.add_parser(
+        "show",
+        help="show one alert with its events",
+        description="Print the events of an alert, and to standard error, what happened to it.",
+        allow_abbrev=False,
+    )
+    alert_set = alert_actions.add_parser(
+        "set",
+        help="change the state of an alert",
+        description="'acknowledged' means that somebody works on it. After more than a day, a new "
+        "event opens it again. 'closed' means that it is done. A new event makes a new alert.",
+        allow_abbrev=False,
+    )
+    for command in (alert_show, alert_set):
+        command.add_argument("number", type=whole_number(1, 2**63 - 1), metavar="ALERT")
+    alert_set.add_argument("state", choices=alerts.STATES)
+    alert_set.add_argument("--why", default="", metavar="TEXT", help="necessary for 'closed'")
+
+    for command in (to_check, to_test, to_detect, alert_update):
         command.add_argument(
             "rules", type=Path, nargs="+", metavar="RULE", help="a rule, or a folder with rules"
         )
@@ -206,8 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     to_prune = commands.add_parser(
         "prune",
         help="delete old events",
-        description="Delete all events that arrived more than some days ago. Nobody can get them "
-        "back.",
+        description="Delete all events that arrived more than some days ago, and all alerts that "
+        "were closed before this. Nobody can get them back.",
         allow_abbrev=False,
     )
     # No default, because this deletes something.
@@ -215,7 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--days", type=whole_number(1, 36_500), required=True, metavar="N", help="keep this many"
     )
     with_database = (to_add, to_collect, to_serve, to_health, to_search, to_detect, to_prune)
-    for command in (*with_database, key_add, key_revoke, key_list):
+    with_actions = (*alert_actions.choices.values(), *actions.choices.values())
+    for command in (*with_database, *with_actions):
         command.add_argument(
             "--db", type=Path, required=True, metavar="FILE", help="the SQLite database"
         )
@@ -289,6 +344,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return print_events(db, query)
             if args.command == "detect":
                 return print_matches(db, args.rules, args.arrived_since or "")
+            if args.command == "alert":
+                return work_with_alerts(db, args)
             return delete_old(db, args.days)
     except (sqlite3.Error, WrongFile) as error:
         say(f"cannot use the database {str(args.db)!a}: {error}")
@@ -496,15 +553,18 @@ def print_lines(objects: Iterable[object]) -> None:
 
 def check_rules(paths: Sequence[Path]) -> int:
     loaded = load_rules(paths)
+    with_alerts = loaded.with_alerts()
     print(RULE_TABLE.format(*RULE_TITLES))
-    for rule in loaded.rules:
-        print(RULE_TABLE.format(rule.level, " ".join(rule.techniques), rule.title))
+    for rule in (*loaded.rules, *loaded.correlations):
+        alert = "yes" if rule.id in with_alerts else "no"
+        print(RULE_TABLE.format(rule.level, " ".join(rule.techniques), alert, rule.title))
     return report_problems(loaded)
 
 
 def test_rules(paths: Sequence[Path]) -> int:
     loaded = load_rules(paths)
     results = [try_rule(rule, loaded.files[rule.id], now()) for rule in loaded.rules]
+    results += [try_correlation(each, loaded, now()) for each in loaded.correlations]
     print(TEST_TABLE.format(*TEST_TITLES))
     for result in results:
         word = "FAILED" if result.problems else "ok"
@@ -531,7 +591,7 @@ def report_problems(loaded: Loaded) -> int:
         say(f"{str(path)!a}: {reason}")
     if loaded.problems:
         say(f"rules that are NOT used: {len(loaded.problems):,}")
-    say(f"rules that can be used: {len(loaded.rules):,}")
+    say(f"rules that can be used: {len(loaded.rules) + len(loaded.correlations):,}")
     return EXIT_NOT_OK if loaded.problems else EXIT_OK
 
 
@@ -539,6 +599,9 @@ def print_matches(db: sqlite3.Connection, paths: Sequence[Path], since: str) -> 
     loaded = load_rules(paths)
     # One bad rule must not switch off all others. But the exit code says that something is wrong.
     code = report_problems(loaded)
+    if loaded.correlations:
+        count = len(loaded.correlations)
+        say(f"correlations that are not used here, but only in 'alert update': {count:,}")
     if loaded.rules:
         found = Found()
         print_lines(find_matches(db, loaded.rules, since, found))
@@ -568,8 +631,90 @@ def find_matches(
             yield {"rule": about, "event_id": number, "event": event}
 
 
+def work_with_alerts(db: sqlite3.Connection, args: argparse.Namespace) -> int:
+    if args.action == "update":
+        return update_alerts(db, args.rules)
+    updated = alerts.last_update(db)
+    if updated is None:
+        # Not "there are no alerts". Nobody has ever looked.
+        say("'alert update' was never used with this database")
+        return EXIT_NOT_OK
+    if args.action == "list":
+        say(f"last 'alert update': {short_time(updated[0])} (UTC). Newer events: {updated[1]:,}")
+        return show_alerts(db, args.all, args.limit)
+    try:
+        if args.action == "show":
+            return show_alert(db, args.number)
+        alert = alerts.change_state(db, args.number, args.state, args.why, now())
+    except alerts.AlertError as error:
+        say(str(error))
+        return EXIT_USAGE
+    # With the number of events, because there can be more than a minute ago.
+    say(f"alert {alert.id} with {alert.events:,} events is {alert.state}: {describe(alert)}")
+    return EXIT_OK
+
+
+def update_alerts(db: sqlite3.Connection, paths: Sequence[Path]) -> int:
+    loaded = load_rules(paths)
+    code = report_problems(loaded)
+    if not loaded.rules:
+        return code
+    changes = alerts.update(db, loaded, now())
+    say(f"events checked: {changes.events:,}, alerts with new events: {len(changes.alerts):,}")
+    say(f"alerts that are new or open again: {len(changes.opened):,}")
+    # Only now, when everything is stored. A reader that stops early must not stop the rules.
+    print_lines(asdict(alerts.find_alert(db, number)) for number in changes.opened)
+    return code
+
+
+def show_alerts(db: sqlite3.Connection, closed: bool, limit: int) -> int:
+    states = alerts.STATES if closed else alerts.STATES[:2]
+    print(ALERT_TABLE.format(*ALERT_TITLES))
+    for alert in alerts.list_alerts(db, states, limit):
+        last = short_time(alert.last_seen)
+        about = (alert.id, alert.state, alert.level, f"{alert.events:,}", last)
+        print(ALERT_TABLE.format(*about, describe(alert)))
+    count = alerts.count_alerts(db)
+    hidden = sum(count.get(state, 0) for state in states) - limit
+    if hidden > 0:
+        say(f"alerts that are not shown: {hidden:,}. Use --limit")
+    return EXIT_NOT_OK if count.get("open") else EXIT_OK
+
+
+def describe(alert: alerts.Alert) -> str:
+    # json.dumps escapes everything that could change the terminal, and nobody can write a user
+    # name that looks like a second field.
+    subject = json.dumps(alert.subject)
+    if len(subject) > LONGEST_SUBJECT:
+        subject = subject[:LONGEST_SUBJECT] + "..."
+    return f"{alert.title} {subject}"
+
+
+def show_alert(db: sqlite3.Connection, number: int) -> int:
+    alert = alerts.find_alert(db, number)
+    say(f"alert {alert.id}, {alert.level}: {describe(alert)}")
+    for time_, state, why in alerts.read_history(db, number):
+        say(f"{short_time(time_)} {state}: {why!a}")
+    first, last = short_time(alert.first_seen), short_time(alert.last_seen)
+    say(f"events: {alert.events:,}, from {first} to {last}")
+    deleted = alert.events - alerts.count_events(db, number)
+    if deleted:
+        say(f"events that 'prune' has deleted: {deleted:,}")
+    print_lines(
+        {"event_id": event_id, "event": event} for event_id, event in alerts.events_of(db, number)
+    )
+    return EXIT_OK
+
+
 def delete_old(db: sqlite3.Connection, days: int) -> int:
-    pruned = prune(db, before=now() - timedelta(days=days))
+    before = now() - timedelta(days=days)
+    closed, left = alerts.prune_alerts(db, before)
+    if closed:
+        say(f"{closed:,} closed alerts deleted")
+    if left:
+        say(f"{left:,} alerts of this age are not closed, so they stay, with their names")
+    # The last step, because it also empties the -wal file.
+    pruned = prune(db, before)
     say(f"{pruned.events:,} events deleted")
     if not pruned.gone:
         say("another program is reading, so a copy is still in the -wal file. Try it again later")

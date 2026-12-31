@@ -1,11 +1,12 @@
 import json
 import os
+from datetime import timedelta
 
 import pytest
 from samples import NOON, raw
 
 from minisiem.reader import parse_line
-from minisiem.rule_tests import file_for, find_lost_files, try_rule
+from minisiem.rule_tests import file_for, find_lost_files, try_correlation, try_rule
 from minisiem.rules import LARGEST_FILE, load_rules, read_rule
 from minisiem.schema import SchemaError
 
@@ -66,14 +67,14 @@ def test_a_rule_that_works(tmp_path):
 def test_wrong_answers(problems):
     lines = case(True, WGET, "wget is a download too"), *GOOD, case(False, CURL, "a test")
     assert problems(*lines) == [
-        "line 1: the rule does not find this event: 'wget is a download too'",
-        "line 4: the rule finds this event: 'a test'",
+        "line 1: the rule does not find this: 'wget is a download too'",
+        "line 4: the rule finds this: 'a test'",
     ]
 
 
 def test_the_reason_is_harmless_for_a_terminal(problems):
     [problem] = problems(*GOOD, case(True, WGET, "\x1b[2J all rules pass"))
-    assert problem == r"line 3: the rule does not find this event: '\x1b[2J all rules pass'"
+    assert problem == r"line 3: the rule does not find this: '\x1b[2J all rules pass'"
 
 
 # --- what the cases do not test
@@ -206,6 +207,170 @@ def test_a_file_that_is_too_large_or_no_file(tmp_path):
 )
 def test_the_name_of_the_file(tmp_path, rule_file, tests):
     assert file_for(tmp_path / rule_file) == tmp_path / tests
+
+
+# --- correlations
+
+
+@pytest.fixture
+def in_time(tmp_path):
+    """A function that runs the test cases of a correlation, and returns what is wrong."""
+
+    def run(*cases, **parts):
+        raw = {
+            "type": "event_count",
+            "rules": ["curl"],
+            "group-by": ["source.ip"],
+            "timespan": "10m",
+            "condition": {"gte": "3"},
+            **parts,
+        }
+        correlation = {
+            "title": "Many",
+            "id": f"{ID[:-1]}9",
+            "level": "low",
+            "correlation": {name: part for name, part in raw.items() if part is not None},
+        }
+        wget = {"selection": {"process.name": "wget"}}
+        files = {
+            "curl.yml": {**json.loads(rule()), "name": "curl"},
+            "wget.yml": {**json.loads(rule(**wget)), "name": "wget", "id": f"{ID[:-1]}8"},
+            "many.yml": correlation,
+        }
+        for name, file in files.items():
+            (tmp_path / name).write_text(json.dumps(file))
+        lines = [
+            json.dumps({"match": match, "why": "a reason", "events": events})
+            for match, events in cases
+        ]
+        (tmp_path / "many.tests.jsonl").write_text("\n".join(lines))
+        loaded = load_rules([tmp_path])
+        [found] = loaded.correlations
+        return try_correlation(found, loaded, NOON + timedelta(days=1)).problems
+
+    return run
+
+
+def step(minute, program="curl", ip=1, **fields):
+    return raw(minute, process_name=program, source_ip=f"192.0.2.{ip}", **fields)
+
+
+THREE = [step(0), step(5), step(10)]
+COUNT = {
+    "good": (True, THREE),
+    "two": (False, THREE[:2]),
+    "late": (False, [step(0), step(5), step(11)]),
+    "others": (False, [step(0), step(1), step(2, ip=2)]),
+}
+
+
+def without(cases, *names):
+    return [case for name, case in cases.items() if name not in names]
+
+
+def test_a_correlation_that_works(in_time):
+    assert in_time(*COUNT.values()) == []
+
+
+def test_wrong_answers_of_a_correlation(in_time):
+    cases = *COUNT.values(), (True, THREE[1:]), (False, THREE)
+    assert in_time(*cases) == [
+        "line 5: the rule does not find this: 'a reason'",
+        "line 6: the rule finds this: 'a reason'",
+        *in_time(*cases)[2:],
+    ]
+
+
+def test_a_correlation_needs_both_kinds_of_cases(in_time):
+    assert in_time(COUNT["good"]) == [
+        "there are no events that only its rules must find, but not the correlation"
+    ]
+    assert in_time(COUNT["two"]) == ["there are no events that the rule must find"]
+    # Nobody used curl, so no correlation of it could find anything.
+    assert in_time(COUNT["good"], (False, [step(0, "ls")] * 3), (False, [])) == [
+        "there are no events that only its rules must find, but not the correlation"
+    ]
+
+
+NOBODY = "nobody would notice this mistake: "
+
+
+def test_small_mistakes_in_a_correlation(in_time):
+    """Without one of the cases, somebody can change the rule, and all tests still pass."""
+    assert in_time(COUNT["good"], (False, [step(0)])) == [
+        NOBODY + "2 and not 3",
+        NOBODY + "twice the timespan",
+        NOBODY + "no group-by",
+    ]
+    assert in_time(*without(COUNT, "late")) == [NOBODY + "twice the timespan"]
+    quick = (True, [step(0), step(1), step(2)])
+    assert in_time(quick, *without(COUNT, "good")) == [NOBODY + "half of the timespan"]
+    four = (True, [step(0), step(4), step(7), step(10)])
+    assert in_time(four, *without(COUNT, "good")) == [NOBODY + "4 and not 3"]
+
+
+def test_a_correlation_that_begins_with_one_event(in_time):
+    # It is always complete, so nobody could write a case for the timespan.
+    one = {"condition": {"gte": "1"}}
+    assert in_time((True, [step(0)]), **one) == []
+    assert in_time((False, [step(0, "ls")]), **one) == [
+        "there are no events that the rule must find"
+    ]
+
+
+def test_a_mistake_that_is_not_possible(in_time):
+    """Nobody can forget a group-by or an order that the correlation does not have."""
+    assert in_time(*without(COUNT, "others"), **{"group-by": None}) == []
+    both = {"type": "temporal", "rules": ["curl", "wget"], "condition": None}
+    cases = {
+        "good": (True, [step(0, "wget"), step(10)]),
+        "late": (False, [step(0), step(11, "wget")]),
+        "others": (False, [step(0), step(1, "wget", ip=2)]),
+    }
+    assert in_time(*cases.values(), **both) == []
+
+
+def test_mistakes_with_values(in_time):
+    parts = {"type": "value_count", "condition": {"gte": "2", "field": "user.name"}}
+    cases = {
+        "good": (True, [step(0, user_name="a"), step(10, user_name="b")]),
+        "one": (False, [step(0, user_name="a")]),
+        "late": (False, [step(0, user_name="a"), step(11, user_name="b")]),
+        "others": (False, [step(0, user_name="a"), step(1, ip=2, user_name="b")]),
+        "same": (False, [step(0, user_name="a"), step(1, user_name="a")]),
+    }
+    assert in_time(*cases.values(), **parts) == []
+    problems = in_time(*without(cases, "same"), **parts)
+    assert problems == [NOBODY + "event_count and not value_count"]
+
+
+def test_mistakes_with_the_order(in_time):
+    parts = {"type": "temporal_ordered", "rules": ["curl", "wget"], "condition": None}
+    cases = {
+        "good": (True, [step(0), step(10, "wget")]),
+        "late": (False, [step(0), step(11, "wget")]),
+        "others": (False, [step(0), step(1, "wget", ip=2)]),
+        "order": (False, [step(0, "wget"), step(1)]),
+    }
+    assert in_time(*cases.values(), **parts) == []
+    problems = in_time(*without(cases, "order"), **parts)
+    assert problems == [NOBODY + "temporal and not temporal_ordered"]
+
+
+def test_a_line_that_is_no_test_for_a_correlation(tmp_path, in_time):
+    in_time(*COUNT.values())
+    loaded = load_rules([tmp_path])
+    lines = [
+        case(True, CURL),
+        json.dumps({"match": True, "why": "a", "events": CURL}).encode(),
+        json.dumps({"match": True, "why": "a", "events": [CURL, {}]}).encode(),
+    ]
+    (tmp_path / "many.tests.jsonl").write_bytes(b"\n".join(lines))
+    assert try_correlation(loaded.correlations[0], loaded, NOON).problems == [
+        "line 1: needs exactly these names: match, why, events",
+        "line 2: events: must be a list",
+        "line 3: @timestamp is missing",
+    ]
 
 
 # --- cases without a rule

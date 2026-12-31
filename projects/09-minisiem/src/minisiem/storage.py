@@ -96,8 +96,7 @@ def open_database(path: Path, create: bool = False) -> sqlite3.Connection:
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 if not db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
-                    for statement in SCHEMA:
-                        db.execute(statement)
+                    _create_tables(db)
         # Or we would write our tables into the database of another program.
         if db.execute("PRAGMA application_id").fetchone()[0] != FORMAT:
             raise WrongFile("this is not a database of this version of minisiem")
@@ -113,13 +112,27 @@ def open_database(path: Path, create: bool = False) -> sqlite3.Connection:
     return db
 
 
+def open_in_memory() -> sqlite3.Connection:
+    """Return an empty database that is gone when it is closed. The tests of rules use it."""
+    db = sqlite3.connect(":memory:", isolation_level=None)
+    _create_tables(db)
+    return db
+
+
+def _create_tables(db: sqlite3.Connection) -> None:
+    for statement in SCHEMA:
+        db.execute(statement)
+
+
 @contextmanager
-def writing(db: sqlite3.Connection, max_bytes: int) -> Iterator[None]:
+def writing(db: sqlite3.Connection, max_bytes: int | None) -> Iterator[None]:
     """One transaction: everything in the block is stored or, after any error, nothing."""
     # A full database refuses new events and keeps the old ones. If it made room, an attacker
-    # could wash away his traces with a flood of harmless events.
-    pages = max_bytes // db.execute("PRAGMA page_size").fetchone()[0]
-    db.execute(f"PRAGMA max_page_count = {pages}")
+    # could wash away his traces with a flood of harmless events. None is for alerts. They have no
+    # limit, or the same flood would switch them off.
+    if max_bytes is not None:
+        pages = max_bytes // db.execute("PRAGMA page_size").fetchone()[0]
+        db.execute(f"PRAGMA max_page_count = {pages}")
     # "with db" is commit at the end, or rollback after an error.
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -133,7 +146,7 @@ def insert(db: sqlite3.Connection, event: Event) -> None:
     db.execute("INSERT INTO events (fields) VALUES (?)", (line,))
 
 
-def add(db: sqlite3.Connection, events: Iterable[Event], max_bytes: int) -> int:
+def add(db: sqlite3.Connection, events: Iterable[Event], max_bytes: int | None) -> int:
     """Store all of these events or, after any error, none of them. Return how many."""
     count = 0
     with writing(db, max_bytes):

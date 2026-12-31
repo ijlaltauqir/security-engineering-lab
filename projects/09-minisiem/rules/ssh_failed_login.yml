@@ -1,4 +1,5 @@
 title: Failed SSH login
+name: ssh_failed_login
 id: 2bc25363-ec9d-4dab-b350-a35147830923
 status: experimental
 description: >

@@ -1,0 +1,29 @@
+title: SSH login after many failed ones
+name: ssh_login_after_many_failed
+id: 6296b257-d26a-4b2b-8982-5b9beae14b0e
+status: experimental
+description: >
+  Somebody guessed passwords, and then a login from the same address worked. So maybe he has found
+  the right one.
+references:
+  - https://attack.mitre.org/techniques/T1110/001/
+  - https://attack.mitre.org/techniques/T1078/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.credential-access
+  - attack.initial-access
+  - attack.t1110.001
+  - attack.t1078
+correlation:
+  type: temporal_ordered
+  rules:
+    - ssh_many_failed_logins    # this is a correlation too
+    - ssh_login
+  group-by: source.ip
+  timespan: 1h
+  # The guessing alone is an alert too. A normal login is not, because its level is informational.
+  generate: true
+falsepositives:
+  - Somebody forgot his password, and then remembered it.
+level: high

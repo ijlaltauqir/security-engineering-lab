@@ -1,0 +1,25 @@
+title: Failed SSH logins of many users from one address
+name: ssh_many_users
+id: 54a7f0e7-5647-44aa-b061-9eaded3cd07c
+status: experimental
+description: >
+  Somebody tries a few common passwords with many users (password spraying). Each user has only one
+  or two failed logins, so nothing looks strange if we look at one user.
+references:
+  - https://attack.mitre.org/techniques/T1110/003/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.credential-access
+  - attack.t1110.003
+correlation:
+  type: value_count
+  rules: ssh_failed_login
+  group-by: source.ip
+  timespan: 10m
+  condition:
+    field: user.name
+    gte: 5
+falsepositives:
+  - Many people behind one address, such as an office.
+level: medium

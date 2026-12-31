@@ -3,6 +3,51 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-31: 09 minisiem, from many events to one alert
+
+**Built:** `minisiem alert update` makes alerts of the new events, and `alert list`, `show` and `set` are for the people who work with them. There is a second kind of
+rule, the *correlation*, which counts what other rules find. Four rules are new, and three of them are correlations. There are 1,800 tests now, before there were 1,634.
+
+**Main idea:** one failed login is normal, and five in ten minutes from one address are not. No single event shows this. So a window slides over the events, and for each
+event, the program looks at the ten minutes before it. In my demo, 200 attempts give one alert, and the login that worked gives a second one with the level *high*.
+
+**How it works:** the types of a correlation look different, but three of them ask the same question: how many *different* things are in the window? For `event_count`, these
+are events, for `value_count`, they are values such as user names, and for `temporal`, they are rules. So `find_complete` in `correlation.py` needs only one counter. And what a
+correlation finds is stored like the find of a normal rule. So a correlation can use another correlation, and I needed no extra code for this.
+
+**Security point:** to put many events into one alert is called *deduplication*, and it can hide an attack. If a closed alert took in new events, nobody would see them. So a
+new event after closing always makes a new alert. And `acknowledged` is only good for one day, then the alert is open again. The rule "only one alert that is not closed" is
+in the database, as a `UNIQUE` index. So it is also true when two programs write at the same time.
+
+**Mistakes, found by trying it:**
+
+- A test that proves nothing, again. For this entry, I wanted to show what happens without `AUTOINCREMENT` for the matches. I removed it, and my test still passed. But the
+  danger is real: after `prune`, the numbers begin at 1 again, and the correlation believes that it has already seen the next attack. My test sent five events one by one. It must send
+  all five at once. Then I broke 14 more parts of the SQL by hand. Three were not noticed, and now they are.
+- `test-rules` wanted something impossible: for a correlation with `gte: 1`, nobody can write a case that must not match. But the README says that people should write such a
+  correlation. Now this kind needs only one case.
+- My first measurement was wrong. All 200,000 events had the same time, because I had put them into the future, and minisiem corrects this. It said 40 seconds. With the right times,
+  it is 12.
+
+An event from the year 1 was a danger too. "Ten minutes earlier" is an error in Python then, and one such event would have stopped all rules. So times are numbers in this part.
+
+I compared the windows with the SQL that pySigma makes, with 3,600 random lists of events. There was no difference in 17,823 windows. I killed `alert update` nine times with
+`kill -9`, and the alerts were the same as without it. I broke the new code in 962 small ways, and the tests noticed 908. What is left are mostly texts of messages, and changes that
+make no difference.
+
+**What does not work:** an attacker who knows the rule makes four attempts and waits. In the first example of the README, he needs only four, and no correlation finds him. The history of an
+alert says when and why, but not who. This needs a login, and that is the next task. And nobody starts `alert update` again and again, so it needs `cron`.
+
+**Can you explain it?**
+1. Why is a window that slides better than fixed windows from 8:00 to 8:10 and 8:10 to 8:20? How would an attacker use the fixed ones?
+2. What happens to a new event if its alert is `open`, `acknowledged` or `closed`? Why is it dangerous if a closed alert takes in new events?
+3. An event arrives an hour late. Why must the program also look at windows that end after it?
+
+**Try it yourself:** in `projects/09-minisiem`, change `gte: 5` to `gte: 4` in `rules/ssh_many_failed_logins.yml`. What does `minisiem test-rules rules` say? Then make a new database with
+`python tests/samples.py events.jsonl`, `minisiem add events.jsonl --db new.sqlite3` and `minisiem alert update rules --db new.sqlite3`. Which attacker do you find now? How many people
+in an office would give a false alarm? Change it back. At last, remove `AUTOINCREMENT` from the table `matches` in `alerts.py`, and run `pytest -k after_prune`. Which attack would
+nobody see?
+
 ## 2026-12-31: 09 minisiem, rules that are tested like code
 
 **Built:** `minisiem test-rules` compares each rule with its own test events. Next to `rules/ssh_failed_login.yml`, there is now

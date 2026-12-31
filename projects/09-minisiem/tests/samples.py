@@ -1,6 +1,7 @@
 """Events for the tests and for the demo. All of them are invented.
 
-python tests/samples.py events.jsonl
+python tests/samples.py events.jsonl           a small demo
+python tests/samples.py attack.jsonl attack    somebody guesses passwords
 """
 
 from __future__ import annotations
@@ -22,9 +23,10 @@ def raw(minute: float = 0, **fields: object) -> dict[str, object]:
 
 def ssh_login(second: int, user: str, outcome: str, source: str = "198.51.100.7") -> str:
     word = "Failed" if outcome == "failure" else "Accepted"
+    moment = datetime(2026, 12, 30, 8, 14, tzinfo=UTC) + timedelta(seconds=second)
     return json.dumps(
         {
-            "@timestamp": f"2026-12-30T08:14:{second:02}+00:00",
+            "@timestamp": moment.isoformat(),
             "event": {"module": "sshd", "category": ["authentication"], "outcome": outcome},
             "host": {"name": "web01.example.com"},
             "source": {"ip": source, "port": 40100 + second},
@@ -79,5 +81,19 @@ def demo() -> list[str]:
     ]
 
 
+def attack() -> list[str]:
+    """200 passwords for six users, and one of them is right. Two other people work normally."""
+    users = ("root", "admin", "backup", "deploy", "test", "oracle")
+    attacker = "203.0.113.50"
+    return [
+        ssh_login(60, "ijlal", "failure", source="192.0.2.20"),
+        ssh_login(65, "ijlal", "success", source="192.0.2.20"),
+        *(ssh_login(100 + i, users[i % 6], "failure", source=attacker) for i in range(200)),
+        ssh_login(301, "backup", "success", source=attacker),
+        ssh_login(400, "deploy", "success", source="192.0.2.21"),
+    ]
+
+
 if __name__ == "__main__":
-    Path(sys.argv[1]).write_text("".join(line + "\n" for line in demo()))
+    lines = attack() if sys.argv[2:] == ["attack"] else demo()
+    Path(sys.argv[1]).write_text("".join(line + "\n" for line in lines))
