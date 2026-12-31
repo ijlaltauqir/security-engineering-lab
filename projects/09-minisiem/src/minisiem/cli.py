@@ -7,9 +7,11 @@ import asyncio
 import fcntl
 import json
 import os
+import re
 import signal
 import socket
 import sqlite3
+import ssl
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
@@ -18,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
 
-from minisiem import __version__, alerts, keys
+from minisiem import __version__, alerts, audit, keys
 from minisiem.collect import Collector, open_socket
 from minisiem.health import judge, load_health
 from minisiem.reader import Summary, read_events
@@ -27,7 +29,7 @@ from minisiem.rules import Loaded, Rule, detect, load_rules
 from minisiem.schema import SchemaError, time
 from minisiem.search import Query, search
 from minisiem.sources import NAME, SettingsError, Source, load_sources, read_address
-from minisiem.storage import WrongFile, add, open_database, prune, stored_events
+from minisiem.storage import WrongFile, add, open_database, prune, stored_events, writing
 
 EXIT_OK = 0
 EXIT_NOT_OK = 1
@@ -40,6 +42,11 @@ HEALTH_TABLE = "{:<20} {:<8} {:>12} {:>9} {:>9}  {:<20}  {}"
 HEALTH_TITLES = ("SOURCE", "STATE", "STORED", "REFUSED", "LOST", "LAST EVENT (UTC)", "WHY")
 KEY_TABLE = "{:<20} {:>12}  {:<20}  {:<20}"
 KEY_TITLES = ("KEY", "STORED", "LAST EVENT (UTC)", "CREATED (UTC)")
+USER_TABLE = "{:<20} {:<8}  {:<20}  {:<20}"
+USER_TITLES = ("USER", "ROLE", "LAST LOGIN (UTC)", "CREATED (UTC)")
+# The same as in users.py. That module needs a moment to load, and "search" does not need it.
+ROLES = ("viewer", "analyst", "admin")
+ROLES_HELP = "viewer: only look. analyst: also change alerts. admin: also see the audit log"
 RULE_TABLE = "{:<14} {:<20} {:<6} {}"
 RULE_TITLES = ("LEVEL", "ATT&CK", "ALERT", "RULE")
 TEST_TABLE = "{:<8} {:>5} {:>9}  {}"
@@ -90,22 +97,36 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     to_serve.add_argument(
-        "--listen",
-        type=listen_address,
-        default="8514",
-        metavar="ADDRESS",
-        help="a port, for programs on this computer, or an address and a port, such as "
-        "192.0.2.1:8514 (default: %(default)s)",
-    )
-    to_serve.add_argument("--tls-cert", type=Path, metavar="FILE", help="certificate (PEM)")
-    to_serve.add_argument("--tls-key", type=Path, metavar="FILE", help="its private key (PEM)")
-    to_serve.add_argument(
         "--per-minute",
         type=whole_number(1, 1_000_000),
         default=120,
         metavar="N",
         help="how many requests each key may send (default: %(default)s)",
     )
+    to_dashboard = commands.add_parser(
+        "dashboard",
+        help="show alerts and events in a browser",
+        description="Show the database to people who have a login, until Ctrl+C. Create them with "
+        "'minisiem user add'.",
+        allow_abbrev=False,
+    )
+    to_dashboard.add_argument(
+        "--name",
+        type=host_name,
+        metavar="HOST",
+        help="the name that people type into the browser, such as siem.example.com",
+    )
+    for command, port in ((to_serve, "8514"), (to_dashboard, "8515")):
+        command.add_argument(
+            "--listen",
+            type=listen_address,
+            default=port,
+            metavar="ADDRESS",
+            help="a port, for this computer only, or an address and a port, such as "
+            f"192.0.2.1:{port} (default: %(default)s)",
+        )
+        command.add_argument("--tls-cert", type=Path, metavar="FILE", help="certificate (PEM)")
+        command.add_argument("--tls-key", type=Path, metavar="FILE", help="its private key (PEM)")
     for command in (to_add, to_collect, to_serve):
         command.add_argument(
             "--max-mb",
@@ -139,6 +160,58 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument(
             "name", type=key_name, metavar="NAME", help="who uses it. One key for each program"
         )
+
+    to_user = commands.add_parser(
+        "user",
+        help="say who may use 'dashboard'",
+        description="Create, show and remove the people who may log in.",
+        allow_abbrev=False,
+    )
+    user_actions = to_user.add_subparsers(dest="action", required=True)
+    user_add = user_actions.add_parser(
+        "add",
+        help="create a user",
+        description="Create a user and print his first password. Nobody can see it a second time.",
+        allow_abbrev=False,
+    )
+    user_role = user_actions.add_parser(
+        "role",
+        help="change what a user may do",
+        description="Change the role of a user. This works at once, also if he is logged in.",
+        allow_abbrev=False,
+    )
+    user_reset = user_actions.add_parser(
+        "reset",
+        help="give a user a new password",
+        description="Print a new password. Whoever is logged in with the old one is logged out.",
+        allow_abbrev=False,
+    )
+    user_remove = user_actions.add_parser(
+        "remove",
+        help="delete a user",
+        description="Delete a user. If he is logged in, this is over at once.",
+        allow_abbrev=False,
+    )
+    user_actions.add_parser("list", help="show all users", allow_abbrev=False)
+    for command in (user_add, user_role, user_reset, user_remove):
+        command.add_argument("name", type=key_name, metavar="NAME")
+    user_add.add_argument("--role", choices=ROLES, required=True, help=ROLES_HELP)
+    user_role.add_argument("role", choices=ROLES, help=ROLES_HELP)
+
+    to_audit = commands.add_parser(
+        "audit",
+        help="show who did what",
+        description="Print the audit log, the newest entry first: logins, searches, and every "
+        "change that a person made.",
+        allow_abbrev=False,
+    )
+    to_audit.add_argument(
+        "--limit",
+        type=whole_number(1, 100_000),
+        default=100,
+        metavar="N",
+        help="print only the newest ones (default: %(default)s)",
+    )
 
     to_health = commands.add_parser(
         "health",
@@ -260,17 +333,18 @@ def build_parser() -> argparse.ArgumentParser:
     to_prune = commands.add_parser(
         "prune",
         help="delete old events",
-        description="Delete all events that arrived more than some days ago, and all alerts that "
-        "were closed before this. Nobody can get them back.",
+        description="Delete all events that arrived more than some days ago, all alerts that were "
+        "closed before this, and the audit log of this time. Nobody can get them back.",
         allow_abbrev=False,
     )
     # No default, because this deletes something.
     to_prune.add_argument(
         "--days", type=whole_number(1, 36_500), required=True, metavar="N", help="keep this many"
     )
-    with_database = (to_add, to_collect, to_serve, to_health, to_search, to_detect, to_prune)
-    with_actions = (*alert_actions.choices.values(), *actions.choices.values())
-    for command in (*with_database, *with_actions):
+    with_database = (to_add, to_collect, to_serve, to_dashboard, to_health, to_search, to_detect)
+    with_actions = (alert_actions, actions, user_actions)
+    others = [command for group in with_actions for command in group.choices.values()]
+    for command in (*with_database, to_audit, to_prune, *others):
         command.add_argument(
             "--db", type=Path, required=True, metavar="FILE", help="the SQLite database"
         )
@@ -315,6 +389,12 @@ def key_name(argument: str) -> str:
     return argument
 
 
+def host_name(argument: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}", argument):
+        raise argparse.ArgumentTypeError("only a name, such as siem.example.com, without a port")
+    return argument
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "check-rules":
@@ -326,8 +406,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return collect(args.config, args.db, args.max_mb * MEGABYTE)
         if args.command == "serve":
             return serve(args)
-        # Only these two may create a database. For the others, a wrong name is an error.
-        create = args.command == "add" or (args.command == "key" and args.action == "add")
+        if args.command == "dashboard":
+            return show_dashboard(args)
+        # Only these may create a database. For the others, a wrong name is an error.
+        is_new = args.command in ("key", "user") and args.action == "add"
+        create = args.command == "add" or is_new
         with closing(open_database(args.db, create=create)) as db:
             if args.command == "add":
                 return add_files(db, args.files, args.max_mb * MEGABYTE)
@@ -337,6 +420,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.action == "revoke":
                     return delete_key(db, args.name)
                 return show_keys(db)
+            if args.command == "user":
+                return work_with_users(db, args)
+            if args.command == "audit":
+                return show_audit(db, args.limit)
             if args.command == "health":
                 return show_health(db)
             if args.command == "search":
@@ -347,6 +434,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.command == "alert":
                 return work_with_alerts(db, args)
             return delete_old(db, args.days)
+    except CannotListen as error:
+        say(str(error))
+        return error.code
     except (sqlite3.Error, WrongFile) as error:
         say(f"cannot use the database {str(args.db)!a}: {error}")
     except OSError as error:
@@ -421,30 +511,44 @@ async def collect_until_signal(
     await collector.run(stop)
 
 
-def serve(args: argparse.Namespace) -> int:
-    # Here, because FastAPI needs a moment to load, and "search" does not need it at all.
-    from minisiem import api, server
+class CannotListen(Exception):
+    """The server cannot start. The text says why."""
+
+    def __init__(self, code: int, why: str) -> None:
+        super().__init__(why)
+        self.code = code
+
+
+def listen(args: argparse.Namespace, secret: str) -> tuple[socket.socket, ssl.SSLContext | None]:
+    """Open the port for a server. "secret" is what nobody on the way may read."""
+    # Here, because uvicorn needs a moment to load, and "search" does not need it at all.
+    from minisiem import server
 
     host, port = args.listen
     if bool(args.tls_cert) != bool(args.tls_key):
-        say("--tls-cert and --tls-key are only possible together")
-        return EXIT_USAGE
+        raise CannotListen(EXIT_USAGE, "--tls-cert and --tls-key are only possible together")
     if not args.tls_cert and not ip_address(host).is_loopback:
-        say(
-            f"other computers can reach {host}, and everybody on the way could read the keys and "
-            "the events. Use --tls-cert and --tls-key"
+        raise CannotListen(
+            EXIT_USAGE,
+            f"other computers can reach {host}, and everybody on the way could read {secret} and "
+            "the events. Use --tls-cert and --tls-key",
         )
-        return EXIT_USAGE
     try:
         tls = server.load_certificate(args.tls_cert, args.tls_key) if args.tls_cert else None
     except OSError as error:
-        say(f"cannot use the certificate: {error.strerror or error}")
-        return EXIT_USAGE
+        why = f"cannot use the certificate: {error.strerror or error}"
+        raise CannotListen(EXIT_USAGE, why) from error
     try:
-        sock = server.listen(host, port)
+        return server.listen(host, port), tls
     except OSError as error:
-        say(f"cannot listen on {host}, port {port}: {error.strerror}")
-        return EXIT_FAILED
+        why = f"cannot listen on {host}, port {port}: {error.strerror}"
+        raise CannotListen(EXIT_FAILED, why) from error
+
+
+def serve(args: argparse.Namespace) -> int:
+    from minisiem import api, server
+
+    sock, tls = listen(args, "the keys")
     with (
         sock,
         closing(open_database(args.db, create=True)) as writer,
@@ -456,8 +560,7 @@ def serve(args: argparse.Namespace) -> int:
         web = server.make_server(api.create_app(ingest, complaints), complaints, tls)
         # Before the first message, because somebody who reads it may stop the program right away.
         server.stop_on_signals(web)
-        name = f"[{host}]" if ":" in host else host
-        say(f"taking events at http{'s' if tls else ''}://{name}:{sock.getsockname()[1]}/v1/events")
+        say(f"taking events at {url_of(sock, args.listen[0], tls)}/v1/events")
         if not keys.list_keys(reader):
             say("there is no key, so nobody can send anything. Create one with 'minisiem key add'")
         web.run(sockets=[sock])
@@ -465,9 +568,40 @@ def serve(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def show_dashboard(args: argparse.Namespace) -> int:
+    from minisiem import api, dashboard, server, users
+
+    host = args.listen[0]
+    if ip_address(host).is_unspecified and not args.name:
+        say(f"{host} means all addresses of this computer. Which name do people use? Say --name")
+        return EXIT_USAGE
+    sock, tls = listen(args, "the passwords")
+    with sock:
+        names = dashboard.names_for(host, sock.getsockname()[1], args.name, https=bool(tls))
+        complaints = api.Complaints(say)
+        app = dashboard.Dashboard(args.db, names, bool(tls), complaints, now)
+        web = server.make_server(app, complaints, tls)
+        server.stop_on_signals(web)
+        say(f"open {url_of(sock, args.name or host, tls)}/ in a browser")
+        with closing(open_database(args.db)) as db:
+            if not users.list_users(db):
+                say("there is no user, so nobody can log in. Create one with 'minisiem user add'")
+        web.run(sockets=[sock])
+    say("stopped")
+    return EXIT_OK
+
+
+def url_of(sock: socket.socket, host: str, tls: ssl.SSLContext | None) -> str:
+    # Port 0 is "any free port", so ask which one it is.
+    name = f"[{host}]" if ":" in host else host
+    return f"http{'s' if tls else ''}://{name}:{sock.getsockname()[1]}"
+
+
 def add_key(db: sqlite3.Connection, name: str) -> int:
     try:
-        key = keys.create_key(db, name, now())
+        with writing(db, max_bytes=None):
+            key = keys.create_key(db, name, now())
+            audit.write(db, audit.terminal(), "key added", name, now())
     except keys.NameTaken:
         say(f"there is already a key {name!r}. Revoke it first, or take another name")
         return EXIT_USAGE
@@ -477,11 +611,54 @@ def add_key(db: sqlite3.Connection, name: str) -> int:
 
 
 def delete_key(db: sqlite3.Connection, name: str) -> int:
-    if not keys.revoke_key(db, name):
+    with writing(db, max_bytes=None):
+        revoked = keys.revoke_key(db, name)
+        if revoked:
+            audit.write(db, audit.terminal(), "key revoked", name, now())
+    if not revoked:
         # Not "fine". Somebody who mistypes the name of a stolen key must know that it still works.
         say(f"there is no key {name!r}, so nothing has changed")
         return EXIT_USAGE
     say(f"the key {name!r} does not work any more. Its events stay")
+    return EXIT_OK
+
+
+def work_with_users(db: sqlite3.Connection, args: argparse.Namespace) -> int:
+    from minisiem import users
+
+    if args.action == "list":
+        print(USER_TABLE.format(*USER_TITLES).rstrip())
+        for user in users.list_users(db):
+            last, created = short_time(user.last_login) or "never", short_time(user.created)
+            print(USER_TABLE.format(user.name, user.role, last, created).rstrip())
+        return EXIT_OK
+    name, actor = args.name, audit.terminal()
+    try:
+        if args.action in ("add", "reset"):
+            if args.action == "add":
+                password = users.create_user(db, name, args.role, now(), actor)
+            else:
+                password = users.reset_password(db, name, now(), actor)
+            print(password)
+            say(f"this is the password of {name!r}. Nobody can see it a second time")
+            say(f"{name!r} should change it after the first login, so that only he knows it")
+        elif args.action == "role":
+            users.set_role(db, name, args.role, now(), actor)
+            say(f"{name!r} is now {args.role}")
+        else:
+            users.remove_user(db, name, now(), actor)
+            say(f"{name!r} cannot log in any more. The audit log still has his name")
+    except users.UserError as error:
+        say(str(error))
+        return EXIT_USAGE
+    return EXIT_OK
+
+
+def show_audit(db: sqlite3.Connection, limit: int) -> int:
+    entries = audit.read(db, before=2**63 - 1, limit=limit)
+    print_lines(asdict(entry) for entry in entries)
+    if not entries:
+        say("the audit log is empty")
     return EXIT_OK
 
 
@@ -642,10 +819,12 @@ def work_with_alerts(db: sqlite3.Connection, args: argparse.Namespace) -> int:
     if args.action == "list":
         say(f"last 'alert update': {short_time(updated[0])} (UTC). Newer events: {updated[1]:,}")
         return show_alerts(db, args.all, args.limit)
+    alerts.prepare(db)
     try:
         if args.action == "show":
             return show_alert(db, args.number)
-        alert = alerts.change_state(db, args.number, args.state, args.why, now())
+        actor = audit.terminal()
+        alert = alerts.change_state(db, args.number, args.state, args.why, now(), actor)
     except alerts.AlertError as error:
         say(str(error))
         return EXIT_USAGE
@@ -693,8 +872,8 @@ def describe(alert: alerts.Alert) -> str:
 def show_alert(db: sqlite3.Connection, number: int) -> int:
     alert = alerts.find_alert(db, number)
     say(f"alert {alert.id}, {alert.level}: {describe(alert)}")
-    for time_, state, why in alerts.read_history(db, number):
-        say(f"{short_time(time_)} {state}: {why!a}")
+    for time_, state, why, who in alerts.read_history(db, number):
+        say(f"{short_time(time_)} {state}{f' by {who}' if who else ''}: {why!a}")
     first, last = short_time(alert.first_seen), short_time(alert.last_seen)
     say(f"events: {alert.events:,}, from {first} to {last}")
     deleted = alert.events - alerts.count_events(db, number)
@@ -713,6 +892,11 @@ def delete_old(db: sqlite3.Connection, days: int) -> int:
         say(f"{closed:,} closed alerts deleted")
     if left:
         say(f"{left:,} alerts of this age are not closed, so they stay, with their names")
+    with writing(db, max_bytes=None):
+        entries = audit.prune(db, before)
+        audit.write(db, audit.terminal(), "prune", f"everything before {before:%Y-%m-%d}", now())
+    if entries:
+        say(f"{entries:,} entries of the audit log deleted")
     # The last step, because it also empties the -wal file.
     pruned = prune(db, before)
     say(f"{pruned.events:,} events deleted")

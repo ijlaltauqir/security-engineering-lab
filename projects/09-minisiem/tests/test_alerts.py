@@ -7,15 +7,15 @@ from datetime import timedelta
 import pytest
 from samples import NOON, raw
 
-from minisiem import alerts
+from minisiem import alerts, audit
 from minisiem.alerts import (
     AlertError,
-    change_state,
     count_events,
     events_of,
     find_alert,
     last_update,
     list_alerts,
+    newest_events_of,
     prune_alerts,
     read_history,
     rules_with_matches,
@@ -23,6 +23,7 @@ from minisiem.alerts import (
     to_time,
     update,
 )
+from minisiem.audit import Actor
 from minisiem.rules import load_rules
 from minisiem.schema import format_time, parse_event
 from minisiem.storage import add, open_database, prune
@@ -107,6 +108,10 @@ def store(db, *events):
     add(db, events, max_bytes=None)
 
 
+def change_state(db, number, state, why, now, seen=None):
+    return alerts.change_state(db, number, state, why, now, Actor("tester", "192.0.2.1"), seen)
+
+
 def found(db, states=alerts.STATES):
     """What the list shows, in a short form."""
     listed = list_alerts(db, states, limit=1000)
@@ -135,7 +140,7 @@ def test_one_attack_is_one_alert(db, load):
         last_seen=format_time(NOON + 4.99 * MINUTE),
     )
     assert [number for number, _ in events_of(db, 1)] == list(range(1, 501))
-    assert read_history(db, 1) == [(format_time(LATER), "open", "new")]
+    assert read_history(db, 1) == [(format_time(LATER), "open", "new", "")]
 
 
 def test_too_few_events_are_no_alert(db, load):
@@ -598,10 +603,10 @@ def test_somebody_works_on_it(db, attack):
     # He has not seen what happens a day later.
     assert attack(7, LATER + DAY + MINUTE) == [1]
     assert find_alert(db, 1).state == "open"
-    assert [(state, why) for _, state, why in read_history(db, 1)] == [
-        ("open", "new"),
-        ("acknowledged", ""),
-        ("open", "it goes on after more than a day"),
+    assert [entry[1:] for entry in read_history(db, 1)] == [
+        ("open", "new", ""),
+        ("acknowledged", "", "tester"),
+        ("open", "it goes on after more than a day", ""),
     ]
 
 
@@ -646,6 +651,46 @@ def test_an_alert_that_does_not_exist(db, attack):
             find_alert(db, number)
 
 
+def test_every_change_is_in_the_audit_log(db, attack):
+    change_state(db, 1, "acknowledged", "", LATER)
+    with pytest.raises(AlertError):
+        change_state(db, 1, "acknowledged", "", LATER)
+    [entry] = audit.read(db, before=100, limit=10)
+    assert (entry.who, entry.sender, entry.action) == ("tester", "192.0.2.1", "alert changed")
+    assert (entry.detail, entry.time) == ("1: open to acknowledged", format_time(LATER))
+
+
+def test_no_change_without_an_entry(db, attack, monkeypatch):
+    def broken(*_):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(audit, "write", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        change_state(db, 1, "closed", "nobody will know", LATER)
+    assert (find_alert(db, 1).state, len(read_history(db, 1))) == ("open", 1)
+
+
+def test_new_events_since_somebody_looked(db, attack):
+    # He sees five events and writes his reason. In this moment, the sixth one comes.
+    attack(6, LATER)
+    with pytest.raises(AlertError, match="alert 1 has new events: 1"):
+        change_state(db, 1, "closed", "only five", LATER, seen=5)
+    assert find_alert(db, 1).state == "open"
+    assert change_state(db, 1, "closed", "all six", LATER, seen=6).state == "closed"
+
+
+def test_a_database_from_before_there_were_users(db, attack):
+    change_state(db, 1, "acknowledged", "", LATER)
+    db.execute("ALTER TABLE alert_history DROP COLUMN who")
+    alerts.prepare(db)
+    assert [entry[1:] for entry in read_history(db, 1)] == [
+        ("open", "new", ""),
+        ("acknowledged", "", ""),
+    ]
+    change_state(db, 1, "closed", "done", LATER)
+    assert read_history(db, 1)[-1][3] == "tester"
+
+
 # --- the list
 
 
@@ -666,7 +711,19 @@ def test_the_most_important_alert_is_first(db, load):
     assert alerts.count_alerts(db) == {"open": 3, "acknowledged": 1, "closed": 1}
 
 
+def test_the_newest_events_of_an_alert(db, attack):
+    # After many failed logins, the last event is the one that worked. So it must not be cut off.
+    attack(0.5, LATER)  # it arrives last, but it happened before most of the others
+    everything = [event for _, event in events_of(db, 1)]
+    assert newest_events_of(db, 1, limit=2) == [everything[5], everything[4]]
+    assert newest_events_of(db, 1, limit=9) == everything[::-1]
+    assert newest_events_of(db, 2, limit=9) == []
+
+
 def test_when_did_somebody_look(db, load):
+    assert last_update(db) is None
+    # The dashboard makes the tables when it starts. This is not "somebody has looked".
+    alerts.prepare(db)
     assert last_update(db) is None
     store(db, login())
     assert last_update(db) is None

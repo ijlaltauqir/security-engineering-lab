@@ -3,6 +3,47 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-31: 09 minisiem, a dashboard with a login
+
+**Built:** `minisiem dashboard` shows alerts and events in a browser. `minisiem user` creates people with one of three roles, and `minisiem audit` prints who did what. The history of an
+alert now has a name too. There are 2,008 tests now, before there were 1,800.
+
+**Main idea:** a page must not be able to forget its protection. So there is a table, `PAGES` in `dashboard.py`, and each page must have a role there. All requests go through one function,
+`_answer`, which asks the same questions in the same order. What is not in the table does not exist.
+
+**How it works:** the password is stored as Argon2id, which is slow on purpose. After the login, the browser gets a cookie with 256 random bits, and the database only has the SHA-256 of
+it. Each form also has a token. It is an HMAC of the cookie, so I store nothing, and another website cannot calculate it. There is no JavaScript at all, and a header forbids it.
+
+**Security point:** the attack is called *CSRF*. You are logged in, and open the page of an attacker. This page sends a form to the dashboard, and your browser adds your cookie. I had set
+`SameSite=Strict`, and believed that this is enough. Then I tried it in Chromium. From `evil.example`, there was no cookie. But from **another port** of `127.0.0.1`, the cookie was
+sent, because for `SameSite`, the port does not count. Only the check of `Origin` and the token stopped it.
+
+**Mistakes, found by trying it:**
+
+- The page of an alert showed the first 100 events. In my demo, 196 logins fail and the last one works, so the most important event was not on the page. No test could tell me this, I had
+  to look at it. Now the newest events are first.
+- The first start did not work: argparse also checks a default value like something that I typed. This was in this journal already, three entries ago.
+- A flood of wrong addresses made all other messages silent, because they had the same name in the list "only once in a minute". Now each kind has its own name.
+- The hash for a new password needs 64 MB. 90 logins at the same time would need almost 6 GB. So only one is checked at a time. In the test, it was about 120 MB.
+
+I also switched off the escaping of the pages, to see if the second protection works alone. The script of the attacker was in the page, and Chromium did not run it. I sent about 4,500
+requests with random damage, and there was no crash.
+
+I broke the new code in 729 small ways, and the tests noticed 561. One gap was embarrassing: my test for the security headers compared them with the list in the program, so a mistake there
+was in both, and the test passed. Now the right values are written in the test by hand. After more tests, it is 590. What is left are mostly texts, and numbers that are a choice.
+
+**What does not work:** there is no second factor. The limit for logins counts for one address, so many addresses together can still try, and they can keep others from logging in. And who
+can write to the database file can also change the audit log. The history from before today has no names.
+
+**Can you explain it?**
+1. The cookie has `SameSite=Strict`. Why does the form still need a token? And why does the login page check `Origin`, although nobody is logged in there?
+2. Somebody types a name that does not exist. Why does minisiem check a password anyway? And why is this name not in the audit log?
+3. The API keys are stored with SHA-256, and the passwords with Argon2id. Why is one good enough for the first, and not for the second?
+
+**Try it yourself:** in `projects/09-minisiem`, remove `page.role` from the check in `_make` in `dashboard.py` by writing `if not user.may("viewer"):`, and run
+`pytest tests/test_dashboard.py -k role`. What can a viewer do now? Change it back. Then log in twice, with two browsers, and use `minisiem user role NAME viewer --db siem.sqlite3` in
+between. What happens at the next click? At last, open the same alert in two tabs, and close it in both.
+
 ## 2026-12-31: 09 minisiem, from many events to one alert
 
 **Built:** `minisiem alert update` makes alerts of the new events, and `alert list`, `show` and `set` are for the people who work with them. There is a second kind of

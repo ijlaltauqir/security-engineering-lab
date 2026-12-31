@@ -6,8 +6,8 @@ for a strange name in the DNS. In four logs with four formats, nobody sees that 
 
 Ready are: how an event looks, where it is stored, how to find it, when it is deleted, how it is collected from log
 files, syslog and other programs, also over HTTP with a key for each program, how Sigma rules find an attack in it, how
-these rules are tested, and how many events become one alert. The other parts are in the [roadmap](../../ROADMAP.md): a
-dashboard, and the connection to the other projects.
+these rules are tested, how many events become one alert, and a [dashboard](#dashboard) for the people who work with them. The last part is in
+the [roadmap](../../ROADMAP.md): the connection to the other projects.
 
 ```console
 $ python tests/samples.py events.jsonl
@@ -41,9 +41,10 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Python 3.11 or newer. SQLite comes with Python. To collect UDP, it needs Linux. It needs four other packages, for parts that I
-should not write myself: FastAPI and uvicorn for `serve`, because small mistakes in a parser for HTTP are real attacks, PyYAML to read
-the rules, and RE2 (`google-re2`) for regular expressions.
+Python 3.11 or newer. SQLite comes with Python. To collect UDP, it needs Linux. It needs five other packages, four of them for parts that I
+should not write myself: FastAPI and uvicorn for `serve` and `dashboard`, because small mistakes in a parser for HTTP are real attacks, PyYAML to
+read the rules, RE2 (`google-re2`) for regular expressions, and `argon2-cffi` for passwords. The fifth one is [passaudit](../01-passaudit), project 01 of
+this repository. It says if a new password is easy to guess.
 
 ## Commands
 
@@ -62,7 +63,10 @@ the rules, and RE2 (`google-re2`) for regular expressions.
 | `alert list [--all] --db DB` | Shows the alerts that are not closed, the most important one first |
 | `alert show ALERT --db DB` | Prints the events of an alert, and what happened to it |
 | `alert set ALERT STATE [--why TEXT] --db DB` | Changes the state: `open`, `acknowledged` or `closed` |
-| `prune --days N --db DB` | Deletes what arrived more than N days ago, and alerts that were closed before this |
+| `dashboard --db DB` | Shows alerts and events in a browser, to people who have a login, until Ctrl+C |
+| `user add NAME --role ROLE --db DB`, `user role NAME ROLE`, `user reset NAME`, `user remove NAME`, `user list` | Says who may use `dashboard` |
+| `audit --db DB` | Prints who did what, the newest entry first |
+| `prune --days N --db DB` | Deletes what arrived more than N days ago, alerts that were closed before this, and the audit log from before this |
 
 | Condition for `search` | Finds |
 |---|---|
@@ -654,6 +658,104 @@ The database itself refuses a second alert about the same subject that is not cl
 **No alert must not mean that nobody looks.** So `alert list` says when the last update was, and how many events came after it. If there was never one, this
 is an error, and not an empty list.
 
+## Dashboard
+
+An alert is work for people. They need a page in a browser, and minisiem must know who they are. Create a user, and start the dashboard:
+
+```console
+$ minisiem user add ijlal --role analyst --db siem.sqlite3
+tNbpRsDQ8bO1U8xOTEsIw1ie
+minisiem: this is the password of 'ijlal'. Nobody can see it a second time
+minisiem: 'ijlal' should change it after the first login, so that only he knows it
+$ minisiem dashboard --db siem.sqlite3
+minisiem: open http://127.0.0.1:8515/ in a browser
+```
+
+![The page of one alert: SSH login after many failed ones, with a form for a new state, the history with the name of the person who changed it, and the newest events first](docs/dashboard.png)
+
+Each role may do everything that the one above it may do:
+
+| Role | May |
+|---|---|
+| `viewer` | see alerts, events and sources, search, and change his own password |
+| `analyst` | also change the state of an alert |
+| `admin` | also see the audit log, and who has a login |
+
+**No page can create a user or change a role.** This is only possible in the terminal. Who can write to the database file can do everything anyway, and so a hole in the
+dashboard cannot make somebody an admin.
+
+**No alert is not always good news.** If `alert update` has not run for ten minutes, or a source does not work, this is in a red box above the alerts.
+
+### One way to every page
+
+All requests go through the same function, `Dashboard._answer` in [`dashboard.py`](src/minisiem/dashboard.py), and it asks these questions in this order:
+
+| Question | If not | Which attack this stops |
+|---|---|---|
+| Is this the name of our server? | 421 | *DNS rebinding*: the attacker has a website, and lets its name point to `127.0.0.1`. For the browser, the dashboard is then a part of his website |
+| Does the page exist in the table `PAGES`? | 404 | A page that somebody forgot to protect. In this table, each page must have a role |
+| Does the form come from our own page (`Origin`)? | 403 | *Login CSRF*: another website logs you in with a name that is not yours, and what you do is in the audit log under this name |
+| Is there a session, and is the role high enough? | `/login`, 403 | A link that is not on the page can still be typed. The second case is in the audit log |
+| Does the form have the token of this session? | 403 | *CSRF*: another website sends a form, and your browser adds your cookie |
+
+I tried these attacks with a real browser. One result surprised me. The cookie has `SameSite=Strict`, so the browser should not send it with a form from somewhere else. For
+`evil.example`, this is true. But a page from **another port** of `127.0.0.1` got the cookie, because for `SameSite`, the port does not count. So the cookie alone is not enough, and
+only the other two checks stopped it.
+
+### Passwords and sessions
+
+- A password is stored as **Argon2id**, with 64 MB and 3 passes, as RFC 9106 recommends. One guess needs a tenth of a second, also for somebody who has stolen the database.
+- 64 MB for each login can also be an attack. So only one password is checked at a time, and at most 20 wait. In a test with 90 logins at once, the whole program never needed more than
+  about 120 MB, and the other pages still came in 0.07 seconds.
+- After 10 attempts in one minute, an address must wait. The limit is not for the name of the user, or everybody could lock everybody out.
+- A wrong name and a wrong password give the same answer, and need the same time. Without a user, minisiem checks the password of nobody.
+- A new password needs 15 characters, as NIST SP 800-63B-4 says, and passaudit must not find it easy to guess. There is no rule for digits and symbols.
+- The session is a random secret in a cookie that no script can read. The database only has its SHA-256. It ends after 30 minutes without a click, and always after 12 hours. A new role, a
+  new password and a removed user work at once, because all of this is read again for each page.
+
+### Hostile text in a page
+
+User names and commands come from attackers. If one of them is `<script>...</script>`, it must not run in the browser of the analyst, because there, it could close alerts in his name.
+This is called *stored XSS*. The function `tag()` in [`webpage.py`](src/minisiem/webpage.py) escapes every text that it did not build itself, so nobody has to remember it. And there is a second layer:
+the header `Content-Security-Policy` forbids all scripts. The dashboard has none. To test this layer alone, I switched the escaping off. The script was in the page, and Chromium did not run it.
+
+### Who did what
+
+```console
+$ minisiem audit --db siem.sqlite3 | jq -c '[.id, .who, .sender, .action, .detail]'
+[5,"ijlal","127.0.0.1","search","field=source.ip, value=203.0.113.50"]
+[4,"ijlal","127.0.0.1","alert changed","4: open to acknowledged"]
+[3,"ijlal","127.0.0.1","login",""]
+[2,"","127.0.0.1","login failed","as ijlal"]
+[1,"terminal:root","","user added","ijlal as analyst"]
+```
+
+- **There is no change without an entry.** Both are in one transaction. If the entry cannot be written, nothing changes, and a search shows nothing.
+- `who` is only a name that was proven. So it is empty for a login that failed. If the name does not exist, it is not in the log either, because many people type their password into the wrong field.
+- Searches are there too. The events have names and addresses of people, so it must be possible to see who looked for whom.
+- The database refuses to change an entry. `prune` can delete old ones, and then writes a new entry about this. The numbers are never used again, so a gap can be seen.
+
+If an alert got new events while you were looking at it, you cannot close it before you have seen them. The form knows how many events were on the page.
+
+### Other people
+
+With only a port, only this computer can open the dashboard. For all others, it wants a certificate, as `serve` does. And it must know the name that people type into the browser:
+
+```console
+$ minisiem dashboard --listen 0.0.0.0:8515 --db siem.sqlite3
+minisiem: 0.0.0.0 means all addresses of this computer. Which name do people use? Say --name
+$ minisiem dashboard --listen 0.0.0.0:8515 --name siem.example.com --db siem.sqlite3
+minisiem: other computers can reach 0.0.0.0, and everybody on the way could read the passwords and the events. Use --tls-cert and --tls-key
+```
+
+I measured it with 200,000 events, on a small server with two processors:
+
+| | |
+|---|---|
+| the list of alerts, a search for an address | less than 10 milliseconds |
+| an alert with 200,000 events, a search for a word that is in all events | 0.34 seconds |
+| a login | 0.13 seconds, most of it for Argon2id |
+
 ## Two times
 
 An event has the time when it happened (`@timestamp`) and the time when it arrived (`event.ingested`). The sender chooses the first
@@ -757,7 +859,19 @@ And with 200,000 of the events from the example:
   attacks that are long over.
 - If an event arrives late, and the window was complete without it, it can be missing in the alert.
 - `value_count` counts `root` and `Root` as two users. On Linux, they are two.
-- The history of an alert says when and why, but not who. This needs a login, which is a part of the next task.
+- There is no second factor. Who knows the password is in, and the dashboard cannot see if it was stolen somewhere else.
+- The limit for logins is for one address. Somebody with 1,000 addresses has 10,000 attempts in a minute, but minisiem only checks about eight in a second. And while he does
+  this, many real logins get the answer 503. Who is logged in does not notice it.
+- All programs on this computer have the same address, so one of them can use up the 10 attempts for everybody else here. The same happens behind a proxy: the dashboard only
+  sees the address of the proxy.
+- A cookie belongs to a name, and not to a port. Without HTTPS, every other web server on `127.0.0.1` that you open gets the cookie too, and could use it.
+- With `SameSite=Strict`, a link in a chat always leads to the login page, also if you are logged in. If the browser sent the cookie there, another website could start searches
+  in your name, and they would be in the audit log.
+- Only searches are in the audit log, and not who has opened which alert. An alert also shows events.
+- Who can write to the database file can also change the audit log: he removes the trigger first. It is not signed. The last project of the roadmap has a log with a hash chain.
+- `terminal:root` is the user of Linux. If several people use `sudo`, they all have this name.
+- If I raise the cost of Argon2id later, an old password keeps the old cost until somebody changes it.
+- The dashboard shows the newest 100 events, and has no graphics. It does not load new alerts by itself, so you must press reload.
 - Rules need events with the right fields. If a program sends `process.command_line` without `event.category: process`, the rules for
   `process_creation` do not see it, and there is no message.
 - `test-rules` is only as good as the events. If I believe something wrong about a log, it is wrong in the rule and in its events, and the test
@@ -799,6 +913,11 @@ For the collectors, I used the real programs `logger`, `rsyslog`, `syslog-ng` an
 the file 12 times, and I killed minisiem 17 times with `kill -9`. After this, every line was there exactly once. The tests of this project do the same
 with a small copy of `logrotate`, because these programs are not on every computer.
 
+For `dashboard`, the tests start the real server too, and use it like a browser without scripts. One of them opens every page of the table `PAGES` without a login, and another one with each
+role. The list of who may do what is written in this test a second time, by hand, so nobody can change a role by accident. Others send forms from other websites, change a password while
+a thief logs in with the old one, and break the audit log to see that nothing works without it. With a real Chromium, I did the attacks from the section [Dashboard](#dashboard): forms
+from `evil.example` and from another port, DNS rebinding, and a frame around the page. I also sent about 4,500 requests with random damage. None of them gave an error 500.
+
 For `serve`, the tests start the real server and attack it: with slow clients, with two lengths in one request, with keys that are
 revoked in the middle, and with a full or locked database. Without the four changes in `server.py`, eight of these tests fail. Outside of
 the tests, I also sent 1,500 requests with random damage over TLS, and killed the program with `kill -9` while it was storing.
@@ -822,7 +941,8 @@ the windows with a simple loop, and another one shows that the order of arrival 
 Then I killed `alert update` nine times with `kill -9` while another program added 40,000 events. After this, it had the same alerts with the same events as a run without any
 break. I also damaged the three files with correlations in 121,000 ways, and each one gave a rule or an error.
 
-I also broke the code in small ways, to see if a test notices. For the correlations and alerts, they noticed 908 of 962. One of the others was a
+I also broke the code in small ways, to see if a test notices. For the dashboard, users and the audit log, they noticed 561 of 729, and 590 after I had closed the real gaps. The worst one:
+a test compared the security headers with the list in the program, so it could never fail. For the correlations and alerts, they noticed 908 of 962. One of the others was a
 real gap: after a new rule, a closed alert could have come back, and no test said so. For `test-rules`, they noticed 225 of 245, and two of the others were real
 gaps. For the rules, they noticed 808 of 854. For `serve`, it was 426 of 477. For the
 collectors, it was 662 of 746, and then I added tests for the real gaps. Before, I did the same with the first part, in 766 small ways. 665 are

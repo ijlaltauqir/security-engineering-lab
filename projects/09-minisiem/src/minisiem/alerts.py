@@ -15,6 +15,8 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from itertools import groupby
 
+from minisiem import audit
+from minisiem.audit import Actor
 from minisiem.correlation import Correlation, Hit, find_complete
 from minisiem.rules import LEVELS, Loaded, Rule
 from minisiem.schema import Event, format_time
@@ -80,7 +82,8 @@ TABLES = (
         alert INTEGER NOT NULL,
         time TEXT NOT NULL,
         state TEXT NOT NULL,
-        why TEXT NOT NULL
+        why TEXT NOT NULL,
+        who TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS history_by_alert ON alert_history (alert)",
     # "prune" deletes events. What points to them goes too.
@@ -124,19 +127,28 @@ class Changes:
     opened: dict[int, None] = field(default_factory=dict)
 
 
+def prepare(db: sqlite3.Connection) -> None:
+    """Create the tables, also in a database from before there were users."""
+    with writing(db, max_bytes=None):
+        for table in TABLES:
+            db.execute(table)
+        columns = [name for _, name, *_ in db.execute("PRAGMA table_info(alert_history)")]
+        if "who" not in columns:
+            db.execute("ALTER TABLE alert_history ADD COLUMN who TEXT NOT NULL DEFAULT ''")
+
+
 # --- finding
 
 
 def update(db: sqlite3.Connection, loaded: Loaded, now: datetime) -> Changes:
     """Check everything that is new for a rule, and make alerts of it."""
+    prepare(db)
     work = _Update(db, now, loaded.with_alerts())
     more = True
     while more:
         # A transaction for each part. If the program is killed, nothing is half done, and the next
         # start goes on at this place. And two of them can run at the same time.
         with writing(db, max_bytes=None):
-            for table in TABLES:
-                db.execute(table)
             more = work.check_events(loaded.rules)
             for correlation in loaded.correlations:
                 work.check_matches(correlation)
@@ -219,12 +231,13 @@ class _Update:
                     first_seen, last_seen) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)""",
                 (rule.id, rule.title, level, techniques, about, now, first, last),
             ).lastrowid
-            _write_history(self.db, number, "open", "new", now)
+            _write_history(self.db, number, "open", "new", now, who="")
             self.changes.opened[number] = None
         else:
             number, state, changed = found
             if state == "acknowledged" and format_time(self.now - ACKNOWLEDGED_FOR) > changed:
-                _set_state(self.db, number, "open", "it goes on after more than a day", now)
+                why = "it goes on after more than a day"
+                _set_state(self.db, number, "open", why, now, who="")
                 self.changes.opened[number] = None
         added = self.db.executemany(
             "INSERT OR IGNORE INTO alert_events (alert, event) VALUES (?, ?)",
@@ -335,10 +348,13 @@ def _read_alert(row: Sequence[object]) -> Alert:
     )
 
 
-def read_history(db: sqlite3.Connection, number: int) -> list[tuple[str, str, str]]:
-    """Return when the state of an alert changed, the new state, and why."""
+def read_history(db: sqlite3.Connection, number: int) -> list[tuple[str, str, str, str]]:
+    """Return when the state of an alert changed, the new state, why, and who did it.
+
+    An empty name means that it was minisiem itself, or that this was before there were users.
+    """
     return db.execute(
-        "SELECT time, state, why FROM alert_history WHERE alert = ? ORDER BY rowid", (number,)
+        "SELECT time, state, why, who FROM alert_history WHERE alert = ? ORDER BY rowid", (number,)
     ).fetchall()
 
 
@@ -357,29 +373,58 @@ def events_of(db: sqlite3.Connection, number: int) -> Iterator[tuple[int, Event]
         yield event, json.loads(fields)
 
 
-def change_state(db: sqlite3.Connection, number: int, state: str, why: str, now: datetime) -> Alert:
-    """Change the state of an alert. Return the alert as it is now."""
+def newest_events_of(db: sqlite3.Connection, number: int, limit: int) -> list[Event]:
+    rows = db.execute(
+        f"""SELECT fields FROM alert_events JOIN events ON events.id = alert_events.event
+        WHERE alert = ? ORDER BY {column("@timestamp")} DESC, id DESC LIMIT ?""",  # noqa: S608
+        (number, limit),
+    )
+    return [json.loads(fields) for (fields,) in rows]
+
+
+def change_state(
+    db: sqlite3.Connection,
+    number: int,
+    state: str,
+    why: str,
+    now: datetime,
+    actor: Actor,
+    seen: int | None = None,
+) -> Alert:
+    """Change the state of an alert, and write down who did it. Return the alert as it is now.
+
+    seen: how many events he has looked at. If there are more now, nothing changes.
+    """
     if state == "closed" and not why.strip():
         raise AlertError("a closed alert needs a reason")
     try:
         with writing(db, max_bytes=None):
-            if find_alert(db, number).state == state:
+            before = find_alert(db, number)
+            if before.state == state:
                 raise AlertError(f"alert {number} is already {state}")
-            _set_state(db, number, state, why, format_time(now))
+            if seen is not None and before.events != seen:
+                # Or he would close something that nobody has ever seen.
+                raise AlertError(f"alert {number} has new events: {before.events - seen:,}")
+            _set_state(db, number, state, why, format_time(now), actor.who)
+            audit.write(db, actor, "alert changed", f"{number}: {before.state} to {state}", now)
             return find_alert(db, number)
     except sqlite3.IntegrityError as error:
         raise AlertError(f"there is a newer alert about the same as alert {number}") from error
 
 
-def _set_state(db: sqlite3.Connection, number: int, state: str, why: str, now: str) -> None:
+def _set_state(
+    db: sqlite3.Connection, number: int, state: str, why: str, now: str, who: str
+) -> None:
     db.execute("UPDATE alerts SET state = ?, changed = ? WHERE id = ?", (state, now, number))
-    _write_history(db, number, state, why, now)
+    _write_history(db, number, state, why, now, who)
 
 
-def _write_history(db: sqlite3.Connection, number: int, state: str, why: str, now: str) -> None:
+def _write_history(
+    db: sqlite3.Connection, number: int, state: str, why: str, now: str, who: str
+) -> None:
     db.execute(
-        "INSERT INTO alert_history (alert, time, state, why) VALUES (?, ?, ?, ?)",
-        (number, now, state, why),
+        "INSERT INTO alert_history (alert, time, state, why, who) VALUES (?, ?, ?, ?, ?)",
+        (number, now, state, why, who),
     )
 
 
@@ -389,6 +434,8 @@ def last_update(db: sqlite3.Connection) -> tuple[str, int] | None:
     if not db.execute(exists).fetchone():
         return None
     checked, last = db.execute("SELECT max(checked), max(last_event) FROM progress").fetchone()
+    if checked is None:
+        return None  # the dashboard has created the tables, but no rule was ever used
     newer = db.execute("SELECT count(*) FROM events WHERE id > ?", (last,)).fetchone()[0]
     return checked, newer
 

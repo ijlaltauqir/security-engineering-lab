@@ -17,6 +17,11 @@ dependencies = [
     "PyYAML>=6.0.2",
     # Python's own "re" can need hours for one text, and the texts come from the attacker.
     "google-re2>=1.1.20251105",
+    # The passwords of the dashboard. Nobody should write a password hash himself.
+    "argon2-cffi>=25.1",
+    # Project 01 of this repository. vaultlite uses it in the same way, and says why the commit is
+    # fixed.
+    "passaudit @ git+https://github.com/ijlaltauqir/security-engineering-lab@8c2f1b02132dc43246ba4178e8bc6a19f3d03b83#subdirectory=projects/01-passaudit",
 ]
 
 [project.optional-dependencies]

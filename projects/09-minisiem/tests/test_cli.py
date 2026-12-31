@@ -1,20 +1,25 @@
 import json
 import os
+import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import UTC, datetime
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from browsing import Browser, use_fast_hashes
 from samples import attack, demo
 
-from minisiem import cli
+from minisiem import audit, cli, users
 from minisiem.cli import main
 from minisiem.health import Health
 from minisiem.sources import load_sources
@@ -130,6 +135,17 @@ def test_the_output_is_harmless_for_a_terminal(full, capsys):
         (["serve", "--tls-cert", "x", "--tls-key", "x"], "cannot use the certificate: No such"),
         (["serve", "--tls-cert", __file__, "--tls-key", __file__], "cannot use the certificate"),
         (["serve", "--per-minute", "0"], "whole number"),
+        (["dashboard", "--name", "siem.example.com:443"], "without a port"),
+        (["dashboard", "--name", "http://siem.example.com"], "only a name"),
+        (["dashboard", "--name", ""], "only a name"),
+        (["dashboard", "--tls-key", "x"], "only possible together"),
+        (["dashboard", "--tls-cert", "x", "--tls-key", "x"], "cannot use the certificate: No such"),
+        (["user"], "action"),
+        (["user", "add", "ijlal"], "--role"),  # no default, or everybody would get too much
+        (["user", "add", "ijlal", "--role", "root"], "invalid choice: 'root'"),
+        (["user", "add", "terminal:root", "--role", "admin"], "only small letters"),
+        (["user", "role", "ijlal", "Admin"], "invalid choice: 'Admin'"),
+        (["audit", "--limit", "0"], "whole number"),
         (["alert"], "action"),
         (["alert", "update"], "RULE"),
         (["alert", "list", "--limit", "0"], "whole number"),
@@ -158,6 +174,9 @@ def test_wrong_usage(full, capsys, arguments, why):
         ["health"],
         ["key", "list"],
         ["key", "revoke", "a"],
+        ["user", "list"],
+        ["user", "reset", "a"],
+        ["audit"],
         ["alert", "update", "x"],
         ["alert", "list"],
     ],
@@ -452,6 +471,170 @@ def test_serve_with_the_file_of_somebody_else(log, capsys):
     assert Path(log).read_text() == before
 
 
+# --- people and the dashboard
+
+
+def in_audit(db, capsys):
+    capsys.readouterr()
+    assert main(["audit", "--db", db]) == 0
+    entries = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert all(entry["who"] == audit.terminal().who for entry in entries)
+    return [f"{entry['action']} {entry['detail']}".strip() for entry in entries][::-1]
+
+
+def test_users(db, capsys, monkeypatch):
+    use_fast_hashes(monkeypatch)
+    monkeypatch.setattr(cli, "now", lambda: datetime(2026, 12, 30, 12, tzinfo=UTC))
+
+    def user(*arguments):
+        code = main(["user", *arguments, "--db", db])
+        return code, *capsys.readouterr()
+
+    code, password, message = user("add", "ijlal", "--role", "analyst")
+    assert code == 0 and len(password.strip()) == 24
+    assert password.strip() not in message and "Nobody can see it a second time" in message
+    assert Path(db).stat().st_mode & 0o777 == 0o600
+    code, out, err = user("add", "ijlal", "--role", "admin")
+    assert (code, out, err) == (2, "", "minisiem: there is already a user 'ijlal'\n")
+
+    assert user("role", "ijlal", "viewer") == (0, "", "minisiem: 'ijlal' is now viewer\n")
+    code, out, _ = user("list")
+    line = out.splitlines()[1].split()
+    assert (code, line) == (0, ["ijlal", "viewer", "never", "2026-12-30", "12:00:00"])
+    code, other, _ = user("reset", "ijlal")
+    assert code == 0 and len(other.strip()) == 24 and other != password
+    code, out, err = user("remove", "ijlal")
+    assert (code, out) == (0, "") and "cannot log in any more" in err
+    for command in (["role", "ijlal", "admin"], ["reset", "ijlal"], ["remove", "ijlal"]):
+        assert user(*command) == (2, "", "minisiem: there is no user 'ijlal'\n")
+    assert in_audit(db, capsys) == [
+        "user added ijlal as analyst",
+        "role changed ijlal is now viewer",
+        "password reset ijlal",
+        "user removed ijlal",
+    ]
+
+
+@pytest.mark.parametrize("command", [["role", "a", "admin"], ["reset", "a"], ["remove", "a"]])
+def test_a_database_without_any_user(full, capsys, command):
+    # The tables are not there yet, and this must not look like a damaged database.
+    assert main(["user", *command, "--db", full]) == 2
+    assert capsys.readouterr() == ("", "minisiem: there is no user 'a'\n")
+
+
+def test_nobody_is_in_the_list(full, capsys):
+    assert main(["user", "list", "--db", full]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+def test_the_roles_are_the_same_everywhere():
+    assert cli.ROLES == users.ROLES
+
+
+def test_the_audit_log(db, capsys):
+    main(["key", "add", "web01", "--db", db])
+    main(["key", "add", "web01", "--db", db])  # there is one already, so nothing happens
+    main(["key", "revoke", "web01", "--db", db])
+    main(["key", "revoke", "web01", "--db", db])
+    main(["prune", "--days", "30", "--db", db])
+    before = datetime.now(UTC) - timedelta(days=30)
+    assert in_audit(db, capsys) == [
+        "key added web01",
+        "key revoked web01",
+        f"prune everything before {before:%Y-%m-%d}",
+    ]
+    assert main(["audit", "--limit", "1", "--db", db]) == 0
+    [line] = capsys.readouterr().out.splitlines()
+    assert json.loads(line)["action"] == "prune"
+
+
+def test_an_empty_audit_log(full, capsys):
+    assert main(["audit", "--db", full]) == 0
+    assert capsys.readouterr() == ("", "minisiem: the audit log is empty\n")
+
+
+def test_prune_leaves_a_trace(attacked, capsys, monkeypatch):
+    main(["alert", "set", "1", "acknowledged", "--db", attacked])
+    monkeypatch.setattr(cli, "now", lambda: datetime(2036, 1, 1, tzinfo=UTC))
+    main(["prune", "--days", "1", "--db", attacked])
+    # Somebody has set the clock to a later year to delete everything. This entry is still there.
+    assert in_audit(attacked, capsys) == ["prune everything before 2035-12-31"]
+
+
+@contextmanager
+def start_dashboard(db, *options):
+    command = [sys.executable, "-m", "minisiem", "dashboard", "--listen", "0", "--db", db, *options]
+    program = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)  # noqa: S603
+    try:
+        yield program
+    finally:
+        program.kill()  # it is over already, if the test did not fail
+        program.communicate()
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_dashboard(attacked, capsys, number):
+    with start_dashboard(attacked) as program:
+        first, second = (program.stderr.readline() for _ in range(2))
+        port = int(re.fullmatch(r"minisiem: open http://127.0.0.1:(\d+)/ in a browser\n", first)[1])
+        assert "there is no user, so nobody can log in" in second
+
+        # A new user can log in at once, with the slow hash.
+        main(["user", "add", "ijlal", "--role", "analyst", "--db", attacked])
+        password = capsys.readouterr().out.strip()
+        browser = Browser(SimpleNamespace(port=port, passwords={"ijlal": password}))
+        assert browser.log_in("ijlal", "wrong").status == 403
+        assert browser.log_in("ijlal").status == 303
+        assert "SSH login after many failed ones" in browser.get("/").page
+        form = {"number": 3, "seen": 197, "state": "acknowledged", "why": "I look at it"}
+        assert browser.post("/alert", form).status == 303
+        # And a removed one is logged out at once.
+        main(["user", "remove", "ijlal", "--db", attacked])
+        assert browser.get("/").headers["location"] == "/login"
+
+        capsys.readouterr()
+        main(["alert", "show", "3", "--db", attacked])
+        assert "acknowledged by ijlal: 'I look at it'" in capsys.readouterr().err
+        program.send_signal(number)
+        assert program.communicate(timeout=10)[1] == "minisiem: stopped\n"
+        assert program.returncode == 0
+
+
+def test_dashboard_when_there_is_a_user(attacked, monkeypatch):
+    use_fast_hashes(monkeypatch)
+    main(["user", "add", "ijlal", "--role", "viewer", "--db", attacked])
+    with start_dashboard(attacked, "--name", "siem.example.com") as program:
+        first = program.stderr.readline()
+        program.terminate()
+        assert re.search(r" open http://siem\.example\.com:\d+/ in a browser$", first)
+        assert program.communicate(timeout=10)[1] == "minisiem: stopped\n"
+
+
+@pytest.mark.parametrize("command", ["serve", "dashboard"])
+@pytest.mark.parametrize("address", ["192.0.2.1:0", "[2001:db8::1]:0"])
+def test_no_password_goes_over_the_network_without_encryption(full, capsys, command, address):
+    assert main([command, "--listen", address, "--db", full]) == 2
+    err = capsys.readouterr().err
+    secret = {"serve": "the keys", "dashboard": "the passwords"}[command]
+    assert f"everybody on the way could read {secret} and the events" in err
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0:0", "[::]:0"])
+def test_dashboard_on_all_addresses_needs_a_name(full, capsys, address):
+    assert main(["dashboard", "--listen", address, "--db", full]) == 2
+    assert "Which name do people use? Say --name" in capsys.readouterr().err
+    # With a name, the next check comes.
+    assert main(["dashboard", "--listen", address, "--name", "a.example", "--db", full]) == 2
+    assert "Use --tls-cert and --tls-key" in capsys.readouterr().err
+
+
+def test_dashboard_does_not_create_a_database(db, capsys):
+    # A wrong name would be an empty dashboard, and look like a quiet day.
+    assert main(["dashboard", "--listen", "0", "--db", db]) == 3
+    assert "cannot use the database" in capsys.readouterr().err
+    assert not os.path.exists(db)
+
+
 # --- rules
 
 RULES = str(Path(__file__).parent.parent / "rules")
@@ -721,8 +904,20 @@ def test_alert_states(attacked, capsys):
     assert err[0] == (
         'alert 1, medium: Many failed SSH logins from one address {"source.ip": "203.0.113.50"}'
     )
-    assert [line[20:] for line in err[1:3]] == ["open: 'new'", r"closed: 'a part\x1b[2J of 3'"]
+    me = audit.terminal().who
+    assert [line[20:] for line in err[1:3]] == [
+        "open: 'new'",
+        rf"closed by {me}: 'a part\x1b[2J of 3'",
+    ]
     assert err[3:] == ["events: 200, from 2026-12-30 08:15:40 to 2026-12-30 08:18:59"]
+
+
+def test_alerts_from_before_there_were_users(attacked, capsys):
+    with sqlite3.connect(attacked) as db:
+        db.execute("ALTER TABLE alert_history DROP COLUMN who")
+    db.close()
+    assert main(["alert", "show", "1", "--db", attacked]) == 0
+    assert " open: 'new'" in capsys.readouterr().err
 
 
 def test_a_user_name_from_an_attacker(db, tmp_path, capsys):
@@ -755,6 +950,7 @@ def test_prune_and_alerts(attacked, capsys, monkeypatch):
     assert capsys.readouterr().err.splitlines() == [
         "minisiem: 1 closed alerts deleted",
         "minisiem: 2 alerts of this age are not closed, so they stay, with their names",
+        "minisiem: 1 entries of the audit log deleted",
         "minisiem: 204 events deleted",
     ]
     assert main(["alert", "show", "2", "--db", attacked]) == 0

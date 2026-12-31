@@ -1,4 +1,4 @@
-"""Run the API with uvicorn, and close the doors that uvicorn leaves open."""
+"""Run the API or the dashboard with uvicorn, and close the doors that uvicorn leaves open."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import ssl
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI
+from starlette.types import ASGIApp
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from minisiem.api import Complaints
@@ -87,7 +87,7 @@ def load_certificate(certificate: Path, key: Path) -> ssl.SSLContext:
     return context
 
 
-def make_server(app: FastAPI, complaints: Complaints, tls: ssl.SSLContext | None) -> uvicorn.Server:
+def make_server(app: ASGIApp, complaints: Complaints, tls: ssl.SSLContext | None) -> uvicorn.Server:
     config = uvicorn.Config(
         app,
         http=functools.partial(LimitedProtocol, complaints=complaints),
