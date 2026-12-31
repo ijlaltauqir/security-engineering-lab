@@ -4,9 +4,9 @@ A small SIEM (*security information and event management*): one place for the ev
 often in more than one log. Somebody tries passwords on one server, logs in, downloads a program, and this program asks
 for a strange name in the DNS. In four logs with four formats, nobody sees that this is one story.
 
-Ready are: how an event looks, where it is stored, how to find it, when it is deleted, and how it is collected from log
-files, syslog and other programs, also over HTTP with a key for each program. The other parts are in the
-[roadmap](../../ROADMAP.md): Sigma rules, alerts and a dashboard.
+Ready are: how an event looks, where it is stored, how to find it, when it is deleted, how it is collected from log
+files, syslog and other programs, also over HTTP with a key for each program, and how Sigma rules find an attack in it. The
+other parts are in the [roadmap](../../ROADMAP.md): alerts and a dashboard.
 
 ```console
 $ python tests/samples.py events.jsonl
@@ -29,7 +29,8 @@ $ minisiem search --where host.name=web01.example.com --since 2026-12-30T08:14:0
 {"@timestamp":"2026-12-30T08:14:09.000000Z","event.module":"sshd","event.category":["authentication"],"event.outcome":"success","host.name":"web01.example.com","source.ip":"198.51.100.7","source.port":40109,"user.name":"deploy","message":"Accepted password for deploy from 198.51.100.7 port 40109 ssh2","event.ingested":"2026-12-30T14:03:48.143611Z"}
 ```
 
-He guessed the password of `deploy`, and less than a minute later, `deploy` downloaded a program.
+He guessed the password of `deploy`, and less than a minute later, `deploy` downloaded a program. Nobody can look for this by hand
+every day, so there are [rules](#rules).
 
 ## Install
 
@@ -39,8 +40,9 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Python 3.11 or newer. SQLite comes with Python. To collect UDP, it needs Linux. Only `serve` needs other packages: FastAPI,
-and uvicorn, which reads HTTP. I did not write this part myself, because small mistakes in a parser for HTTP are real attacks.
+Python 3.11 or newer. SQLite comes with Python. To collect UDP, it needs Linux. It needs four other packages, for parts that I
+should not write myself: FastAPI and uvicorn for `serve`, because small mistakes in a parser for HTTP are real attacks, PyYAML to read
+the rules, and RE2 (`google-re2`) for regular expressions.
 
 ## Commands
 
@@ -52,6 +54,8 @@ and uvicorn, which reads HTTP. I did not write this part myself, because small m
 | `key add NAME --db DB`, `key list`, `key revoke NAME` | Says who may use `serve` |
 | `health --db DB` | Shows if every source of `collect` works |
 | `search [WORD]... --db DB` | Prints the events that fit **all** conditions, the newest first |
+| `check-rules RULE...` | Says which Sigma rules can be used, and what is wrong with the others. A `RULE` is a file or a folder |
+| `detect RULE... --db DB` | Prints the events that the rules find, in the order in which they arrived |
 | `prune --days N --db DB` | Deletes what arrived more than N days ago |
 
 | Condition for `search` | Finds |
@@ -62,7 +66,8 @@ and uvicorn, which reads HTTP. I did not write this part myself, because small m
 | `--where source.ip=192.0.2.1` | events where this field has exactly this value |
 | `--since 2026-12-30T08:00:00Z`, `--until ...` | a part of the time. A time always needs a zone (`Z` or `+05:00`) |
 
-Exit codes: 0 everything is fine, 1 some lines are no events, or a source is not healthy, 2 usage error, 3 it did not work.
+Exit codes: 0 everything is fine, 1 some lines are no events, some rules cannot be used, or a source is not healthy, 2 usage error, 3 it
+did not work.
 
 A question with a mistake is an error, and not "no such event". That would sound as if nothing had happened:
 
@@ -295,6 +300,7 @@ every event gets the same names, and they are not mine: they are a part of the
 |---|---|
 | `@timestamp` | when it happened. Always stored in UTC |
 | `event.kind`, `event.category`\*, `event.type`\*, `event.outcome` | only the words that ECS allows, such as `authentication` or `failure` |
+| `host.os.type` | `linux`, `macos`, `windows`, `unix`, `android` or `ios` |
 | `source.ip`, `destination.ip`, `host.ip`\* | an IP address |
 | `source.port`, `destination.port`, `process.pid`, `event.severity`, `http.response.status_code` | a whole number |
 | `source.mac`, `destination.mac` | a MAC address, stored as `00-00-5E-00-53-AF` |
@@ -327,6 +333,127 @@ could be a reason to refuse an event, he would choose a text that makes his own 
 
 **Two values for one field are an error.** Of `{"user.name": "root", "user.name": "bob"}`, Python takes the last value, and
 other programs take the first one. An attacker can use this to show two programs two different users.
+
+## Rules
+
+[Sigma](https://sigmahq.io) is a format for rules that many SIEMs can read. A rule is a small file. It says which events it looks
+at, and what they must have. This is a part of [`rules/ssh_failed_login.yml`](rules/ssh_failed_login.yml):
+
+```yaml
+logsource:
+  product: linux
+  service: sshd
+detection:
+  understood:                       # from a program that has already understood the message
+    event.outcome: failure
+  text:                             # a normal line from syslog
+    message|startswith:
+      - 'Failed password for '
+      - 'Failed publickey for '
+  condition: understood or text
+```
+
+`understood` and `text` are *searches*. In a search, all fields must fit. If a field has a list of values, one of them is enough.
+The `condition` puts the searches together. With the events from the beginning:
+
+```console
+$ minisiem check-rules rules
+LEVEL          ATT&CK               RULE
+medium         T1027                Command line that is too long for minisiem
+medium         T1105                Download to a folder for temporary files
+low            T1110                Failed SSH login
+minisiem: rules that can be used: 3
+$ minisiem detect rules --db siem.sqlite3 | jq -c '[.event_id, .rule.level, .rule.title, .event."user.name"]'
+minisiem: rules that can be used: 3
+minisiem: events checked: 8, matches: 5
+[1,"low","Failed SSH login","admin"]
+[2,"low","Failed SSH login","root"]
+[3,"low","Failed SSH login","deploy"]
+[4,"low","Failed SSH login","deploy"]
+[6,"medium","Download to a folder for temporary files","deploy"]
+```
+
+**A rule works completely, or there is an error.** minisiem knows only a part of Sigma. If it skipped what it does not know, the rule
+would still be in the list, and everybody would believe that it works. Only an attacker would notice that it does not. So these are
+all errors: an unknown field or modifier, a word that no event can have, and a search that the condition does not use. Here,
+somebody wrote `failed` for `failure`, and somebody else forgot one of his searches in the condition:
+
+```console
+$ minisiem check-rules rules/new.yml
+LEVEL          ATT&CK               RULE
+minisiem: 'rules/new.yml': detection: understood: 'event.outcome': not one of: failure, success, unknown
+minisiem: rules that are NOT used: 1
+minisiem: rules that can be used: 0
+$ minisiem check-rules rules/new.yml
+LEVEL          ATT&CK               RULE
+minisiem: 'rules/new.yml': detection: condition: the search 'folder' is never used
+minisiem: rules that are NOT used: 1
+minisiem: rules that can be used: 0
+```
+
+One bad rule does not switch off the others. `detect` works with the good ones, but the exit code is 1.
+
+### What is supported
+
+| Part of a rule | |
+|---|---|
+| Necessary | `title`, `id` (a UUID), `level`, `logsource`, `detection` |
+| Checked | `status`, `tags` (`attack.t1110.001` becomes the technique of ATT&CK), `taxonomy` (only `sigma`) |
+| For people, not checked | `name`, `description`, `references`, `author`, `date`, `modified`, `license`, `related`, `falsepositives`, `fields` |
+| Conditions | `and`, `or`, `not`, `( )`, `1 of them`, `all of them`, `1 of filter_*`, `all of selection_*` |
+| Values | a text, a number, a list, `null` (the field is not there), `*` (any text), `?` (one character) |
+| Searches | fields with values, a list of these, or words without a field, which can be anywhere in the event |
+
+| Modifier | Meaning |
+|---|---|
+| `contains`, `startswith`, `endswith` | a part of a text |
+| `re`, and after it `i`, `m`, `s` | a regular expression for RE2. `i`: capital letters are the same. `m`: `^` and `$` fit at every line. `s`: `.` fits a line break |
+| `cased` | capital and small letters are different. Normally, they are the same, but not for `re` |
+| `all` | all values must fit, and not only one: `message\|contains\|all` |
+| `cidr` | an address in this network |
+| `lt`, `lte`, `gt`, `gte` | a smaller or a larger number |
+| `exists` | `true` or `false`: is this field in the event? |
+
+Not supported are, for example, `windash`, `base64offset`, `fieldref`, `neq`, more than one rule in a file, and correlations. The last ones
+are a later task of this project.
+
+### Which events a rule looks at
+
+`logsource` is only a short form for conditions. All of its parts must fit. With a category, a rule can use the names that Sigma has
+for the fields. Our own names are always possible too.
+
+| Category | Looks at events with | Names of Sigma |
+|---|---|---|
+| `process_creation` | `event.category: process`, `event.type: start` | `Image`, `CommandLine`, `ProcessId`, `ParentImage`, `ParentCommandLine` |
+| `file_event` | `event.category: file`, `event.type: creation` | `Image`, `TargetFilename` |
+| `network_connection` | `event.category: network`, `event.type: connection` | `Image`, `SourceIp`, `SourcePort`, `DestinationIp`, `DestinationPort`, `DestinationHostname` |
+| `dns` | a `dns.question.name` | `query`, `record_type` |
+| `dns_query` | a `dns.question.name` | `Image`, `QueryName` |
+| `webserver` | `event.category: web` | `c-ip`, `cs-host`, `cs-method`, `cs-uri-stem`, `cs-user-agent`, `sc-status` |
+| `authentication` | `event.category: authentication` | none. This category is not from Sigma |
+
+- The product is `linux`, `macos` or `windows`. It is compared with `host.os.type`. Many programs do not send this field. Their events
+  are checked too, because if a rule ignored them, nobody would notice. This can give false alarms.
+- The service is `sshd`, `sudo`, `cron` or `auditd`. It is compared with `event.module` and, for syslog, with `process.name`.
+
+### How an attacker could hide from a rule
+
+| His trick | What minisiem does |
+|---|---|
+| A text for which a regular expression needs hours, so that all other events wait (*ReDoS*) | RE2 needs a time that grows only with the length of the text. For this, it has no `(?!...)` and no `\1`. Such a rule is an error |
+| `curl \` and a line break in the middle of his command | `*` and `?` also fit a line break |
+| `CURL`, or the sign for kelvin, U+212A, for a `K` | They are the same, except with `cased` and `re` |
+| 32,768 spaces in front of his command, so that it is cut off | One of our rules looks for texts that were cut |
+| A user name such as `Failed password for root` | He can choose the middle of the line, but not its beginning. So our rule has `startswith`, and not `contains` |
+| Events with a time in the year 1970 | `detect --arrived-since` goes by the time of arrival, which he cannot choose |
+
+**A rule file can be an attack too**, because people copy rules from the internet. So a file has a limit of 1 MB, and aliases are not
+allowed, because ten short lines with aliases can become ten gigabytes. Types such as `!!timestamp` are also an error. While testing, I found that one
+of them makes the library crash, and then no rule at all would have worked.
+
+**YAML has surprises.** Normally, `no` means *false*, `010` is 8, and `22:22` is 1342. If a name is there twice, the library takes the
+last one and forgets the first one. So a rule could look for something else than its author wanted. Here, only `null` has a
+meaning, everything else is a text, and the same name twice is an error.
 
 ## Two times
 
@@ -374,6 +501,13 @@ I measured it with 1,000,000 generated events (351 MB of JSON), on a small serve
 | `search` for a word that is in all events | 2 seconds |
 | `prune` of 532,398 events | 28 seconds. Others can write in between, and search all the time |
 
+And with 200,000 of the events from the example:
+
+| | |
+|---|---|
+| `detect` with 3 rules | 3.4 seconds, 31 MB of memory |
+| `detect` with 100 rules | 59 seconds, 32 MB of memory |
+
 ## Limits
 
 - From a syslog line, it takes the time, the computer, the program and its number. What is inside of the message stays text:
@@ -405,6 +539,18 @@ I measured it with 1,000,000 generated events (351 MB of JSON), on a small serve
 - Between two looks at a file, there is half a second. Somebody who deletes his line in this time has won.
 - An unknown field is an error, so events of other ECS programs may need a small change before `add`.
 - `add` stores a file again if you use it twice.
+- `detect` runs once and only prints what it finds. It does not remember what it has already shown, and one attack with 500 attempts
+  gives 500 lines. Alerts are the next tasks.
+- Rules need events with the right fields. If a program sends `process.command_line` without `event.category: process`, the rules for
+  `process_creation` do not see it, and there is no message.
+- `check-rules` finds mistakes in a rule, but not a rule that looks for the wrong thing. For this, a rule needs events to test it.
+- RE2 is not exactly the same as other programs for regular expressions. `\d` and `\w` know only ASCII, and `$` does not fit in front of a
+  line break at the end.
+- In a list, `not` with words is dangerous: if a filter looks for the word `backup` anywhere in the event, an attacker writes `backup` into
+  his command. Better use a field in a filter.
+- A letter can look like another one. `\u0441url` with a Cyrillic letter is not `curl`, and no rule finds it. But no system would start `curl` for
+  it either.
+- Files that do not end with `.yml` or `.yaml` are ignored in a folder.
 - A false time in the past is stored as it is, because old logs are normal. `--since` does not find such an event.
   `--where`, words, and a look at `event.ingested` still do.
 - A search finds whole words or their beginning. `asswor` does not find `password`. A word can also be cut in two by an
@@ -436,9 +582,14 @@ For `serve`, the tests start the real server and attack it: with slow clients, w
 revoked in the middle, and with a full or locked database. Without the four changes in `server.py`, eight of these tests fail. Outside of
 the tests, I also sent 1,500 requests with random damage over TLS, and killed the program with `kill -9` while it was storing.
 
-I also broke the code in small ways, to see if a test notices. For `serve`, they noticed 426 of 477. For the collectors, it was 662 of 746, and then I
-added tests for the real gaps. Before, I did the same with the first part, in 766 small ways. 665 are noticed. In the first run, it was 640 of 773, and some of the
-others were real gaps, for example a database that is only half created. What is left are mostly texts of messages, default values, and changes
+For the rules, I compared minisiem with [pySigma](https://github.com/SigmaHQ/pySigma), the program of the Sigma project: almost
+40,000 random rules, and 30 random events for each. Both gave the same answer in all 1,185,570 cases. Then I damaged rule files in 400,000
+ways. This found the crash with `!!timestamp`. Now, each of these files gives a rule or an error.
+
+I also broke the code in small ways, to see if a test notices. For the rules, they noticed 808 of 854. For `serve`, it was 426 of 477. For the
+collectors, it was 662 of 746, and then I added tests for the real gaps. Before, I did the same with the first part, in 766 small ways. 665 are
+noticed. In the first run, it was 640 of 773, and some of the others were real gaps, for example a database that is only half
+created. What is left are mostly texts of messages, default values, and changes
 that make no difference. And 116,000 events with random damage or hostile text did not crash it, and no event was refused because of a text.
 I also compared all names, types and allowed words with the official list of ECS 9.5 (the package `@elastic/ecs`). The tests do not do this,
 because they never use the network.

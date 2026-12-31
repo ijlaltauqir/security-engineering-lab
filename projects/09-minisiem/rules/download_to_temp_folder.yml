@@ -1,0 +1,30 @@
+title: Download to a folder for temporary files
+id: 1bf947ab-8ef0-4c7a-943b-f08268dbc6aa
+status: experimental
+description: >
+  curl or wget stores something in a folder where every user can write. Attackers often begin like
+  this after a login, because they do not need any rights for it.
+references:
+  - https://attack.mitre.org/techniques/T1105/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.command-and-control
+  - attack.t1105
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  program:
+    - Image|endswith:
+        - '/curl'
+        - '/wget'
+    - CommandLine|re: '^(\S*/)?(curl|wget)\s'
+  folder:
+    CommandLine|contains:
+      - '/tmp/'      # and /var/tmp/
+      - '/dev/shm/'
+  condition: program and folder
+falsepositives:
+  - Installers, and people who test something.
+level: medium

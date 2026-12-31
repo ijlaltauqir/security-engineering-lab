@@ -49,6 +49,7 @@ TYPES = (
     "indicator info installation protocol start user"
 )
 OUTCOMES = "failure success unknown"
+SYSTEMS = "android ios linux macos unix windows"
 
 
 class SchemaError(Exception):
@@ -107,17 +108,19 @@ def sha256(value: object) -> str:
     return digits
 
 
-def number(low: int, high: int) -> Callable[[object], int]:
-    def check(value: object) -> int:
+@dataclass(frozen=True)
+class Number:
+    low: int
+    high: int
+
+    def __call__(self, value: object) -> int:
         # Many programs write "22" and not 22.
         if isinstance(value, str) and WHOLE_NUMBER.fullmatch(value):
             value = int(value)
         # Not isinstance(), because for Python, True is an int too.
-        if type(value) is not int or not low <= value <= high:
-            raise SchemaError(f"not a whole number from {low} to {high}")
+        if type(value) is not int or not self.low <= value <= self.high:
+            raise SchemaError(f"not a whole number from {self.low} to {self.high}")
         return value
-
-    return check
 
 
 def one_of(words: str) -> Callable[[object], str]:
@@ -138,8 +141,8 @@ class Field:
     many: bool = False  # a list. One value without a list is fine too
 
 
-port = number(0, 65_535)
-process_id = number(0, 2**32 - 1)
+port = Number(0, 65_535)
+process_id = Number(0, 2**32 - 1)
 
 FIELDS = {
     "@timestamp": Field(time),
@@ -153,17 +156,18 @@ FIELDS = {
     "event.outcome": Field(one_of(OUTCOMES)),
     "event.action": Field(text),
     "event.code": Field(text),
-    "event.severity": Field(number(0, 2**63 - 1)),
+    "event.severity": Field(Number(0, 2**63 - 1)),
     "event.original": Field(text),
     # Who reports it?
     "event.module": Field(text),
     "event.dataset": Field(text),
     "host.name": Field(domain),
     "host.ip": Field(address, many=True),
+    "host.os.type": Field(one_of(SYSTEMS)),
     "observer.name": Field(domain),
     "log.level": Field(text),
     "log.file.path": Field(text),
-    "log.syslog.priority": Field(number(0, 191)),
+    "log.syslog.priority": Field(Number(0, 191)),
     "log.syslog.procid": Field(text),
     "log.syslog.msgid": Field(text),
     # Who does it, and to whom?
@@ -195,7 +199,7 @@ FIELDS = {
     "dns.question.name": Field(domain),
     "dns.question.type": Field(text),
     "http.request.method": Field(text),
-    "http.response.status_code": Field(number(0, 999)),
+    "http.response.status_code": Field(Number(0, 999)),
     "url.original": Field(text),
     "url.domain": Field(domain),
     "url.path": Field(text),

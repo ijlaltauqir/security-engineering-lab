@@ -11,8 +11,9 @@ import signal
 import socket
 import sqlite3
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -21,10 +22,11 @@ from minisiem import __version__, keys
 from minisiem.collect import Collector, open_socket
 from minisiem.health import judge, load_health
 from minisiem.reader import Summary, read_events
+from minisiem.rules import Loaded, Rule, detect, load_rules
 from minisiem.schema import SchemaError, time
 from minisiem.search import Query, search
 from minisiem.sources import NAME, SettingsError, Source, load_sources, read_address
-from minisiem.storage import WrongFile, add, open_database, prune
+from minisiem.storage import WrongFile, add, open_database, prune, stored_events
 
 EXIT_OK = 0
 EXIT_NOT_OK = 1
@@ -37,14 +39,16 @@ HEALTH_TABLE = "{:<20} {:<8} {:>12} {:>9} {:>9}  {:<20}  {}"
 HEALTH_TITLES = ("SOURCE", "STATE", "STORED", "REFUSED", "LOST", "LAST EVENT (UTC)", "WHY")
 KEY_TABLE = "{:<20} {:>12}  {:<20}  {:<20}"
 KEY_TITLES = ("KEY", "STORED", "LAST EVENT (UTC)", "CREATED (UTC)")
+RULE_TABLE = "{:<14} {:<20} {}"
+RULE_TITLES = ("LEVEL", "ATT&CK", "RULE")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="minisiem",
         description="Keep the events of many programs in one place, and search them.",
-        epilog="Exit codes: 0 everything is fine, 1 some lines are no events, or a source is not "
-        "healthy, 2 usage error, 3 it did not work.",
+        epilog="Exit codes: 0 everything is fine, 1 some lines are no events, some rules cannot be "
+        "used, or a source is not healthy, 2 usage error, 3 it did not work.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
@@ -166,6 +170,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="print only the newest ones (default: %(default)s)",
     )
 
+    to_check = commands.add_parser(
+        "check-rules",
+        help="show which rules can be used",
+        description="Read Sigma rules, and say what is wrong with them. It needs no database.",
+        allow_abbrev=False,
+    )
+    to_detect = commands.add_parser(
+        "detect",
+        help="find events with rules",
+        description="Compare the stored events with Sigma rules, and print what they find, in the "
+        "order in which the events arrived.",
+        allow_abbrev=False,
+    )
+    for command in (to_check, to_detect):
+        command.add_argument(
+            "rules", type=Path, nargs="+", metavar="RULE", help="a rule, or a folder with rules"
+        )
+    # Not --since, as for a search. That one is the time in the event, and the attacker can choose
+    # it. With a time from 1970, no rule would ever see his events.
+    to_detect.add_argument(
+        "--arrived-since", type=moment, metavar="TIME", help="2026-12-30T18:00:00Z"
+    )
+
     to_prune = commands.add_parser(
         "prune",
         help="delete old events",
@@ -177,7 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     to_prune.add_argument(
         "--days", type=whole_number(1, 36_500), required=True, metavar="N", help="keep this many"
     )
-    with_database = (to_add, to_collect, to_serve, to_health, to_search, to_prune)
+    with_database = (to_add, to_collect, to_serve, to_health, to_search, to_detect, to_prune)
     for command in (*with_database, key_add, key_revoke, key_list):
         command.add_argument(
             "--db", type=Path, required=True, metavar="FILE", help="the SQLite database"
@@ -225,6 +252,8 @@ def key_name(argument: str) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "check-rules":
+        return check_rules(args.rules)
     try:
         if args.command == "collect":
             return collect(args.config, args.db, args.max_mb * MEGABYTE)
@@ -246,6 +275,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.command == "search":
                 query = Query(args.words, args.where, args.since, args.until, args.limit)
                 return print_events(db, query)
+            if args.command == "detect":
+                return print_matches(db, args.rules, args.arrived_since or "")
             return delete_old(db, args.days)
     except (sqlite3.Error, WrongFile) as error:
         say(f"cannot use the database {str(args.db)!a}: {error}")
@@ -431,19 +462,74 @@ def print_events(db: sqlite3.Connection, query: Query) -> int:
     except SchemaError as error:
         say(str(error))
         return EXIT_USAGE
-    try:
-        for event in result.events:
-            print(json.dumps(event))
-        sys.stdout.flush()
-    except BrokenPipeError:
-        # "minisiem search | head" has seen enough. Without this, Python tries to write the rest
-        # when it ends, and complains.
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    print_lines(result.events)
     if not result.events:
         say("no such event")
     if result.more:
         say(f"there are more. These are the newest {query.limit:,}. Use --limit or --until")
     return EXIT_OK
+
+
+def print_lines(objects: Iterable[object]) -> None:
+    """Print one line of JSON for each object."""
+    try:
+        for each in objects:
+            print(json.dumps(each))
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # "minisiem search | head" has seen enough. Without this, Python tries to write the rest
+        # when it ends, and complains.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def check_rules(paths: Sequence[Path]) -> int:
+    loaded = load_rules(paths)
+    print(RULE_TABLE.format(*RULE_TITLES))
+    for rule in loaded.rules:
+        print(RULE_TABLE.format(rule.level, " ".join(rule.techniques), rule.title))
+    return report_problems(loaded)
+
+
+def report_problems(loaded: Loaded) -> int:
+    for path, reason in loaded.problems:
+        say(f"{str(path)!a}: {reason}")
+    if loaded.problems:
+        say(f"rules that are NOT used: {len(loaded.problems):,}")
+    say(f"rules that can be used: {len(loaded.rules):,}")
+    return EXIT_NOT_OK if loaded.problems else EXIT_OK
+
+
+def print_matches(db: sqlite3.Connection, paths: Sequence[Path], since: str) -> int:
+    loaded = load_rules(paths)
+    # One bad rule must not switch off all others. But the exit code says that something is wrong.
+    code = report_problems(loaded)
+    if loaded.rules:
+        found = Found()
+        print_lines(find_matches(db, loaded.rules, since, found))
+        say(f"events checked: {found.events:,}, matches: {found.matches:,}")
+    return code
+
+
+@dataclass
+class Found:
+    events: int = 0
+    matches: int = 0
+
+
+def find_matches(
+    db: sqlite3.Connection, rules: Sequence[Rule], since: str, found: Found
+) -> Iterator[dict[str, object]]:
+    for number, event in stored_events(db, since):
+        found.events += 1
+        for rule in detect(rules, event):
+            found.matches += 1
+            about = {
+                "id": rule.id,
+                "title": rule.title,
+                "level": rule.level,
+                "techniques": rule.techniques,
+            }
+            yield {"rule": about, "event_id": number, "event": event}
 
 
 def delete_old(db: sqlite3.Connection, days: int) -> int:

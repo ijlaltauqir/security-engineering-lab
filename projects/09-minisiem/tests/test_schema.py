@@ -30,6 +30,7 @@ EXAMPLES = {
     "event.severity": (7, 7),
     "host.name": ("WEB01.Example.com.", "web01.example.com"),
     "host.ip": (["192.0.2.1", "2001:DB8::0:1"], ["192.0.2.1", "2001:db8::1"]),
+    "host.os.type": ("linux", "linux"),
     "observer.name": ("Sensor1", "sensor1"),
     "source.ip": ("::ffff:192.0.2.1", "192.0.2.1"),
     "source.port": ("22", 22),

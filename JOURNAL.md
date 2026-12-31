@@ -3,6 +3,55 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2026-12-31: 09 minisiem, rules that find attacks
+
+**Built:** `minisiem detect` compares the stored events with Sigma rules, and `minisiem check-rules` says which rules can be used. Sigma is a format
+for rules that many SIEMs can read. There are three rules in `rules/` for the start. There are 1,595 tests now, before there were 1,286.
+
+**Main idea:** a rule works completely, or there is an error. minisiem knows only a part of Sigma. If it skipped what it does not know, the
+rule would still be in the list, and I would believe that it works. So a wrong field is an error, and also `event.outcome: failed`, because
+the word is `failure`, and also a filter that the condition does not use. One bad rule does not stop the others, but the exit code is 1.
+
+**How it works:** each line of a rule becomes a small function that takes an event and says True or False. `all_of`, `any_of` and `negate` in
+`detection.py` make larger functions of them. The condition, such as `a and not (b or c)`, is read in `condition.py`. There is one
+method for `or`, one for `and`, and one for `not`, and each calls the next one. This is called *recursive descent*.
+
+**Security point:** a regular expression meets a text from the attacker. Python tries all ways to fit, one after the other. With `^(a+)+$`
+and the text `aaaa...!`, every letter more doubles the time. I measured 2 seconds for 26 letters, so 40 letters would need about nine hours. This
+is called *ReDoS*. So I took RE2, which never goes back in the text. The price is that it has no `(?!...)`. A rule with this is an error.
+
+**Mistakes, found by trying it:**
+
+- I damaged rule files in random ways. After a few seconds, `!!timestamp` in a file made the YAML library crash, and not with an error for YAML. One such
+  file, and no rule at all would have worked. Now only the four types that Sigma needs are allowed.
+- A file name with 300 letters also ended the program. `Path.is_dir()` does not say "no" then, it raises an error.
+- `detect` without `--arrived-since` did not start. The default was an empty text, and argparse checks a default like something that I typed.
+- I compared my program with pySigma, the one of the Sigma project. The first run had 171 differences. All of them came from mistakes in my
+  comparison, and not from one of the programs. For example, I had put the fields together with a line break, and one rule looked for a line
+  break. After this, there was no difference in 1,185,570 comparisons.
+
+YAML has surprises too: `no` means False, `010` is 8, and `22:22` is 1342. I switched this off, so everything is a text. The schema
+already knows which fields are numbers.
+
+I broke the new code in small ways, and the tests noticed 776 of 856. Some of the others were real gaps, for example: nobody would have
+noticed if I had mixed up `SourceIp` and `DestinationIp`. I added tests, and then it was 808 of 854. What is left are mostly texts of messages.
+
+**What does not work:** `detect` runs once and prints every event, so 500 attempts are 500 lines. The next tasks make alerts of them. Many rules for
+Windows use `windash` or `base64offset`, and these are errors here. A rule also needs events with the right fields. If a program forgets
+`event.category`, the rule does not see its events, and there is no message. 100 rules need 59 seconds for 200,000 events.
+
+**Can you explain it?**
+1. A rule has a modifier that minisiem does not know. Why is an error better than using the rest of the rule? What would happen in both cases, if the
+   modifier is in the selection, and if it is in a filter?
+2. Why can `^(a+)+$` stop Python for hours, but not RE2? What can RE2 not do because of this?
+3. The rule for SSH has `message|startswith: 'Failed password for '`. What could an attacker do if it was `contains`?
+
+**Try it yourself:** in `projects/09-minisiem`, run `python tests/samples.py events.jsonl`, `minisiem add events.jsonl --db siem.sqlite3` and
+`minisiem detect rules --db siem.sqlite3`. Then open `rules/download_to_temp_folder.yml` and be the attacker: write an event into a file that downloads
+something to `/tmp`, but the rule does not find it. (One way: what does `cd` do?) Can you change the rule, so that it finds this too? How
+many false alarms would it give? At last, change `else "is"` to `else "i"` in `_text_fits` in `detection.py`, and run `pytest -k line_break`. Which
+trick works now?
+
 ## 2026-12-31: 09 minisiem, events over HTTP with a key
 
 **Built:** `minisiem serve` takes events over HTTP. Every program needs a key, and `minisiem key add`, `list` and `revoke` control them. There

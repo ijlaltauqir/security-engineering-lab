@@ -1,0 +1,22 @@
+title: Command line that is too long for minisiem
+id: feafce60-59f3-439b-8b3c-65dc143794b9
+status: experimental
+description: >
+  minisiem keeps 32,768 characters of a text and cuts the rest. An attacker can write so many spaces
+  in front of his command that no other rule sees it. This rule sees the cut.
+references:
+  - https://attack.mitre.org/techniques/T1027/
+author: ijlaltauqir
+date: 2026-12-31
+tags:
+  - attack.defense-evasion
+  - attack.t1027
+logsource:
+  category: process_creation
+detection:
+  cut:
+    minisiem.cut: process.command_line
+  condition: cut
+falsepositives:
+  - Build tools with very many files.
+level: medium

@@ -13,6 +13,10 @@ dependencies = [
     # The API. A parser for HTTP reads hostile input, and small mistakes in it are real attacks.
     "fastapi>=0.120",
     "uvicorn>=0.50",
+    # The rules. Sigma is YAML, and this is too large to read it with my own code.
+    "PyYAML>=6.0.2",
+    # Python's own "re" can need hours for one text, and the texts come from the attacker.
+    "google-re2>=1.1.20251105",
 ]
 
 [project.optional-dependencies]

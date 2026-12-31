@@ -12,8 +12,8 @@ import pytest
 from samples import NOON, raw
 
 from minisiem import storage
-from minisiem.schema import parse_event
-from minisiem.storage import FORMAT, WrongFile, add, open_database, prune
+from minisiem.schema import format_time, parse_event
+from minisiem.storage import FORMAT, WrongFile, add, open_database, prune, stored_events
 
 BIG = 1_000_000_000
 
@@ -329,3 +329,17 @@ def test_an_event_without_any_word(db):
     check(db)
     assert prune(db, NOON + timedelta(days=1)).events == 2
     check(db)
+
+
+# --- all events for the rules
+
+
+def test_stored_events(db):
+    # The time in the events goes backwards, but they arrive one after the other.
+    events = [event(-each, NOON + timedelta(minutes=each)) for each in range(3)]
+    add(db, events, BIG)
+    assert list(stored_events(db)) == [(1, events[0]), (2, events[1]), (3, events[2])]
+    since = format_time(NOON + timedelta(minutes=1))
+    assert [number for number, _ in stored_events(db, since)] == [2, 3]
+    add(db, [event(0, NOON)], BIG)  # the clock was set back
+    assert [number for number, _ in stored_events(db, since)] == [2, 3]

@@ -99,7 +99,7 @@ Teaches: detection engineering, normalisation, correlation, API security.
 - [x] Event schema (a subset of Elastic Common Schema), SQLite storage with full-text search, retention.
 - [x] Collectors for syslog, JSON lines and files, with back-pressure and per-source health.
 - [x] Ingest API with hashed API keys, rate limits, size limits and strict validation.
-- [ ] Sigma rule loader and matcher for a documented subset. Unsupported rules give an error, never a silent skip.
+- [x] Sigma rule loader and matcher for a documented subset. Unsupported rules give an error, never a silent skip.
 - [ ] Rules as code: every rule has a matching and a non-matching test event, enforced by CI.
 - [ ] Correlation over time windows, alert deduplication, alert states.
 - [ ] Dashboard with login (Argon2id), CSRF protection, roles and audit log.

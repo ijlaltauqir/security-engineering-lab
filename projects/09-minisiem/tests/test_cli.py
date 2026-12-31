@@ -436,6 +436,81 @@ def test_serve_with_the_file_of_somebody_else(log, capsys):
     assert Path(log).read_text() == before
 
 
+# --- rules
+
+RULES = str(Path(__file__).parent.parent / "rules")
+
+
+@pytest.fixture
+def bad_rule(tmp_path):
+    path = tmp_path / "bad.yml"
+    path.write_text("title: \x1b[2J")
+    return str(path)
+
+
+def test_check_rules(bad_rule, capsys):
+    assert main(["check-rules", RULES]) == 0
+    out, err = capsys.readouterr()
+    assert out.splitlines()[0].split() == ["LEVEL", "ATT&CK", "RULE"]
+    assert "low            T1110                Failed SSH login" in out.splitlines()
+    assert err == "minisiem: rules that can be used: 3\n"
+
+    assert main(["check-rules", RULES, bad_rule]) == 1
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 4
+    assert err.splitlines() == [
+        f"minisiem: {bad_rule!r}: not valid YAML",
+        "minisiem: rules that are NOT used: 1",
+        "minisiem: rules that can be used: 3",
+    ]
+
+
+def test_detect(full, capsys):
+    assert main(["detect", RULES, "--db", full]) == 0
+    out, err = capsys.readouterr()
+    found = [json.loads(line) for line in out.splitlines()]
+    assert [each["event_id"] for each in found] == [1, 2, 3, 4, 6]
+    assert found[4]["rule"] == {
+        "id": "1bf947ab-8ef0-4c7a-943b-f08268dbc6aa",
+        "title": "Download to a folder for temporary files",
+        "level": "medium",
+        "techniques": ["T1105"],
+    }
+    assert found[4]["event"]["user.name"] == "deploy"
+    assert err.splitlines()[-1] == "minisiem: events checked: 8, matches: 5"
+
+
+def test_detect_with_a_bad_rule(full, bad_rule, capsys):
+    # The good rules still work, but nobody can believe that everything is fine.
+    assert main(["detect", bad_rule, RULES, "--db", full]) == 1
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 5
+    assert "rules that are NOT used: 1" in err
+
+    assert main(["detect", bad_rule, "--db", full]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "rules that can be used: 0" in err and "events checked" not in err
+
+
+def test_detect_goes_by_the_time_of_arrival(db, tmp_path, capsys, monkeypatch):
+    line = '{"@timestamp": "%s", "event.module": "sshd", "event.outcome": "failure"}\n'
+    for day, time_in_event in ((29, "2026-12-29T00:00:00Z"), (30, "1970-01-01T00:00:00Z")):
+        monkeypatch.setattr(cli, "now", lambda day=day: datetime(2026, 12, day, 12, tzinfo=UTC))
+        log = tmp_path / "log.jsonl"
+        log.write_text(line % time_in_event)
+        main(["add", str(log), "--db", db])
+    capsys.readouterr()
+    # The second event says that it is from 1970. With that time, nobody would ever see it.
+    assert main(["detect", RULES, "--arrived-since", "2026-12-30T12:00:00Z", "--db", db]) == 0
+    [found] = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert found["event"]["@timestamp"].startswith("1970")
+
+
+def test_detect_without_a_database(db, capsys):
+    assert main(["detect", RULES, "--db", db]) == 3
+    assert not os.path.exists(db)
+
+
 def run(*arguments, **options):
     command = [sys.executable, "-m", "minisiem", *arguments]
     return subprocess.run(command, capture_output=True, text=True, **options)  # noqa: S603
@@ -449,19 +524,21 @@ def test_as_a_real_program(db, log):
     assert run("--version").stdout.strip() == "0.1.0"
 
 
+@pytest.mark.parametrize("command", [["search", "--limit", "1000"], ["detect", RULES]])
 @pytest.mark.parametrize("events", [1, 1000])  # less and more than the buffer of Python
-def test_a_reader_that_stops_early(db, tmp_path, monkeypatch, events):
+def test_a_reader_that_stops_early(db, tmp_path, monkeypatch, events, command):
     monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
     many = tmp_path / "many.jsonl"
-    line = json.dumps({"@timestamp": "2026-12-30T08:00:00Z", "message": "x" * 1000})
+    event = {"@timestamp": "2026-12-30T08:00:00Z", "message": "x" * 1000}
+    line = json.dumps({**event, "event.module": "sshd", "event.outcome": "failure"})
     many.write_text((line + "\n") * events)
     main(["add", str(many), "--db", db])
     read_end, write_end = os.pipe()
     os.close(read_end)  # as after "| head", when head has seen enough
-    command = [sys.executable, "-m", "minisiem", "search", "--limit", "1000", "--db", db]
-    stopped = subprocess.run(command, stdout=write_end, stderr=subprocess.PIPE)  # noqa: S603
+    program = [sys.executable, "-m", "minisiem", *command, "--db", db]
+    stopped = subprocess.run(program, stdout=write_end, stderr=subprocess.PIPE)  # noqa: S603
     os.close(write_end)
-    assert (stopped.returncode, stopped.stderr) == (0, b"")
+    assert stopped.returncode == 0 and b"Error" not in stopped.stderr
 
 
 def test_without_standard_error(db, log):

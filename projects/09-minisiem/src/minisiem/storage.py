@@ -143,6 +143,16 @@ def add(db: sqlite3.Connection, events: Iterable[Event], max_bytes: int) -> int:
     return count
 
 
+def stored_events(db: sqlite3.Connection, since: str = "") -> Iterator[tuple[int, Event]]:
+    """Give all events that arrived since this time, with their number, in this order."""
+    rows = db.execute(
+        f"SELECT id, fields FROM events WHERE {column('event.ingested')} >= ? ORDER BY id",  # noqa: S608
+        (since,),
+    )
+    for number, fields in rows:
+        yield number, json.loads(fields)
+
+
 def prune(db: sqlite3.Connection, before: datetime) -> Pruned:
     """Delete all events that arrived before this time, so that nobody can read them again."""
     # The time of arrival comes from our own clock. @timestamp comes from the sender. With that
