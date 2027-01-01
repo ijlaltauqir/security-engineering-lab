@@ -21,7 +21,9 @@ const (
 func startWithPages(t *testing.T, upstream http.Handler, change func(*config.Config)) (testGate, *fakeidp.Provider) {
 	t.Helper()
 	provider := fakeidp.New("https://login.example.com")
-	provider.Register(fakeidp.Client{ID: "zerogate-login", Redirects: []string{"http://" + host + "/.zerogate/callback"}})
+	provider.Register(fakeidp.Client{ID: "zerogate-login", Redirects: []string{
+		"http://" + host + "/.zerogate/callback", "https://" + host + "/.zerogate/callback",
+	}})
 	server := httptest.NewServer(provider)
 	t.Cleanup(server.Close)
 	return start(t, upstream, func(cfg *config.Config) {

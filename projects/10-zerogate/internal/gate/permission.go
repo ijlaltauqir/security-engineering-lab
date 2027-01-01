@@ -9,12 +9,13 @@ import (
 )
 
 // decide asks the rules about one request. This happens for each request, and not only at the login.
-func (g *Gate) decide(r *http.Request, host string, who policy.Person) policy.Decision {
+func (g *Gate) decide(r *http.Request, host, device string, who policy.Person) policy.Decision {
 	// The address of the connection. In X-Forwarded-For, everybody can write what he wants. If this cannot
 	// be read, the address is empty, and then the answer is no.
 	from, _ := netip.ParseAddrPort(r.RemoteAddr)
 	return g.policy.Decide(policy.Request{
 		Person: who, Host: host, Method: r.Method, URL: r.URL, From: from.Addr(), At: time.Now(),
+		Device: device,
 	})
 }
 

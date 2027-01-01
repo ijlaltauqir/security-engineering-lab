@@ -8,7 +8,8 @@ attacker. *Zero trust* means that the network is no proof of anything: each requ
 if he may do this. zerogate is this somebody, for programs that have no login of their own.
 
 **It is not finished.** Today, it is a proxy that is hard to trick. A program must send a token with each request, and a person logs in with the browser. So the gate knows *who* somebody
-is, and it has rules about who may do what. What no rule allows is forbidden. There is no TLS for the clients yet, so it only listens on this computer. This is the [next step](../../ROADMAP.md).
+is, and it has rules about who may do what. What no rule allows is forbidden. It speaks TLS, and both the computers of the clients and the programs behind it can show a certificate (*mTLS*). But one client can still
+take all of it for himself, because nobody counts the requests. This is the [next step](../../ROADMAP.md).
 
 ## Try it
 
@@ -87,6 +88,7 @@ one entry is enough. So the order is important, as in a firewall. The example be
 | `methods` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. With `GET` alone, `HEAD` is not allowed |
 | `days`, `hours` | In the time zone from `policy.time_zone`. At `18:00`, it is over. For a night, take two rules |
 | `networks` | Such as `192.0.2.0/24`. This is the address of the connection, and never one from a header |
+| `devices` | The names in the certificates of the clients, such as `laptop-7`, see [below](#certificates-on-both-sides). `["*"]` is every device with a good certificate. Only possible with `allow` |
 
 Here is Carol, who is from the staff, but also a contractor, and then an admin. The admins may only come from one address, and `--interface` takes another one:
 
@@ -184,6 +186,116 @@ WRONG  the rule "contractors only read" decides in no test
 
 Each rule must decide in at least one test. So the command also finds a rule that can never do something, because another one always comes first, or because there is a wrong name in it. The exit code is 0 if everything is right, 1 if
 something is wrong, and 2 if it could not test.
+
+## Certificates on both sides
+
+With normal TLS, only the server shows a certificate. With *mTLS*, the client shows one too. The gate is in the middle, so it has two such connections:
+
+```
+            shows gate.pem                    shows gate-to-upstream.pem
+  client  <---------------->  zerogate  <------------------------------->  upstream
+            shows laptop-7.pem                shows wiki.pem
+            (optional)
+```
+
+| Connection | What it is good for |
+|---|---|
+| Client to gate | A password or a cookie can be stolen and used on another computer. But the private key of a laptop never goes over the network. So a rule can say: admins only come in with *their laptop* |
+| Gate to upstream | The gate knows that it is the right program. And the upstream knows that it is the gate. Without this, who reaches the upstream directly can write `X-Zerogate-User: admin` himself |
+
+A certificate says something about the computer, and not about the person. So everybody still needs a token or a login.
+
+To try this, we need some certificates. `fakeca` makes them, and throws the keys of its CAs away. This time, the upstream only takes connections from the gate:
+
+```console
+$ go run ./cmd/fakeca
+fakeca: the certificates are in demo-certs
+$ go run ./cmd/echo --listen 127.0.0.1:9443 --cert demo-certs/wiki.pem --key demo-certs/wiki.key \
+    --client-ca demo-certs/internal-ca.pem
+```
+
+```console
+$ go run ./cmd/fakeidp
+```
+
+```console
+$ go run ./cmd/zerogate run --config examples/zerogate-tls.json
+zerogate: listening on https://127.0.0.1:8443
+zerogate: wiki.example.com goes to https://127.0.0.1:9443
+zerogate: wiki.localhost goes to https://127.0.0.1:9443
+zerogate: a device can show a certificate from demo-certs/device-ca.pem, and some rules want one
+zerogate: only with a token from http://127.0.0.1:9100 for zerogate
+zerogate: or with a browser and a login at http://127.0.0.1:9100/authorize, good for 1h0m0s
+zerogate: what none of the 4 rules allows is forbidden
+```
+
+In this example, the staff can read `/help` from everywhere, but needs a computer of the company for the rest. `/admin` is only for an admin with `laptop-7`. The last certificate also says `laptop-7`, but somebody else has signed it:
+
+```console
+$ get() { token=$(curl -s http://127.0.0.1:9100/token -d user=$1 -d "groups=$2"); }
+$ ask() { curl -sS --cacert demo-certs/public-ca.pem --connect-to ::127.0.0.1: -H "Authorization: Bearer $token" "$@"; }
+$ laptop() { echo "--cert demo-certs/$1.pem --key demo-certs/$1.key"; }
+$ get alice staff
+$ ask https://wiki.example.com:8443/help | head -1
+GET /help
+$ ask https://wiki.example.com:8443/
+zerogate: you may not do this (request Q6UEPSGSXPV6WQZV5N6LSTIIKO)
+$ ask https://wiki.example.com:8443/ $(laptop laptop-8) | head -1
+GET /
+$ get root admins
+$ ask https://wiki.example.com:8443/admin $(laptop laptop-7) | head -1
+GET /admin
+$ ask https://wiki.example.com:8443/admin $(laptop laptop-8)
+zerogate: you may not do this (request YRCBZGB6IAKMZDVEC3IPQFWNJS)
+$ ask https://wiki.example.com:8443/admin $(laptop false-laptop-7)
+curl: (56) OpenSSL SSL_read: OpenSSL/3.5.10: error:0A000418:SSL routines::tlsv1 alert unknown ca, errno 0
+```
+
+And these go around the gate, directly to the upstream. The first one has no certificate, and the second one has a good one, but only for the gate:
+
+```console
+$ curl -sS --cacert demo-certs/internal-ca.pem https://127.0.0.1:9443/
+curl: (56) OpenSSL SSL_read: OpenSSL/3.5.10: error:0A00045C:SSL routines::tlsv13 alert certificate required, errno 0
+$ curl -sS --cacert demo-certs/internal-ca.pem $(laptop laptop-7) https://127.0.0.1:9443/
+curl: (56) OpenSSL SSL_read: OpenSSL/3.5.10: error:0A000418:SSL routines::tlsv1 alert unknown ca, errno 0
+```
+
+This only works because there are **three CAs**, and each one answers another question: is this the right gate, is this a computer of our company, and is this a program of ours? If one CA did everything, the certificate of a laptop would also be
+good at the upstream.
+
+| Trap | What the gate does |
+|---|---|
+| **No CA means all CAs.** If a program in Go forgets to say which CA is good for the clients, it takes all CAs of the computer. Everybody can get a certificate from one of these | It only asks for a certificate if there is a `client_ca`, and refuses each certificate if there is none |
+| **`client_ca` is there, but nothing uses it.** This looks safe, and everybody still comes in without a certificate | This is an error at the start. It needs `require_client_certificate`, or a rule with `devices` |
+| **A rule forbids the stolen `laptop-7`.** The thief does not show the certificate, and the rule does not fit | `devices` is only possible with `allow` |
+| **A connection is open for hours.** The certificate was good at the beginning, but now it is over, or the company does not believe its CA any more | The certificate is checked for each request, and not only at the beginning. This needs less than 0.1 ms |
+| **One damaged certificate in the file with the CAs.** The function of Go for this takes the good ones, and says nothing about the other | This is an error |
+| **A client says one name to TLS, and another one in `Host`.** In some proxies, this is a way around a service that wants a certificate | The rules for certificates are the same for all services, and the decision only looks at `Host` |
+
+### New certificates without a restart
+
+A certificate is often only good for some weeks. The gate reads the files every 10 seconds, and takes what is new. Open connections of clients stay open. To the upstreams, it makes new ones, because the old ones began with the old certificate.
+
+Here, somebody copies a new certificate, and its key a moment later. In between, they do not fit to each other, so the gate keeps the old ones:
+
+```console
+$ serial() { openssl s_client -connect 127.0.0.1:8443 < /dev/null 2> /dev/null | openssl x509 -noout -serial; }
+$ serial
+serial=07ACA9C742DB7C1DF5E8AD1722E146366A5A5B53
+$ go run ./cmd/fakeca --folder demo-certs/new
+fakeca: the certificates are in demo-certs/new
+$ cp demo-certs/new/gate.pem demo-certs/; sleep 11; serial
+serial=07ACA9C742DB7C1DF5E8AD1722E146366A5A5B53
+$ cp demo-certs/new/gate.key demo-certs/; sleep 11; serial
+serial=77047AC392F44A002F2D0183C71B3D5EBC92DB89
+$ jq -c 'select(.msg == "certificates") | [.level, .certificate, .until, .problem]' gate.log
+["INFO","demo-certs/gate.pem","2027-01-31T13:58:39Z",null]
+["INFO","demo-certs/gate-to-upstream.pem","2027-01-31T13:58:39Z",null]
+["WARN",null,null,"demo-certs/gate.pem and demo-certs/gate.key: tls: private key does not match public key. The old ones stay"]
+["INFO","demo-certs/gate.pem","2027-01-31T13:58:42Z",null]
+```
+
+If the certificate of the gate is over and nobody has made a new one, this is also in the log.
 
 ## How a login in the browser works
 
@@ -313,7 +425,13 @@ Everything has a default, but not `routes`, `policy`, the first three of `tokens
 
 | Name | Default | Meaning |
 |---|---|---|
-| `listen` | `127.0.0.1:8600` | Address and port. Only addresses of this computer are possible, until there is TLS. Without it, everybody on the way could read the tokens |
+| `listen` | `127.0.0.1:8600` | Address and port. Without `tls`, only addresses of this computer are possible, because everybody on the way could read the tokens |
+| `tls` | | Without it, the clients come with `http://` |
+| `tls.certificate`, `tls.key` | | Files with our certificate and its private key. It must be good for all names in `routes`. The key must be only for you (`chmod 600`) |
+| `tls.client_ca` | | A file with the CAs for the devices. Take your own one that signs nothing else, and never a public one: who has a certificate from it is a device |
+| `tls.require_client_certificate` | `false` | With `true`, a client without a certificate cannot even send a request |
+| `upstream_tls.certificate`, `upstream_tls.key` | | With these, the gate shows the upstreams who it is |
+| `upstream_tls.ca` | | Who signs the certificates of the upstreams. Without it, all CAs of this computer are good. The name in the address of the upstream must also be right |
 | `tokens.issuer` | | The name of the provider, exactly as it is in its tokens (`iss`) |
 | `tokens.audience` | | Our name at the provider (`aud`) |
 | `tokens.keys_url` | | The page with the public keys. `http://` is only possible on this computer, because who changes the keys on the way can be everybody |
@@ -330,7 +448,7 @@ Everything has a default, but not `routes`, `policy`, the first three of `tokens
 | `login.session` | | So long, a session is good, from `1m` to `24h`. Before the end, the gate does not notice that somebody has left the company |
 | `policy.rules` | | Who may do what, see [above](#who-may-do-what) |
 | `policy.time_zone` | | Such as `Asia/Karachi`. It must be there if a rule has `days` or `hours` |
-| `without_login` | `false` | With `true`, and without `tokens`, `login` and `policy`, everybody can come in, and may do everything |
+| `without_login` | `false` | With `true`, and without `tokens`, `login` and `policy`, everybody can come in, and may do everything. From other computers, this is only possible with `require_client_certificate` |
 | `routes` | | A list of a `host`, the public name, and its `upstream`, such as `http://127.0.0.1:9001` |
 | `remove_headers` | `[]` | More headers that a client must not send, in small letters. `x-company-` stands for all names that begin like this |
 | `limits.header_bytes` | `16384` | Size of all headers and the first line. `net/http` adds 4096 to this |
@@ -352,7 +470,7 @@ zerogate: typo.json: json: cannot unmarshal JSON string into Go config.Timeouts:
 $ ./zerogate run --config zero.json
 zerogate: zero.json: timeouts: total: 0s is not between 0 and 1h0m0s
 $ ./zerogate run --config open.json
-zerogate: open.json: listen: "0.0.0.0:8600": zerogate has no TLS yet, so only 127.0.0.1 or [::1] is possible
+zerogate: open.json: listen: "0.0.0.0:8600": without tls, only 127.0.0.1 or [::1] is possible
 $ ./zerogate run --config hmac.json
 zerogate: hmac.json: tokens: algorithms[1]: "HS256" is not one of RS256, ES256, EdDSA
 ```
@@ -376,6 +494,17 @@ $ ./zerogate run --config star.json
 zerogate: star.json: policy: rules[1]: paths[0]: "/admin/*": a '*' is not possible. A path always stands for everything below it, too
 ```
 
+The same for the certificates. In the first file, somebody believes that only known laptops can come in, but no rule asks for them. In the second one, he wants to keep a stolen laptop out. In the third one, a browser would refuse the shop:
+
+```console
+$ ./zerogate run --config alone.json
+zerogate: alone.json: tls: client_ca: this alone keeps nobody out. It needs require_client_certificate, or a rule with devices
+$ ./zerogate run --config stolen.json
+zerogate: stolen.json: policy: rules[1]: devices: this is only possible with "allow", because nobody must show his certificate
+$ ./zerogate run --config names.json
+zerogate: names.json: tls: demo-certs/gate.pem: x509: certificate is valid for wiki.example.com, wiki.localhost, not shop.example.com
+```
+
 The password for the provider is not in the settings, because these are often in Git. And the file must be only for you:
 
 ```console
@@ -383,7 +512,7 @@ $ ./zerogate run --config secret.json
 zerogate: secret.json: login: secret_file: client-secret: other users can read it (-rw-r--r--). Use chmod 600
 ```
 
-The provider must know the address for the way back, for each service: `http://` + `host` + the port + `/.zerogate/callback`. It refuses all others, and this is important, because otherwise it would send the code to everybody.
+The provider must know the address for the way back, for each service: `https://` (or `http://` without `tls`) + `host` + the port + `/.zerogate/callback`. It refuses all others, and this is important, because otherwise it would send the code to everybody.
 
 With Ctrl+C, the gate takes no new requests, and gives the open ones 8 seconds to finish. The exit code is 0, or 1 if some did not finish.
 
@@ -394,7 +523,7 @@ With Ctrl+C, the gate takes no new requests, and gives the open ones 8 seconds t
 | 302 | A browser without a session goes to the provider |
 | 400 | The request or its body is damaged, its path or method could have two meanings, or a login did not work |
 | 401 | There is no token and no session, or the token is not valid |
-| 403 | The rules do not allow this, or another website has sent this request with the session of somebody |
+| 403 | The rules do not allow this, or another website has sent this request with the session of somebody, or the certificate of the device is not good any more |
 | 404 | This path begins with `/.zerogate/`, but there is no such page. All others are from the upstream |
 | 408 | The body came too slowly |
 | 413, 431 | The body is too large, or the headers are |
@@ -426,9 +555,11 @@ $ jq -c 'select(.msg == "request") | [.level, .status, .host, .user, .problem]' 
 ["WARN",502,"shop.example.com","alice","dial tcp 127.0.0.1:9002: connect: connection refused"]
 ```
 
-`user` is only there if the token was good, and `rule` says which rule has decided. The second line is a warning although it worked, because Alice has sent a header that a client must not send. The names of such headers are in
+`user` is only there if the token was good, `device` if there was a good certificate, and `rule` says which rule has decided. The second line is a warning although it worked, because Alice has sent a header that a client must not send. The names of such headers are in
 `removed`. This is worth a look: a normal browser sends none of them. The values are not in the log, and also no tokens, no cookies, and not the part of the address after the `?`. For a login,
 there is the code in it.
+
+If a client shows a false certificate, TLS ends before there is a request. Then the line begins with `http: TLS handshake error`, and it has the address and the reason.
 
 Each time that the gate gets the keys, there is also a line. Here, the provider has made a new key, and a token with it came before the 5 minutes were over:
 
@@ -451,6 +582,7 @@ $ jq -c 'select(.msg == "keys") | [.level, .known, .problem]' gate.log
 | [`internal/gate/gate.go`](internal/gate/gate.go) | The way of one request: check, clean, give on, write the log |
 | [`internal/gate/identity.go`](internal/gate/identity.go) | Takes the token or the session from the request, and answers who has no good one |
 | [`internal/gate/permission.go`](internal/gate/permission.go) | Gives the request to the rules, and answers who may not do it |
+| [`internal/gate/tls.go`](internal/gate/tls.go) | TLS to the clients and to the upstreams, and which device it is |
 | [`internal/gate/pages.go`](internal/gate/pages.go) | The pages of the gate itself: the way back from the provider, and the logout |
 | [`internal/gate/headers.go`](internal/gate/headers.go) | The headers that a client must not send |
 | [`internal/gate/body.go`](internal/gate/body.go) | Remembers if a problem is the fault of the client or of the upstream |
@@ -460,6 +592,10 @@ $ jq -c 'select(.msg == "keys") | [.level, .known, .problem]' gate.log
 | [`internal/token/token.go`](internal/token/token.go) | Checks a token: header, signature, claims |
 | [`internal/token/keys.go`](internal/token/keys.go) | Reads the public keys, and checks a signature with one of them |
 | [`internal/token/source.go`](internal/token/source.go) | Gets the keys from the provider, and notices new and old ones |
+| [`internal/certs/certs.go`](internal/certs/certs.go) | Reads certificates and keys, and finds the mistakes in them |
+| [`internal/certs/watch.go`](internal/certs/watch.go) | Notices new files |
+| [`internal/files/files.go`](internal/files/files.go) | Reads a file, and refuses a secret one that others can read |
+| [`cmd/fakeca/main.go`](cmd/fakeca/main.go), [`internal/fakeca`](internal/fakeca/fakeca.go) | Makes certificates for tests |
 | [`cmd/echo/main.go`](cmd/echo/main.go) | The small upstream for tests |
 | [`cmd/fakeidp/main.go`](cmd/fakeidp/main.go), [`internal/fakeidp`](internal/fakeidp/fakeidp.go) | The fake provider for tests |
 
@@ -487,7 +623,7 @@ sees that something is missing. A short answer that looks complete is worse than
   some minutes only, and `session` should be short. To end all sessions at once, start the gate again.
 - **After a restart, everybody must log in again**, because there is a new key. For the same reason, two gates cannot share their sessions.
 - **The logout is only for one service.** You are still logged in at the provider. If it does not ask again, the next click brings you back in.
-- **In a browser, only names with `localhost` work today.** Browsers keep a `Secure` cookie only with https, or if the program is on the same computer. With `http://wiki.example.com:8600`, Chromium threw the cookie away. This ends with TLS.
+- **Without `tls`, only names with `localhost` work in a browser.** Browsers keep a `Secure` cookie only with https, or if the program is on the same computer. With `http://wiki.example.com:8600`, Chromium threw the cookie away.
   I tried only Chromium, and Safari is stricter.
 - **Two logins in two tabs disturb each other.** The second one wins, and the first tab gets an error until you open the page again. With a cookie for each tab, a bad website could open so many of them that the headers become too large, and then
   nobody in this browser comes in.
@@ -498,9 +634,17 @@ sees that something is missing. A short answer that looks complete is worse than
 - **The upstream gets only `sub`.** At many providers this is a long number, and not a mail address. But it never changes, and a mail address can later belong to somebody else.
 - **Not every provider fits.** Each key needs a name (`kid`). `RS512`, `PS256`, `ES384` and the new name `Ed25519` for `EdDSA` do not work, and there can be only one provider.
 - **An upstream with its own login in `Authorization`** does not work behind the gate. Tokens need this header, and some programs believe a name in it without a password.
-- **There is no TLS between the client and the gate yet.** This comes with the certificates. To an upstream, `https://` works, and its certificate is checked. `http://` to another computer is
-  not encrypted, and the gate gives no warning.
-- **Who reaches the upstream directly does not meet the gate.** The upstream should only listen on 127.0.0.1, or only take connections from the gate.
+- **A stolen laptop is a good device** until its certificate is over. The gate reads no lists of certificates that are not good any more (CRL, OCSP). So they should be good for a short time only. To be faster, write the names of the good
+  laptops into the rules, or take a new CA. The second one works without a restart.
+- **Who can copy the private key of a laptop is this laptop.** It is best in a chip that does not give it away (TPM), but the gate cannot see if this is so.
+- **The name of a device is the `CN` of its certificate.** New certificates sometimes have no `CN`, but only other names (SAN). These are refused. The upstream does not learn the device.
+- **A session is not bound to its device.** A stolen cookie works on another computer, as far as the rules do not ask for `devices`.
+- **All services have the same certificate and the same CAs**, and `upstream_tls` is also one for all upstreams.
+- **The gate does not know if the upstream wants its certificate.** If it does not, who reaches it directly does not meet the gate. So the upstream must ask for it, and look at the name in it, or only listen on 127.0.0.1. `http://` to another
+  computer is not encrypted, and then there is a warning at the start.
+- **A new certificate with a mistake is only a line in the log.** The old ones stay, also an old CA that you wanted to take away. All files of `tls` are taken together, or none of them.
+- **Who opens the address with `http://` gets an error**, and is not sent to `https://`. The gate also does not tell browsers to always use https (HSTS). The upstream can do this.
+- **Only HTTP/1.1 and TLS 1.3 for the clients.** Everything here is tested with this. HTTP/2 has its own attacks.
 - **The list of headers is a list of what I know.** If your program believes another name, write it into `remove_headers`.
 - **WebSocket does not work**, because it needs `Upgrade`. A tunnel would also have no timeout, and nobody would check what goes through it.
 - **A download that needs longer than `total` breaks off.** One clock for everything is simple, but it is not right for large files.
@@ -521,6 +665,8 @@ need one hour, but on a clock that jumps (`testing/synctest`).
 
 The rules have tests for each condition, always with `allow` and with `deny`. One test sends about 7000 strange paths through a real gate, and looks if the upstream gets the same path that the rules have seen. The rules of the example are
 tested with `policy-tests.json`, in CI too.
+
+The tests for the certificates make new ones for each test, good and bad ones, and change the files of a gate that works. Not in the tests, but tried by hand: all commands here with `curl` and OpenSSL, and Chromium with the certificate of a laptop.
 
 The tests for the login speak to the fake provider. This one is strict: it takes a code only once, and only with the right verifier, secret and address. Not in the tests, but tried by hand: a login in Chromium, also with
 [`oidc-provider`](https://github.com/panva/node-oidc-provider) 9.16.4, which other people have written, and with all three algorithms.

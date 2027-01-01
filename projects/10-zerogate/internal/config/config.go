@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/files"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 )
 
@@ -34,14 +35,34 @@ var algorithms = []string{"RS256", "ES256", "EdDSA"}
 // Config is what the settings file says, after all checks.
 type Config struct {
 	Listen        string        `json:"listen"`
+	TLS           *TLS          `json:"tls"` // nil if the clients come with http://
 	WithoutLogin  bool          `json:"without_login"`
 	Tokens        Tokens        `json:"tokens"`
 	Login         *Login        `json:"login"` // nil if there is no login for browsers
 	Policy        policy.Policy `json:"policy"`
 	Routes        []Route       `json:"routes"`
+	UpstreamTLS   *UpstreamTLS  `json:"upstream_tls"` // nil if nothing is special about https:// to upstreams
 	RemoveHeaders []string      `json:"remove_headers"`
 	Limits        Limits        `json:"limits"`
 	Timeouts      Timeouts      `json:"timeouts"`
+}
+
+// TLS is for the connections of the clients. All names here are names of files.
+type TLS struct {
+	Certificate string `json:"certificate"` // shows the clients that we are the right gate
+	Key         string `json:"key"`
+	// The clients can show a certificate that this CA has signed. So we know from which device a request
+	// comes, and a rule can ask for it.
+	ClientCA string `json:"client_ca"`
+	// With true, nobody comes in without such a certificate, whatever the rules say.
+	RequireClientCertificate bool `json:"require_client_certificate"`
+}
+
+// UpstreamTLS is for the connections to all upstreams with https://.
+type UpstreamTLS struct {
+	Certificate string `json:"certificate"` // shows the upstream that it is really us
+	Key         string `json:"key"`
+	CA          string `json:"ca"` // who signs the certificates of the upstreams. Without it, all CAs of this computer
 }
 
 // Route sends all requests for one public name to one upstream, the program behind the gate.
@@ -185,7 +206,12 @@ func Parse(r io.Reader) (Config, error) {
 }
 
 func (c *Config) check() error {
-	if err := checkListen(c.Listen); err != nil {
+	if c.TLS != nil {
+		if err := c.TLS.check(); err != nil {
+			return fmt.Errorf("tls: %w", err)
+		}
+	}
+	if err := c.checkListen(); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	if err := c.checkLogin(); err != nil {
@@ -207,6 +233,14 @@ func (c *Config) check() error {
 	if !c.WithoutLogin {
 		if err := c.Policy.Check(c.Hosts()); err != nil {
 			return fmt.Errorf("policy: %w", err)
+		}
+	}
+	if err := c.checkDevices(); err != nil {
+		return err
+	}
+	if c.UpstreamTLS != nil {
+		if err := c.UpstreamTLS.check(c.Routes); err != nil {
+			return fmt.Errorf("upstream_tls: %w", err)
 		}
 	}
 	for i, name := range c.RemoveHeaders {
@@ -253,15 +287,65 @@ func (c *Config) checkLogin() error {
 	return nil
 }
 
-// checkListen takes only addresses of this computer. There is no TLS for clients yet, so on the way
-// from another computer, everybody could read the tokens and use them.
-func checkListen(listen string) error {
-	addr, err := netip.ParseAddrPort(listen)
+// checkListen makes sure that other computers only reach a gate that is safe to use from there.
+func (c *Config) checkListen() error {
+	addr, err := netip.ParseAddrPort(c.Listen)
 	if err != nil {
-		return fmt.Errorf("%q: this must be an address and a port, like 127.0.0.1:8600", listen)
+		return fmt.Errorf("%q: this must be an address and a port, like 127.0.0.1:8600", c.Listen)
 	}
-	if !addr.Addr().IsLoopback() {
-		return fmt.Errorf("%q: zerogate has no TLS yet, so only 127.0.0.1 or [::1] is possible", listen)
+	if addr.Addr().IsLoopback() {
+		return nil
+	}
+	// On the way from another computer, everybody could read the tokens and use them.
+	if c.TLS == nil {
+		return fmt.Errorf("%q: without tls, only 127.0.0.1 or [::1] is possible", c.Listen)
+	}
+	if c.WithoutLogin && !c.TLS.RequireClientCertificate {
+		return fmt.Errorf("%q: with without_login, everybody in the network could come in. "+
+			"This is only possible with require_client_certificate", c.Listen)
+	}
+	return nil
+}
+
+func (t *TLS) check() error {
+	if t.Certificate == "" || t.Key == "" {
+		return errors.New("certificate, key: both must be there")
+	}
+	if t.RequireClientCertificate && t.ClientCA == "" {
+		return errors.New("client_ca: it is missing, so nobody could say which certificates are good")
+	}
+	return nil
+}
+
+// checkDevices finds settings that look as if only known devices can come in, but do not do it.
+func (c *Config) checkDevices() error {
+	asks := c.TLS != nil && c.TLS.ClientCA != ""
+	used := asks && c.TLS.RequireClientCertificate
+	for i, rule := range c.Policy.Rules {
+		if rule.Devices == nil {
+			continue
+		}
+		if !asks {
+			return fmt.Errorf("policy: rules[%d]: devices: without tls.client_ca, nobody can show a certificate", i)
+		}
+		used = true
+	}
+	if asks && !used {
+		return errors.New("tls: client_ca: this alone keeps nobody out. " +
+			"It needs require_client_certificate, or a rule with devices")
+	}
+	return nil
+}
+
+func (u *UpstreamTLS) check(routes []Route) error {
+	if (u.Certificate == "") != (u.Key == "") {
+		return errors.New("certificate, key: there is only one of them")
+	}
+	if u.Certificate == "" && u.CA == "" {
+		return errors.New("certificate, ca: at least one of them must be there")
+	}
+	if !slices.ContainsFunc(routes, func(route Route) bool { return route.Upstream.Scheme == "https" }) {
+		return errors.New("no upstream begins with https://, so this would do nothing")
 	}
 	return nil
 }
@@ -346,20 +430,7 @@ func (l *Login) check() error {
 // readSecret reads a password from a file that is only for its owner. In the settings, it would
 // sooner or later be in a Git repository.
 func readSecret(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	// Ask the open file, and not the path. Behind the path, there could be another file now.
-	info, err := file.Stat()
-	if err != nil {
-		return "", err
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("%s: other users can read it (%s). Use chmod 600", path, info.Mode())
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxSecret+1))
+	data, err := files.ReadSecret(path, maxSecret)
 	if err != nil {
 		return "", err
 	}
@@ -367,8 +438,8 @@ func readSecret(path string) (string, error) {
 	// OAuth allows only these letters. So this also finds a second line, and the invisible bytes that
 	// some editors write at the beginning.
 	strange := strings.ContainsFunc(secret, func(char rune) bool { return char < ' ' || char > '~' })
-	if secret == "" || len(data) > maxSecret || strange {
-		return "", fmt.Errorf("%s: this must be one line of ASCII with up to %d bytes", path, maxSecret)
+	if secret == "" || strange {
+		return "", fmt.Errorf("%s: this must be one line of ASCII", path)
 	}
 	return secret, nil
 }
@@ -379,10 +450,16 @@ func (u URL) checkSafe() error {
 	if err := u.check(); err != nil {
 		return err
 	}
-	if ip, err := netip.ParseAddr(u.Hostname()); u.Scheme != "https" && (err != nil || !ip.IsLoopback()) {
+	if !u.IsSafe() {
 		return fmt.Errorf("%q: http:// is only possible for 127.0.0.1 or [::1]", u)
 	}
 	return nil
+}
+
+// IsSafe says if nobody on the way can read or change what we send there.
+func (u URL) IsSafe() bool {
+	ip, err := netip.ParseAddr(u.Hostname())
+	return u.Scheme == "https" || err == nil && ip.IsLoopback()
 }
 
 func (u URL) check() error {

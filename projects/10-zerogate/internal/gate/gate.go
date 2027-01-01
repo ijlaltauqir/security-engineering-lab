@@ -13,8 +13,10 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/certs"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/login"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
@@ -39,13 +41,15 @@ type Gate struct {
 	crossOrigin  http.CrossOriginProtection
 	extra        []string // more headers to remove
 	bodyBytes    int64
-	total        time.Duration
-	transport    http.RoundTripper
+	timeouts     config.Timeouts
+	forClients   *certs.Watched                 // nil if the clients come with http://
+	forUpstreams *certs.Watched                 // nil if there is nothing special for the upstreams
+	transport    atomic.Pointer[http.Transport] // a new one comes with each new certificate for the upstreams
 	log          *slog.Logger
 }
 
-// New makes a Gate from checked settings.
-func New(cfg config.Config, log *slog.Logger) *Gate {
+// New makes a Gate from checked settings. It reads the files with the certificates.
+func New(cfg config.Config, log *slog.Logger) (*Gate, error) {
 	upstreams := map[string]*url.URL{}
 	for _, route := range cfg.Routes {
 		upstreams[route.Host] = route.Upstream.URL
@@ -56,38 +60,35 @@ func New(cfg config.Config, log *slog.Logger) *Gate {
 		policy:       cfg.Policy,
 		extra:        cfg.RemoveHeaders,
 		bodyBytes:    cfg.Limits.BodyBytes,
-		total:        cfg.Timeouts.Total.Duration,
+		timeouts:     cfg.Timeouts,
 		log:          log,
-		// Not http.DefaultTransport. It has no limit for the time until an answer, and it obeys
-		// the variable HTTP_PROXY, so our requests could go to somebody else.
-		transport: &http.Transport{
-			DialContext:            (&net.Dialer{Timeout: cfg.Timeouts.Connect.Duration}).DialContext,
-			TLSHandshakeTimeout:    cfg.Timeouts.Connect.Duration,
-			ResponseHeaderTimeout:  cfg.Timeouts.Answer.Duration,
-			ExpectContinueTimeout:  time.Second,
-			IdleConnTimeout:        cfg.Timeouts.Idle.Duration,
-			MaxResponseHeaderBytes: maxAnswerHeaderBytes,
-			DisableCompression:     true, // give the body on as it is
-		},
 	}
+	if err := gate.openCertificates(cfg, log); err != nil {
+		return nil, err
+	}
+	gate.transport.Store(gate.newTransport())
 	if !cfg.WithoutLogin {
 		gate.tokens = token.New(cfg.Tokens, log)
 	}
 	if cfg.Login != nil {
 		gate.login = login.New(*cfg.Login, gate.tokens, cfg.Policy.Groups())
 	}
-	return gate
+	return gate, nil
 }
 
 // NewServer puts the Gate into a server with limits. In net/http, most of them are off. Until ctx is
-// over, the keys for the tokens stay fresh.
-func NewServer(ctx context.Context, cfg config.Config, log *slog.Logger) *http.Server {
-	gate := New(cfg, log)
+// over, the keys for the tokens and the certificates stay fresh.
+func NewServer(ctx context.Context, cfg config.Config, log *slog.Logger) (*http.Server, error) {
+	gate, err := New(cfg, log)
+	if err != nil {
+		return nil, err
+	}
 	if !cfg.WithoutLogin {
 		go gate.tokens.Run(ctx)
 	}
+	go gate.watch(ctx)
 	header, total := cfg.Timeouts.Header.Duration, cfg.Timeouts.Total.Duration
-	return &http.Server{
+	server := &http.Server{
 		Handler:             gate,
 		ReadHeaderTimeout:   header,
 		MaxHeaderBytes:      cfg.Limits.HeaderBytes,
@@ -100,6 +101,10 @@ func NewServer(ctx context.Context, cfg config.Config, log *slog.Logger) *http.S
 		WriteTimeout: total + grace,
 		ErrorLog:     slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
+	if cfg.TLS != nil {
+		server.TLSConfig = gate.clientTLS(cfg.TLS.RequireClientCertificate)
+	}
+	return server, nil
 }
 
 // exchange is one request and its answer. At the end, it becomes one line in the log.
@@ -108,6 +113,7 @@ type exchange struct {
 	started  time.Time
 	host     string
 	user     string // from a valid token or session, and never what somebody only says
+	device   string // from a valid certificate of the client, if he has shown one
 	rule     string // the rule that has decided, if there was one
 	status   int
 	removed  []string // the headers that the client must not send
@@ -140,8 +146,16 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, ex, http.StatusNotImplemented, "this method is not possible")
 		return
 	}
-	// There is no TLS for clients yet, so the browser always comes with http.
+	device, err := g.device(r.TLS)
+	if err != nil {
+		refuseDevice(w, ex, err)
+		return
+	}
+	ex.device = device
 	site := login.Site{Host: name, Origin: "http://" + public}
+	if r.TLS != nil {
+		site.Origin = "https://" + public
+	}
 	if g.login != nil && strings.HasPrefix(r.URL.Path, ownPaths) {
 		g.ownPage(w, r, ex, site)
 		return
@@ -160,7 +174,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ex.user = who.User
-		decision := g.decide(r, name, who)
+		decision := g.decide(r, name, device, who)
 		ex.rule = decision.Rule
 		if !decision.Allowed {
 			refuseDecision(w, ex, decision)
@@ -172,7 +186,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), g.total)
+	ctx, cancel := context.WithTimeout(r.Context(), g.timeouts.Total.Duration)
 	defer cancel()
 	r = r.Clone(ctx)
 	body := &clientBody{ReadCloser: http.MaxBytesReader(w, r.Body, g.bodyBytes)}
@@ -185,7 +199,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A ReverseProxy is only a few settings, so each request has its own. This way, these functions
 	// see the variables of this request.
 	proxy := httputil.ReverseProxy{
-		Transport: g.transport,
+		Transport: g.transport.Load(),
 		ErrorLog:  slog.NewLogLogger(g.log.With("id", ex.id).Handler(), slog.LevelWarn),
 		// Rewrite, and not Director. After Director, ReverseProxy deletes all headers that the
 		// client names in "Connection". So he could delete the ones that we have just set.
@@ -280,7 +294,7 @@ func (g *Gate) write(r *http.Request, ex *exchange) {
 	}
 	g.log.Log(context.Background(), level, "request",
 		"id", ex.id, "client", r.RemoteAddr, "method", r.Method, "host", ex.host, "path", r.URL.Path,
-		"user", ex.user, "rule", ex.rule, "status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
+		"user", ex.user, "device", ex.device, "rule", ex.rule, "status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
 		"removed", ex.removed, "problem", ex.problem)
 }
 

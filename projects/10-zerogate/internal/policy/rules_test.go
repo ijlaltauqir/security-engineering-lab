@@ -25,6 +25,9 @@ func TestGoodRules(t *testing.T) {
 func TestEveryMistakeInARuleIsAnError(t *testing.T) {
 	rule := func(text string) string { return `{"rules": [{"name": "a", "effect": "deny", ` + text + `}]}` }
 	more := func(text string) string { return rule(everybody + ", " + text) }
+	device := func(list string) string {
+		return `{"rules": [{"name": "a", "effect": "allow", ` + everybody + `, "devices": ` + list + `}]}`
+	}
 	const hostsAll = `, "hosts": ["*"]`
 	for _, test := range []struct{ text, want string }{
 		{`{}`, "rules: there must be at least one"},
@@ -100,6 +103,14 @@ func TestEveryMistakeInARuleIsAnError(t *testing.T) {
 		{more(`"networks": [""]`), "networks[0]: \"invalid Prefix\": this must be like 192.0.2.0/24"},
 		{more(`"networks": ["office"]`), "no '/'"},
 		{more(`"networks": ["::ffff:192.0.2.0/120"]`), "write it as an IPv4 network"},
+
+		// Who has the stolen laptop would simply not show its certificate.
+		{more(`"devices": ["laptop-7"]`), `devices: this is only possible with "allow"`},
+		{more(`"devices": []`), "an empty list"},
+		{device(`[""]`), `devices[0]: "": it is empty`},
+		{device(`["laptop-*"]`), `devices[0]: "laptop-*": a '*' is only possible`},
+		{device(`["*", "a"]`), `devices[0]: "*": a '*' is only possible`},
+		{device(`["a", "b "]`), `devices[1]: "b ": there is a space`},
 
 		{`{"time_zone": "Local", "rules": [` + allowAll + `]}`, "this must be a name like Asia/Karachi"},
 		{`{"time_zone": "", "rules": [` + allowAll + `]}`, "this must be a name like Asia/Karachi"},

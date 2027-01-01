@@ -3,6 +3,7 @@ package gate
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,6 +47,8 @@ type testGate struct {
 	t    *testing.T
 	addr string
 	log  *safeBuffer
+	gate *Gate
+	tls  *tls.Config // how the client speaks to a gate with https, or nil
 }
 
 // start runs a gate in front of an upstream. The change makes other settings of the usual ones.
@@ -71,10 +74,17 @@ func startAt(t *testing.T, upstream string, change func(*config.Config)) testGat
 		t.Fatal(err)
 	}
 	log := &safeBuffer{}
-	server := NewServer(t.Context(), cfg, slog.New(slog.NewJSONHandler(log, nil)))
-	go server.Serve(listener)
+	server, err := NewServer(t.Context(), cfg, slog.New(slog.NewJSONHandler(log, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.TLSConfig != nil {
+		go server.ServeTLS(listener, "", "")
+	} else {
+		go server.Serve(listener)
+	}
 	t.Cleanup(func() { server.Close() })
-	return testGate{t: t, addr: listener.Addr().String(), log: log}
+	return testGate{t: t, addr: listener.Addr().String(), log: log, gate: server.Handler.(*Gate)}
 }
 
 func (g testGate) dial() net.Conn {
@@ -85,6 +95,9 @@ func (g testGate) dial() net.Conn {
 	}
 	g.t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if g.tls != nil {
+		return tls.Client(conn, g.tls)
+	}
 	return conn
 }
 
@@ -140,6 +153,7 @@ type logLine struct {
 	Host    string
 	Path    string
 	User    string
+	Device  string
 	Rule    string
 	Status  int
 	MS      int

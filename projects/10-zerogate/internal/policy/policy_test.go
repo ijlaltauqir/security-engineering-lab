@@ -164,6 +164,28 @@ func TestConditions(t *testing.T) {
 	}
 }
 
+// Who has shown no certificate is no device, and not "every device".
+func TestDevices(t *testing.T) {
+	for _, test := range []struct {
+		devices   string
+		fits, not []string
+	}{
+		{`["*"]`, []string{"laptop-7", "x", "*"}, []string{""}},
+		{`["laptop-7", "a b"]`, []string{"laptop-7", "a b"}, []string{"", "laptop-8", "Laptop-7", "laptop-7 ", "laptop", "*"}},
+	} {
+		p := parse(t, `{"name": "r", "effect": "allow", `+everybody+`, "devices": `+test.devices+`}`)
+		for i, device := range append(slices.Clone(test.fits), test.not...) {
+			if got := p.Decide(usual(func(r *Request) { r.Device = device })); got.Allowed != (i < len(test.fits)) {
+				t.Errorf("%s, %q: %+v", test.devices, device, got)
+			}
+		}
+	}
+	// A device makes no difference for a rule that does not ask for it.
+	if got := parse(t, allowAll).Decide(usual(func(r *Request) { r.Device = "x" })); !got.Allowed {
+		t.Errorf("%+v", got)
+	}
+}
+
 // We do not know if the upstream makes a difference between "/admin" and "/ADMIN". So a permission is only
 // for the exact path, but what is forbidden is forbidden in both.
 func TestLargeLetters(t *testing.T) {

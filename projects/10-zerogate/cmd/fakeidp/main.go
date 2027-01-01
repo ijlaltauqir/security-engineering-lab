@@ -23,10 +23,12 @@ const listen = "127.0.0.1:9100"
 
 func main() {
 	provider := fakeidp.New("http://" + listen)
-	// The same names as in examples/zerogate.json.
+	// The same names as in examples/zerogate.json and examples/zerogate-tls.json.
 	provider.Register(fakeidp.Client{ID: "zerogate-login", Redirects: []string{
 		"http://wiki.localhost:8600/.zerogate/callback",
 		"http://shop.localhost:8600/.zerogate/callback",
+		"https://wiki.localhost:8443/.zerogate/callback",
+		"https://wiki.example.com:8443/.zerogate/callback",
 	}})
 	server := &http.Server{
 		Addr:              listen,

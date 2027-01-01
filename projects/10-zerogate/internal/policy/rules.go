@@ -42,6 +42,7 @@ type Rule struct {
 	Days     List[string]       `json:"days"`
 	Hours    Hours              `json:"hours"`
 	Networks List[netip.Prefix] `json:"networks"`
+	Devices  List[string]       `json:"devices"` // the names in the certificates of the clients
 }
 
 // List can be missing in a rule, but not empty. Somebody who deletes the last user from "users": ["bob"]
@@ -149,6 +150,9 @@ func (rule Rule) check(hosts []string) error {
 		return errors.New("users, groups: it is not clear if one or both must fit, so take two rules")
 	case rule.Hosts == nil:
 		return errors.New(`hosts: it is missing. For all services, write "hosts": ["*"]`)
+	// Who has the forbidden certificate would simply not show it, and the rule would not fit.
+	case rule.Effect == deny && rule.Devices != nil:
+		return errors.New(`devices: this is only possible with "allow", because nobody must show his certificate`)
 	}
 	return cmp.Or( // the first error, or nil
 		checkEach("users", rule.Users, isAll(rule.Users), checkUser),
@@ -169,10 +173,11 @@ func (rule Rule) check(hosts []string) error {
 			return unless(slices.Contains(days, name), "it is not one of "+strings.Join(days, ", "))
 		}),
 		checkEach("networks", rule.Networks, false, checkNetwork),
+		checkEach("devices", rule.Devices, isAll(rule.Devices), checkName),
 	)
 }
 
-// isAll says if a list is only a "*". This stands for everybody, or for all services.
+// isAll says if a list is only a "*". This stands for everybody, for all services or for all devices.
 func isAll(list []string) bool {
 	return len(list) == 1 && list[0] == "*"
 }
@@ -202,7 +207,7 @@ func checkName(name string) string {
 		unless(name != "", "it is empty"),
 		unless(strings.TrimSpace(name) == name, "there is a space at the beginning or at the end"),
 		// Somebody could believe that "*@example.com" works.
-		unless(!strings.Contains(name, "*"), `a '*' is only possible in "users" and "hosts", and only alone`),
+		unless(!strings.Contains(name, "*"), `a '*' is only possible in "users", "hosts" and "devices", and only alone`),
 	)
 }
 

@@ -1,0 +1,22 @@
+{
+  "usual": {
+    "user": "alice",
+    "groups": ["staff"],
+    "host": "wiki.example.com",
+    "method": "GET",
+    "path": "/",
+    "from": "192.0.2.7",
+    "at": "2027-01-04T10:00:00+05:00"
+  },
+  "tests": [
+    {"want": "allow", "device": "laptop-8"},
+    {"want": "deny"},
+    {"want": "allow", "path": "/help"},
+    {"want": "deny", "path": "/help", "method": "POST"},
+    {"want": "deny", "path": "/admin", "device": "laptop-7"},
+
+    {"want": "allow", "user": "root", "groups": ["admins"], "path": "/admin", "device": "laptop-7"},
+    {"want": "deny", "user": "root", "groups": ["admins"], "path": "/admin", "device": "laptop-8"},
+    {"want": "deny", "user": "root", "groups": ["admins"], "path": "/admin"}
+  ]
+}

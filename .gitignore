@@ -32,3 +32,6 @@ projects/08-peek/demo/
 projects/10-zerogate/zerogate
 projects/10-zerogate/echo
 projects/10-zerogate/fakeidp
+projects/10-zerogate/fakeca
+# private keys from cmd/fakeca
+projects/10-zerogate/demo-certs/

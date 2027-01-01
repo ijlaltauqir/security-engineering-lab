@@ -52,6 +52,17 @@ WRONG  the rule "docs" decides in no test
 	}
 }
 
+// Without a device in the test, the client has shown no certificate.
+func TestExamplesWithADevice(t *testing.T) {
+	laptop := `{"name": "laptop", "effect": "allow", "users": ["*"], "hosts": ["*"], "devices": ["laptop-7"]}`
+	var out strings.Builder
+	problems, err := parse(t, laptop).Test(hosts, strings.NewReader(`{`+visitor+`, "tests": [
+		{"want": "allow", "device": "laptop-7"}, {"want": "deny", "device": "laptop-8"}, {"want": "deny"}]}`), &out)
+	if problems != 0 || err != nil {
+		t.Errorf("%d problems, error %v\n%s", problems, err, &out)
+	}
+}
+
 // A rule behind another one that always wins is dead. The tests can only find this because each rule needs one.
 func TestADeadRuleIsFound(t *testing.T) {
 	never := `{"name": "never", "effect": "deny", "users": ["bob"], "hosts": ["*"]}`

@@ -3,6 +3,44 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-01: 10 zerogate, both sides show a certificate
+
+**Built:** zerogate speaks TLS now, so other computers can use it too. It can ask a client for a certificate, and a rule can say "only with `laptop-7`". It also shows its own certificate to the programs behind it, so they can refuse everybody
+else. This is *mTLS*. New certificates work without a restart. `cmd/fakeca` makes certificates to try it. There are 190 tests in Go, before there were 159.
+
+**Main idea:** in normal TLS, only the server shows who it is. With mTLS, the client does it too. This does not replace the login. The token says who the person is, and the certificate says which computer it is. A cookie can be copied, but the
+private key of a laptop never goes over the network.
+
+**How it works:** the same happens on both sides of the gate: we show a certificate, and we check the one of the other side. So `certs.go` reads the same three files for both. `watch.go` reads them again every 10 seconds. In `tls.go`, `clientTLS` is for the
+clients, `newTransport` for the upstreams, and `device` gives the name in the certificate to the rules.
+
+**Security point:** one line that is missing can open everything here. If a program in Go wants certificates from its clients, but nobody says from which CA, it takes all CAs of the computer. I tried this in a copy of my code. Then a certificate from a
+public CA was good as `laptop-7`. The other point is that there must be three CAs. If one CA signs for the laptops and also for the gate, a laptop can go directly to the upstream and write `X-Zerogate-User: admin`.
+
+**Mistakes and surprises, found by trying it:**
+
+- TLS checks a certificate only at the beginning of a connection. I kept one open, and took the CA of the laptop away. Without an extra check, the laptop could go on. So now each request is checked again. This needs less than 0.1 ms.
+- I wanted a rule like "forbid the stolen `laptop-7`". But nobody must show a certificate, so the thief simply does not show it, and the rule does not fit. Now this is an error at the start. Only `allow` can have `devices`.
+- Who writes `client_ca` into the settings probably believes that now only his laptops come in. But if no rule asks for them, everybody comes in as before. This is also an error now.
+- The function of Go that reads a file with CAs says nothing if one of them is damaged. I read them myself, and count them.
+- A new certificate is two files, and nobody can copy two files at the same moment. In between, they do not fit to each other. The gate keeps the old ones, writes one line into the log, and tries again.
+- I thought that a connection that goes on with an old one (*session resumption*) could be a way around a new CA. But Go 1.27 checks this again. I left it as it is, and there is a test for it.
+
+I also logged in with Chromium, with no certificate, with `laptop-8` and with `laptop-7`, and only the last one could open `/admin`. I broke the new code in 322 small ways, and the tests noticed 315. Five of the others were real gaps, for example a message
+at the start, and have tests now. The last two are errors that cannot happen, and a file that is not closed.
+
+**What does not work:** a stolen laptop is a good device until its certificate is over, because the gate reads no lists of bad certificates. The upstream does not learn which device it was. Who opens `http://` gets an error, and is not sent to `https://`.
+There is only HTTP/1.1. And one client can still take all of the gate for himself, because nobody counts.
+
+**Can you explain it?**
+1. Alice has a good token, and the thief has copied it. She uses `laptop-8`. Why can he read `/help`, but not `/`? What must he steal to get more, and why is this harder?
+2. Why does `"effect": "deny", "devices": ["laptop-7"]` not keep a thief out? What can you do instead, without a restart?
+3. Why are there three CAs in the example? What can `laptop-7` do if the upstream believes the same CA as the gate?
+
+**Try it yourself:** in `projects/10-zerogate`, call `go run ./cmd/fakeca`, and start the three programs from "Certificates on both sides" in the README. Make the functions `get`, `ask` and `laptop` from there. Now you are the admin, and somebody has stolen
+`laptop-7`. Make a new CA with `go run ./cmd/fakeca --folder demo-certs/new`, and copy only `demo-certs/new/device-ca.pem` to `demo-certs/`. What happens to `laptop-8`? First say it, and then ask. Which line in the log tells you that the gate has seen the new file? Then
+break it: write `hello` into `demo-certs/device-ca.pem`. Who can come in now, and is this the right decision? Look for "The old ones stay" in `watch.go`, and find a reason for it and a reason against it.
+
 ## 2027-01-01: 10 zerogate, what no rule allows is forbidden
 
 **Built:** zerogate now knows who may do what. The rules are a list in the settings. They can ask for the user, his groups, the service, the path, the method, the time and the network. There is also a command, `zerogate test-policy`, which asks the

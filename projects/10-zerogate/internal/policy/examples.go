@@ -24,6 +24,7 @@ type example struct {
 	Path   string     `json:"path"` // as the client sends it, so also with %2F
 	From   netip.Addr `json:"from"`
 	At     time.Time  `json:"at"`
+	Device string     `json:"device"` // without it, the client has shown no certificate
 }
 
 // Test asks the rules about all examples in a file, and writes one line for each of them. It also wants an
@@ -109,6 +110,6 @@ func (e example) request(hosts []string) (Request, error) {
 	}
 	return Request{
 		Person: Person{User: e.User, Groups: e.Groups, GroupsUnknown: e.Groups == nil},
-		Host:   e.Host, Method: e.Method, URL: address, From: e.From, At: e.At,
+		Host:   e.Host, Method: e.Method, URL: address, From: e.From, At: e.At, Device: e.Device,
 	}, nil
 }

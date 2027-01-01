@@ -15,10 +15,22 @@ import (
 // startWithLogin runs a gate that only lets in who has a token of the fake provider.
 func startWithLogin(t *testing.T, upstream http.Handler) (testGate, *fakeidp.Provider) {
 	t.Helper()
+	provider := fakeidpWithKeys(t)
+	return start(t, upstream, func(cfg *config.Config) { withTokens(cfg, provider.url) }), provider.Provider
+}
+
+// idpWithKeys is a fake provider and the address of its keys.
+type idpWithKeys struct {
+	*fakeidp.Provider
+	url string
+}
+
+func fakeidpWithKeys(t *testing.T) idpWithKeys {
+	t.Helper()
 	provider := fakeidp.New("https://login.example.com")
 	server := httptest.NewServer(provider)
 	t.Cleanup(server.Close)
-	return start(t, upstream, func(cfg *config.Config) { withTokens(cfg, server.URL+"/keys") }), provider
+	return idpWithKeys{provider, server.URL + "/keys"}
 }
 
 func withTokens(cfg *config.Config, keysURL string) {

@@ -159,9 +159,9 @@ func TestEveryMistakeIsAnError(t *testing.T) {
 		{strings.Repeat(" ", 1<<20) + `{}`, "larger than 1048576 bytes"},
 
 		// On the way from another computer, everybody could read the tokens.
-		{with(`"listen": "0.0.0.0:8600"`), "no TLS yet"},
-		{with(`"listen": "[::]:8600"`), "no TLS yet"},
-		{with(`"listen": "192.0.2.1:8600"`), "no TLS yet"},
+		{with(`"listen": "0.0.0.0:8600"`), "without tls, only 127.0.0.1"},
+		{with(`"listen": "[::]:8600"`), "without tls, only 127.0.0.1"},
+		{with(`"listen": "192.0.2.1:8600"`), "without tls, only 127.0.0.1"},
 		{with(`"listen": ":8600"`), "an address and a port"},
 		{with(`"listen": "localhost:8600"`), "an address and a port"},
 		{with(`"listen": "127.0.0.1"`), "an address and a port"},
@@ -256,6 +256,100 @@ func TestLoadSaysWhichFile(t *testing.T) {
 		_, err := Load(name)
 		if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestTLS(t *testing.T) {
+	const (
+		own    = `"tls": {"certificate": "a.pem", "key": "a.key"}`
+		ask    = `"tls": {"certificate": "a.pem", "key": "a.key", "client_ca": "ca.pem"}`
+		must   = `"tls": {"certificate": "a.pem", "key": "a.key", "client_ca": "ca.pem", "require_client_certificate": true}`
+		all    = `"listen": "0.0.0.0:443"`
+		device = `"policy": {"rules": [{"name": "a", "effect": "allow", "users": ["*"], "hosts": ["*"], "devices": ["*"]}]}`
+		secure = `"routes": [{"host": "wiki.example.com", "upstream": "https://wiki.internal.example"}]`
+		plain  = `"routes": [` + route + `]`
+		nobody = `"without_login": true`
+	)
+	read := func(parts ...string) error {
+		_, err := Parse(strings.NewReader(`{` + strings.Join(parts, ", ") + `}`))
+		return err
+	}
+	for _, good := range [][]string{
+		{plain, rules, goodTokens, own},
+		{plain, rules, goodTokens, own, all},
+		{plain, rules, goodTokens, must, all},
+		{plain, device, goodTokens, ask, all},
+		{plain, nobody, own},
+		{plain, nobody, must, all},
+		{plain, nobody, `"tls": null`, `"upstream_tls": null`},
+		{secure, nobody, `"upstream_tls": {"ca": "ca.pem"}`},
+		{secure, nobody, `"upstream_tls": {"certificate": "a.pem", "key": "a.key"}`},
+		{`"routes": [` + route + `, {"host": "a", "upstream": "https://a"}]`, nobody, `"upstream_tls": {"ca": "ca.pem"}`},
+	} {
+		if err := read(good...); err != nil {
+			t.Errorf("%s: %v", good, err)
+		}
+	}
+	for _, test := range []struct {
+		parts []string
+		want  string
+	}{
+		{[]string{plain, nobody, `"tls": {}`}, "tls: certificate, key: both must be there"},
+		{[]string{plain, nobody, `"tls": {"certificate": "a"}`}, "tls: certificate, key: both must be there"},
+		{[]string{plain, nobody, `"tls": {"key": "a"}`}, "tls: certificate, key: both must be there"},
+		{[]string{plain, nobody, `"tls": {"certificate": "a", "key": "a", "ca": "x"}`}, `unknown object member name "ca"`},
+		{[]string{plain, nobody, `"tls": {"certificate": "a", "key": "a", "require_client_certificate": true}`}, "tls: client_ca: it is missing"},
+
+		// TLS is not a login. Here, the whole network would come in.
+		{[]string{plain, nobody, own, all}, "everybody in the network could come in"},
+		{[]string{plain, nobody, ask, all}, "everybody in the network could come in"},
+		{[]string{plain, rules, goodTokens, all}, "without tls, only 127.0.0.1"},
+
+		// It looks as if only known devices can come in, but it is not so.
+		{[]string{plain, rules, goodTokens, ask}, "client_ca: this alone keeps nobody out"},
+		{[]string{plain, nobody, ask}, "client_ca: this alone keeps nobody out"},
+		{[]string{plain, device, goodTokens}, "policy: rules[0]: devices: without tls.client_ca"},
+		{[]string{plain, device, goodTokens, own}, "policy: rules[0]: devices: without tls.client_ca"},
+
+		{[]string{secure, nobody, `"upstream_tls": {}`}, "upstream_tls: certificate, ca: at least one"},
+		{[]string{secure, nobody, `"upstream_tls": {"certificate": "a", "ca": "a"}`}, "upstream_tls: certificate, key: there is only one"},
+		{[]string{secure, nobody, `"upstream_tls": {"key": "a", "ca": "a"}`}, "upstream_tls: certificate, key: there is only one"},
+		{[]string{plain, nobody, `"upstream_tls": {"ca": "a"}`}, "no upstream begins with https://"},
+	} {
+		if err := read(test.parts...); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s:\n got %v\nwant %s", test.parts, err, test.want)
+		}
+	}
+}
+
+func TestTheExampleWithTLS(t *testing.T) {
+	cfg, err := Load("../../examples/zerogate-tls.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLS.RequireClientCertificate || cfg.TLS.ClientCA == "" || cfg.UpstreamTLS.CA == "" {
+		t.Errorf("tls: %+v, upstream_tls: %+v", cfg.TLS, cfg.UpstreamTLS)
+	}
+	tests, err := os.Open("../../examples/policy-tests-tls.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tests.Close()
+	var out strings.Builder
+	if problems, err := cfg.Policy.Test(cfg.Hosts(), tests, &out); problems != 0 || err != nil {
+		t.Errorf("%d problems, error %v\n%s", problems, err, &out)
+	}
+}
+
+func TestIsSafe(t *testing.T) {
+	for address, want := range map[string]bool{
+		"https://192.0.2.1": true, "http://127.0.0.1:1": true, "http://[::1]": true, "http://127.9.9.9": true,
+		"http://192.0.2.1": false, "http://wiki": false, "http://localhost": false, "http://127.0.0.1.example.com": false,
+	} {
+		var u URL
+		if err := u.UnmarshalText([]byte(address)); err != nil || u.IsSafe() != want {
+			t.Errorf("%s: %v, error %v", address, !want, err)
 		}
 	}
 }

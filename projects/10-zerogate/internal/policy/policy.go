@@ -28,6 +28,7 @@ type Request struct {
 	Method string
 	URL    *url.URL
 	From   netip.Addr // who has made the connection, and not what a header says
+	Device string     // the name in the certificate of the client, or nothing if he has shown none
 	At     time.Time
 }
 
@@ -78,7 +79,8 @@ func (rule Rule) fits(r Request) bool {
 		(rule.Methods == nil || slices.Contains(rule.Methods, r.Method)) &&
 		(rule.Days == nil || slices.Contains(rule.Days, days[r.At.Weekday()])) &&
 		(rule.Hours.isMissing() || rule.Hours.has(r.At)) &&
-		(rule.Networks == nil || rule.fitsNetwork(r.From))
+		(rule.Networks == nil || rule.fitsNetwork(r.From)) &&
+		(rule.Devices == nil || rule.fitsDevice(r.Device))
 }
 
 func (rule Rule) fitsPerson(who Person) bool {
@@ -116,6 +118,10 @@ func (rule Rule) fitsNetwork(from netip.Addr) bool {
 	// network, and then a rule that forbids a network would not see them.
 	from = from.Unmap().WithZone("")
 	return slices.ContainsFunc(rule.Networks, func(network netip.Prefix) bool { return network.Contains(from) })
+}
+
+func (rule Rule) fitsDevice(device string) bool {
+	return device != "" && (isAll(rule.Devices) || slices.Contains(rule.Devices, device))
 }
 
 // checkRequest refuses what no rule can judge. The gate reads the request, and then the upstream reads it

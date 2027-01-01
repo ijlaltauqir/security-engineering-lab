@@ -238,7 +238,11 @@ func TestTheWayToTheUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := New(cfg, nil).transport.(*http.Transport)
+	gate, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := gate.transport.Load()
 	if transport.Proxy != nil {
 		t.Error("requests could go to the proxy that is in the variable HTTP_PROXY")
 	}

@@ -110,27 +110,50 @@ func runGate(ctx context.Context, path string, stdout io.Writer, say func(string
 		return exitUsage
 	}
 
+	// The log goes to stdout and the messages for people to stderr, so both can be used alone.
+	server, err := gate.NewServer(ctx, cfg, slog.New(slog.NewJSONHandler(stdout, nil)))
+	if err != nil {
+		say("%s: %v", path, err)
+		return exitUsage
+	}
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		say("%v", err)
 		return exitFailed
 	}
-	// The log goes to stdout and the messages for people to stderr, so both can be used alone.
-	server := gate.NewServer(ctx, cfg, slog.New(slog.NewJSONHandler(stdout, nil)))
-	say("listening on http://%s", listener.Addr())
+	describe(cfg, listener.Addr(), say)
+	return serve(ctx, server, listener, stopTime, say)
+}
+
+// describe says in some lines what the settings mean.
+func describe(cfg config.Config, address net.Addr, say func(string, ...any)) {
+	scheme := "http"
+	if cfg.TLS != nil {
+		scheme = "https"
+	}
+	say("listening on %s://%s", scheme, address)
 	for _, route := range cfg.Routes {
 		say("%s goes to %s", route.Host, route.Upstream)
+		if !route.Upstream.IsSafe() {
+			say("WARNING: this is not encrypted, so who is on the way can read and change everything")
+		}
+	}
+	if cfg.TLS != nil && cfg.TLS.ClientCA != "" {
+		if cfg.TLS.RequireClientCertificate {
+			say("only from devices with a certificate from %s", cfg.TLS.ClientCA)
+		} else {
+			say("a device can show a certificate from %s, and some rules want one", cfg.TLS.ClientCA)
+		}
 	}
 	if cfg.WithoutLogin {
-		say("there is no login: everybody on this computer can use these services")
-	} else {
-		say("only with a token from %s for %s", cfg.Tokens.Issuer, cfg.Tokens.Audience)
-		if cfg.Login != nil {
-			say("or with a browser and a login at %s, good for %s", cfg.Login.AuthorizeURL, cfg.Login.Session)
-		}
-		say("what none of the %d rules allows is forbidden", len(cfg.Policy.Rules))
+		say("there is no login: who can open a connection can use these services")
+		return
 	}
-	return serve(ctx, server, listener, stopTime, say)
+	say("only with a token from %s for %s", cfg.Tokens.Issuer, cfg.Tokens.Audience)
+	if cfg.Login != nil {
+		say("or with a browser and a login at %s, good for %s", cfg.Login.AuthorizeURL, cfg.Login.Session)
+	}
+	say("what none of the %d rules allows is forbidden", len(cfg.Policy.Rules))
 }
 
 // serve works until ctx is over. Then open requests have the time wait to finish.
@@ -139,7 +162,13 @@ func serve(
 	say func(string, ...any),
 ) int {
 	failed := make(chan error, 1)
-	go func() { failed <- server.Serve(listener) }()
+	go func() {
+		if server.TLSConfig != nil {
+			failed <- server.ServeTLS(listener, "", "") // the certificate comes from TLSConfig
+			return
+		}
+		failed <- server.Serve(listener)
+	}()
 
 	select {
 	case err := <-failed:

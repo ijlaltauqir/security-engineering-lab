@@ -114,7 +114,7 @@ Teaches: zero trust, token validation, policy engines, secure Go.
 - [x] JWT validation against JWKS: algorithm allowlist, issuer, audience, expiry, key rotation. Tests for `alg: none` and key confusion.
 - [x] OIDC login with PKCE, state and nonce, and encrypted session cookies. Tested against a local fake provider.
 - [x] Policy engine: default deny, rules on user, group, path, method, time and network. A `test-policy` command.
-- [ ] mTLS to upstreams and optional client certificates, with certificate reload.
+- [x] mTLS to upstreams and optional client certificates, with certificate reload.
 - [ ] Per-identity rate limiting and a circuit breaker.
 - [ ] Tamper-evident audit log (hash chain) with a verify command, plus metrics.
 - [ ] Fuzz tests, `govulncheck`, SBOM, distroless container, STRIDE threat model, README.

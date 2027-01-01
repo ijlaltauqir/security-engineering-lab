@@ -1,0 +1,63 @@
+{
+  "listen": "127.0.0.1:8443",
+  "tls": {
+    "certificate": "demo-certs/gate.pem",
+    "key": "demo-certs/gate.key",
+    "client_ca": "demo-certs/device-ca.pem",
+    "require_client_certificate": false
+  },
+  "upstream_tls": {
+    "certificate": "demo-certs/gate-to-upstream.pem",
+    "key": "demo-certs/gate-to-upstream.key",
+    "ca": "demo-certs/internal-ca.pem"
+  },
+  "tokens": {
+    "issuer": "http://127.0.0.1:9100",
+    "audience": "zerogate",
+    "keys_url": "http://127.0.0.1:9100/keys"
+  },
+  "login": {
+    "client_id": "zerogate-login",
+    "authorize_url": "http://127.0.0.1:9100/authorize",
+    "token_url": "http://127.0.0.1:9100/token",
+    "scopes": ["groups"],
+    "session": "1h"
+  },
+  "policy": {
+    "rules": [
+      {
+        "name": "admins with their laptop",
+        "effect": "allow",
+        "groups": ["admins"],
+        "hosts": ["*"],
+        "devices": ["laptop-7"]
+      },
+      {
+        "name": "nobody else sees admin pages",
+        "effect": "deny",
+        "users": ["*"],
+        "hosts": ["*"],
+        "paths": ["/admin"]
+      },
+      {
+        "name": "staff uses the wiki with a computer of the company",
+        "effect": "allow",
+        "groups": ["staff"],
+        "hosts": ["*"],
+        "devices": ["*"]
+      },
+      {
+        "name": "staff reads the help from everywhere",
+        "effect": "allow",
+        "groups": ["staff"],
+        "hosts": ["*"],
+        "paths": ["/help"],
+        "methods": ["GET", "HEAD"]
+      }
+    ]
+  },
+  "routes": [
+    {"host": "wiki.example.com", "upstream": "https://127.0.0.1:9443"},
+    {"host": "wiki.localhost", "upstream": "https://127.0.0.1:9443"}
+  ]
+}

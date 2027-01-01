@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"net"
@@ -14,11 +16,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/fakeca"
 )
 
 const (
 	example      = "../../examples/zerogate.json"
 	exampleTests = "../../examples/policy-tests.json"
+	exampleTLS   = "../../examples/zerogate-tls.json"
 )
 
 func settings(t *testing.T, listen, upstream string) string {
@@ -45,12 +51,14 @@ func TestWrongUse(t *testing.T) {
 		{[]string{"run", "--confg", bad}, "usage:"},
 		{[]string{"run", "--config", bad, "more"}, "usage:"},
 		{[]string{"run", "--config", bad + ".missing"}, "no such file"},
-		{[]string{"run", "--config", bad}, "no TLS yet"},
+		{[]string{"run", "--config", bad}, "without tls, only 127.0.0.1"},
 		{[]string{"run", "--config", bad, "--tests", bad}, "usage:"},
 		{[]string{"test-policy", "--config", example}, "usage:"},
 		{[]string{"test-policy", "--tests", exampleTests}, "usage:"},
 		{[]string{"test-policy", "--config", example, "--tests", exampleTests, "more"}, "usage:"},
-		{[]string{"test-policy", "--config", bad, "--tests", exampleTests}, "no TLS yet"},
+		{[]string{"test-policy", "--config", bad, "--tests", exampleTests}, "without tls, only 127.0.0.1"},
+		// There are no demo-certs in this folder.
+		{[]string{"run", "--config", exampleTLS}, "zerogate-tls.json: tls: open demo-certs/gate.pem: no such file"},
 		{[]string{"test-policy", "--config", example, "--tests", bad + ".missing"}, "no such file"},
 		{[]string{"test-policy", "--config", example, "--tests", example}, "zerogate.json: json: "},
 		{[]string{"test-policy", "--config", open, "--tests", exampleTests}, "there is no login, so there are no rules"},
@@ -180,7 +188,7 @@ func TestStopWaitsForOpenRequests(t *testing.T) {
 		t.Errorf("exit code %d", got)
 	}
 	if text := <-rest; !strings.Contains(text, "wiki.example.com goes to "+upstream.URL) ||
-		!strings.Contains(text, "there is no login") || !strings.HasSuffix(text, "zerogate: stopped\n") {
+		strings.Contains(text, "WARNING") || !strings.Contains(text, "there is no login") || !strings.HasSuffix(text, "zerogate: stopped\n") {
 		t.Errorf("the messages are %q", text)
 	}
 	if !strings.Contains(stdout.String(), `"status":200`) {
@@ -217,6 +225,121 @@ func TestItSaysWhoCanComeIn(t *testing.T) {
 	if code := run(ctx, []string{"run", "--config", path}, io.Discard, &stderr); code != 0 || !strings.Contains(
 		stderr.String(), "a browser and a login at https://login.example.com/authorize, good for 8h0m0s") {
 		t.Errorf("exit code %d, the messages are %q", code, &stderr)
+	}
+}
+
+// A gate that needs the certificate of a device must not say that it is only possible.
+func TestItSaysWhichDevicesCanComeIn(t *testing.T) {
+	for _, test := range []struct {
+		tls  *config.TLS
+		want string
+	}{
+		{nil, "listening on http://127.0.0.1:0\nthere is no login: who can open a connection can use these services\n"},
+		{&config.TLS{}, "listening on https://127.0.0.1:0\nthere is no login: who can open a connection can use these services\n"},
+		{&config.TLS{ClientCA: "ca.pem", RequireClientCertificate: true}, "listening on https://127.0.0.1:0\n" +
+			"only from devices with a certificate from ca.pem\nthere is no login: who can open a connection can use these services\n"},
+	} {
+		said := ""
+		describe(config.Config{TLS: test.tls, WithoutLogin: true}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)},
+			func(format string, values ...any) { said += fmt.Sprintf(format, values...) + "\n" })
+		if said != test.want {
+			t.Errorf("%+v: it says %q", test.tls, said)
+		}
+	}
+}
+
+// The example with TLS, and the certificates that cmd/fakeca makes. There is no provider, so nobody has a token.
+func TestTheExampleWithTLS(t *testing.T) {
+	data, err := os.ReadFile(exampleTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	if err := fakeca.WriteDemo("demo-certs"); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := strings.Cut(strings.Replace(string(data), "127.0.0.1:8443", "127.0.0.1:0", 1), `"routes"`)
+	writeWith := func(host string) {
+		text := before + `"routes": [{"host": "wiki.localhost", "upstream": "https://127.0.0.1:9443"},
+			{"host": "` + host + `", "upstream": "http://192.0.2.1"}]}`
+		if err := os.WriteFile("zerogate.json", []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The certificate is not for this name, so every browser would refuse it. Better say it now.
+	writeWith("other.example.com")
+	var stderr bytes.Buffer
+	if code := run(t.Context(), []string{"run", "--config", "zerogate.json"}, io.Discard, &stderr); code != 2 ||
+		!strings.Contains(stderr.String(), "not other.example.com") {
+		t.Errorf("exit code %d, stderr %q", code, &stderr)
+	}
+	writeWith("wiki.example.com")
+
+	messages, output := io.Pipe()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	code := make(chan int, 1)
+	go func() {
+		code <- run(ctx, []string{"run", "--config", "zerogate.json"}, io.Discard, output)
+		output.Close()
+	}()
+	said := bufio.NewScanner(messages)
+	said.Scan()
+	_, address, found := strings.Cut(said.Text(), "listening on https://")
+	if !found {
+		t.Fatalf("the first message is %q", said.Text())
+	}
+	rest := make(chan string, 1)
+	go func() {
+		text := ""
+		for said.Scan() {
+			text += said.Text() + "\n"
+		}
+		rest <- text
+	}()
+	public, err := os.ReadFile("demo-certs/public-ca.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(public)
+	for name, want := range map[string]int{"": 401, "laptop-7": 401, "false-laptop-7": 0} {
+		client := &tls.Config{RootCAs: roots, ServerName: "wiki.localhost"}
+		if name != "" {
+			own, err := tls.LoadX509KeyPair("demo-certs/"+name+".pem", "demo-certs/"+name+".key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Go leaves it at home if the gate does not know its CA. An attacker tries it.
+			client.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &own, nil }
+		}
+		request, _ := http.NewRequest("GET", "https://"+address, nil)
+		request.Host = "wiki.localhost"
+		got := 0
+		transport := &http.Transport{TLSClientConfig: client, DisableKeepAlives: true}
+		if answer, err := transport.RoundTrip(request); err == nil {
+			got = answer.StatusCode
+			answer.Body.Close()
+		}
+		if got != want {
+			t.Errorf("%q: status %d, and not %d", name, got, want)
+		}
+	}
+	stop()
+	if got := <-code; got != 0 {
+		t.Errorf("exit code %d", got)
+	}
+	text := <-rest
+	for _, want := range []string{
+		"wiki.example.com goes to http://192.0.2.1\nzerogate: WARNING: this is not encrypted",
+		"a device can show a certificate from demo-certs/device-ca.pem, and some rules want one",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("%q is not in %q", want, text)
+		}
+	}
+	if strings.Count(text, "WARNING") != 1 {
+		t.Errorf("there must be one warning: %q", text)
 	}
 }
 
