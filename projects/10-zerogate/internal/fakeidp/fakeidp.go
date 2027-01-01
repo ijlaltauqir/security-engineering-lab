@@ -25,9 +25,11 @@ import (
 type Provider struct {
 	issuer string
 
-	mu   sync.Mutex
-	made int
-	keys []namedKey // the newest one first
+	mu      sync.Mutex
+	made    int
+	keys    []namedKey // the newest one first
+	clients []Client
+	codes   map[string]grant
 }
 
 type namedKey struct {
@@ -37,7 +39,7 @@ type namedKey struct {
 
 // New makes a provider with one key. The issuer is the name that it writes into its tokens.
 func New(issuer string) *Provider {
-	p := &Provider{issuer: issuer}
+	p := &Provider{issuer: issuer, codes: map[string]grant{}}
 	p.Rotate()
 	return p
 }
@@ -81,7 +83,14 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write(must(json.Marshal(map[string]any{"keys": keys})))
 	case "POST /rotate":
 		fmt.Fprintln(w, "the new key is", p.Rotate())
+	case "GET /authorize", "POST /authorize":
+		p.authorize(w, r)
 	case "POST /token":
+		if r.PostFormValue("grant_type") == "authorization_code" {
+			p.redeem(w, r)
+			return
+		}
+		// No real provider has this. It is a short way to a token for tests with curl.
 		claims := map[string]any{}
 		if audience := r.PostFormValue("audience"); audience != "" {
 			claims["aud"] = audience

@@ -7,13 +7,13 @@ In many companies, who is inside of the network can open everything there. So on
 attacker. *Zero trust* means that the network is no proof of anything: each request must show who it is from, and somebody checks
 if he may do this. zerogate is this somebody, for programs that have no login of their own.
 
-**It is not finished.** Today, it is a proxy that is hard to trick, and it checks the token of each request. So it knows *who* somebody is. What is
-missing are a login in the browser, and rules about who may do what. These are the [next steps](../../ROADMAP.md).
+**It is not finished.** Today, it is a proxy that is hard to trick. A program must send a token with each request, and a person logs in with the browser. So the gate knows *who* somebody
+is. What is missing are rules about who may do what. These are the [next step](../../ROADMAP.md).
 
 ## Try it
 
 You need Go 1.27 or newer, and a few terminals. In the first one, start a small program that answers with the request that it got. In the
-second one, start a small *identity provider*. In a company, this is the place where people log in. This one is fake: it believes
+second one, start a small *identity provider*. In a company, this is the place where people log in. This one is fake: it has no passwords, and believes
 everybody. In the third one, start the gate:
 
 ```console
@@ -30,10 +30,16 @@ $ go run ./cmd/zerogate run --config examples/zerogate.json
 zerogate: listening on http://127.0.0.1:8600
 zerogate: wiki.example.com goes to http://127.0.0.1:9001
 zerogate: shop.example.com goes to http://127.0.0.1:9002
+zerogate: wiki.localhost goes to http://127.0.0.1:9001
+zerogate: shop.localhost goes to http://127.0.0.1:9002
 zerogate: only with a token from http://127.0.0.1:9100 for zerogate
+zerogate: or with a browser and a login at http://127.0.0.1:9100/authorize, good for 1h0m0s
 ```
 
-Without a token, nobody comes in. So we get one for Alice, and then she tries to be `admin`:
+Now open <http://wiki.localhost:8600/page> in a browser. You land at the provider. Say that you are `alice`, and you are back at the page that you wanted to see. The last line of it is `X-Zerogate-User: alice`.
+To log out, open <http://wiki.localhost:8600/.zerogate/logout>.
+
+A program has no browser, so it needs a token. Without one, it does not come in. So we get one for Alice, and then she tries to be `admin`:
 
 ```console
 $ curl -s http://127.0.0.1:8600/ -H 'Host: wiki.example.com'
@@ -53,6 +59,70 @@ X-Zerogate-User: alice
 ```
 
 The lies are gone. The last five lines are from the gate, and the program behind it can believe them. This program is called the *upstream*.
+
+## How a login in the browser works
+
+This is *OpenID Connect*. The gate never sees a password. It only asks the provider who it was:
+
+1. The browser wants to see a page, and has no session. The gate sends it to the provider, and gives it a cookie for the time of the login.
+2. The person logs in there. The provider sends the browser back to `/.zerogate/callback`, with a *code* in the address.
+3. The gate takes the code, and asks the provider directly: who is this? The answer is an *ID token*. This is checked as all tokens, see below.
+4. The browser gets another cookie, its session, and goes to the page from the beginning.
+
+The code and the way back go through the browser. There, an attacker can read or change many things. So there are three random numbers, and each one answers another question:
+
+| Name | The question | The attack without it |
+|---|---|---|
+| `state` | Does the **same browser** come back that we have sent? | *Login CSRF*: Mallory logs in with her name, and sends the last address to Alice. Now Alice is in the account of Mallory, and writes her secrets there |
+| PKCE | Has who brings the code also **begun this login**? | Mallory finds the code of Alice, in a log or in the history of the browser, and uses it with her own login |
+| `nonce` | Is this ID token the answer to **this login**? | A provider that ignores PKCE takes the stolen code, or somebody brings a token from another login |
+
+With PKCE, the address has only a hash in it. The number itself (`code_verifier`) goes directly from the gate to the provider, so who sees the address cannot calculate it. This is the first step:
+
+```console
+$ curl -s -D - -o /dev/null http://wiki.localhost:8600/page -H 'Accept: text/html' | cut -c1-110
+HTTP/1.1 302 Found
+Cache-Control: no-store
+Location: http://127.0.0.1:9100/authorize?client_id=zerogate-login&code_challenge=jQuiT700oV3g5aOCRpBTM2LkqHZW
+Set-Cookie: __Host-zerogate-login=221hX5uyynl1BRLR4yZoLFv2Ot13MdZjVCTZMI_3Fzncxfjqw1984D-DtjHsSB5U8qJwa9EzVT13
+X-Zerogate-Request-Id: YBCDYZDYDQSFLU6IVYLKPESX74
+Date: Fri, 01 Jan 2027 06:12:47 GMT
+Content-Length: 0
+```
+
+And this is somebody who brings an address from another browser:
+
+```console
+$ curl -s 'http://wiki.localhost:8600/.zerogate/callback?code=x&state=y'
+zerogate: the login did not work, so open the first page again (request MS67OINPDQYKDBHK7RDS2SDXDA)
+```
+
+### The cookies
+
+The gate remembers nothing about sessions. All of it is in the cookie, encrypted with AES-256-GCM. So a browser can keep it, but not read it or change it. The key is random, new at each start, and only in the memory.
+
+| Attack | What the gate does |
+|---|---|
+| **He changes a cookie**, or makes his own | GCM notices each changed bit |
+| **He uses a cookie for something else**: the session of the wiki in the shop, or a login that has just begun as a session | The name of the cookie and the name of the service are part of the encryption (*associated data*), so it does not open |
+| **He uses an old cookie.** Browsers delete them, but he has a copy | The end is inside of the cookie |
+| **The upstream is hacked**, and wants to be Alice | It never gets our cookies, and a script in a page cannot read them (`HttpOnly`) |
+| **A hacked `shop.example.com` gives Alice a cookie for the wiki**, with the session of the attacker | The browser does not allow this for a name with `__Host-` |
+| **His page sends a form to the wiki**, and the browser of Alice adds the cookie (*CSRF*) | `SameSite=Lax` stops this for other websites. But another port, or another host of the same domain, is the same "site". So the gate also asks the browser where a request is from (`Sec-Fetch-Site`, `Origin`) |
+| **He chooses where Alice lands after the login**, with a link to `//evil.example/` | The way back always begins with our own address |
+
+I tried the form in Chromium, from `http://wiki.localhost:9999`. This is another program, only with another port. Without the last check, the upstream got a `POST /transfer` from Alice. With it, these are some lines of the log:
+
+```console
+$ jq -c 'select(.msg == "request") | [.level, .status, .method, .path, .user, .problem]' gate.log
+["INFO",302,"GET","/page","",""]
+["INFO",302,"GET","/.zerogate/callback","alice",""]
+["INFO",200,"GET","/page","alice",""]
+["INFO",200,"POST","/save","alice",""]
+["WARN",403,"POST","/transfer","","another website has sent this request with the session of \"alice\""]
+```
+
+Only a browser that opens a page goes to the provider. A script, an image or a form without a session gets a 401, because it could do nothing with a page for the login.
 
 ## How a token is checked
 
@@ -114,7 +184,7 @@ user: alice
 
 ## Settings
 
-Everything has a default, but not `routes` and the first three of `tokens`. These are the values in [`examples/zerogate.json`](examples/zerogate.json):
+Everything has a default, but not `routes`, the first three of `tokens`, and what is in `login`. These are the values in [`examples/zerogate.json`](examples/zerogate.json):
 
 | Name | Default | Meaning |
 |---|---|---|
@@ -125,7 +195,13 @@ Everything has a default, but not `routes` and the first three of `tokens`. Thes
 | `tokens.algorithms` | `["RS256", "ES256", "EdDSA"]` | More are not possible, but you can take some away |
 | `tokens.refresh` | `5m` | So often, the gate looks if the keys have changed |
 | `tokens.stale_after` | `1h` | If the provider does not answer for so long, nobody comes in |
-| `without_login` | `false` | With `true`, and without `tokens`, everybody can come in |
+| `login` | | Without it, only programs with a token can come in |
+| `login.client_id` | | Our name at the provider for logins (`aud` of an ID token). Take another one than in `tokens.audience`, then nobody can use one kind of token as the other one |
+| `login.secret_file` | | A file with our password at the provider. Most providers want one |
+| `login.authorize_url` | | Here, people log in. The rule for `http://` is the same as for the keys |
+| `login.token_url` | | Here, the gate asks who it was |
+| `login.session` | | So long, a session is good, from `1m` to `24h`. Before the end, the gate does not notice that somebody has left the company |
+| `without_login` | `false` | With `true`, and without `tokens` and `login`, everybody can come in |
 | `routes` | | A list of a `host`, the public name, and its `upstream`, such as `http://127.0.0.1:9001` |
 | `remove_headers` | `[]` | More headers that a client must not send, in small letters. `x-company-` stands for all names that begin like this |
 | `limits.header_bytes` | `16384` | Size of all headers and the first line. `net/http` adds 4096 to this |
@@ -159,19 +235,31 @@ $ ./zerogate run --config forgotten.json
 zerogate: forgotten.json: tokens: issuer: it is missing. Without it, nobody can be checked
 ```
 
+The password for the provider is not in the settings, because these are often in Git. And the file must be only for you:
+
+```console
+$ ./zerogate run --config secret.json
+zerogate: secret.json: login: secret_file: client-secret: other users can read it (-rw-r--r--). Use chmod 600
+```
+
+The provider must know the address for the way back, for each service: `http://` + `host` + the port + `/.zerogate/callback`. It refuses all others, and this is important, because otherwise it would send the code to everybody.
+
 With Ctrl+C, the gate takes no new requests, and gives the open ones 8 seconds to finish. The exit code is 0, or 1 if some did not finish.
 
 ## Errors and the log
 
 | Status | Meaning |
 |---|---|
-| 400 | The request or its body is damaged |
-| 401 | There is no token, or it is not valid |
+| 302 | A browser without a session goes to the provider |
+| 400 | The request or its body is damaged, or a login did not work |
+| 401 | There is no token and no session, or the token is not valid |
+| 403 | Another website has sent this request with the session of somebody |
+| 404 | This path begins with `/.zerogate/`, but there is no such page. All others are from the upstream |
 | 408 | The body came too slowly |
 | 413, 431 | The body is too large, or the headers are |
 | 421 | There is no service with this name |
 | 501 | `CONNECT` and `TRACE` are not possible |
-| 502 | The upstream does not work |
+| 502 | The upstream does not work, or the provider gives no answer to a login |
 | 503 | The gate has no keys, so it can check nobody |
 | 504 | The upstream needs too long |
 
@@ -198,7 +286,8 @@ $ jq -c 'select(.msg == "request") | [.level, .status, .host, .user, .problem]' 
 ```
 
 `user` is only there if the token was good. The second line is a warning although it worked, because Alice has sent a header that a client must not send. The names of such headers are in
-`removed`. This is worth a look: a normal browser sends none of them. The values are not in the log, and also no tokens, no cookies, and not the part of the address after the `?`.
+`removed`. This is worth a look: a normal browser sends none of them. The values are not in the log, and also no tokens, no cookies, and not the part of the address after the `?`. For a login,
+there is the code in it.
 
 Each time that the gate gets the keys, there is also a line. Here, the provider has made a new key, and a token with it came before the 5 minutes were over:
 
@@ -215,9 +304,13 @@ $ jq -c 'select(.msg == "keys") | [.level, .known, .problem]' gate.log
 | [`cmd/zerogate/main.go`](cmd/zerogate/main.go) | Command, start and stop |
 | [`internal/config/config.go`](internal/config/config.go) | Reads and checks the settings |
 | [`internal/gate/gate.go`](internal/gate/gate.go) | The way of one request: check, clean, give on, write the log |
-| [`internal/gate/identity.go`](internal/gate/identity.go) | Takes the token from the request, and answers who has no good one |
+| [`internal/gate/identity.go`](internal/gate/identity.go) | Takes the token or the session from the request, and answers who has no good one |
+| [`internal/gate/pages.go`](internal/gate/pages.go) | The pages of the gate itself: the way back from the provider, and the logout |
 | [`internal/gate/headers.go`](internal/gate/headers.go) | The headers that a client must not send |
 | [`internal/gate/body.go`](internal/gate/body.go) | Remembers if a problem is the fault of the client or of the upstream |
+| [`internal/login/login.go`](internal/login/login.go) | The login: the beginning, the end, and who has a session |
+| [`internal/login/cookies.go`](internal/login/cookies.go) | Encrypts the cookies, and keeps them away from the upstream |
+| [`internal/login/provider.go`](internal/login/provider.go) | Gives the code to the provider, and gets the ID token |
 | [`internal/token/token.go`](internal/token/token.go) | Checks a token: header, signature, claims |
 | [`internal/token/keys.go`](internal/token/keys.go) | Reads the public keys, and checks a signature with one of them |
 | [`internal/token/source.go`](internal/token/source.go) | Gets the keys from the provider, and notices new and old ones |
@@ -228,21 +321,29 @@ I did not write the part that reads and writes HTTP. This is `net/http` and `htt
 open: most timeouts of `net/http` are off, and `ReverseProxy` gives on every `X-Remote-User` and every `Upgrade`.
 
 The same with the tokens: RSA, ECDSA and Ed25519 are from the library of Go. Around them, there are about 500 lines of my own, and no package for JWT. Most of the famous mistakes are not in the mathematics, but in the
-question who decides about algorithm and key. I wanted to have this in code that I can explain.
+question who decides about algorithm and key. I wanted to have this in code that I can explain. The login is the same: AES-GCM and the check for other websites (`CrossOriginProtection`) are from Go, and the three random numbers are mine.
 
 **An answer that breaks off must look broken.** The status `200` is already sent when the upstream crashes in the middle. So the gate closes the connection, and the client
 sees that something is missing. A short answer that looks complete is worse than an error.
 
 ## Limits
 
-- **There is no login in the browser yet.** Somebody else must get the token, and send it in each request. This works for programs, and not for people.
-- **There are no rules yet.** Each user with a good token can open every service, and one token is good for all of them.
-- **A stolen token works until it is over.** The gate cannot take it back, so the provider should make tokens for some minutes only.
+- **There are no rules yet.** Each user can open every service, and one token is good for all of them.
+- **A stolen token works until it is over, and a stolen session too.** The gate cannot take them back, because it remembers nothing. The logout only deletes the cookie in this browser. So tokens should be good for
+  some minutes only, and `session` should be short. To end all sessions at once, start the gate again.
+- **After a restart, everybody must log in again**, because there is a new key. For the same reason, two gates cannot share their sessions.
+- **The logout is only for one service.** You are still logged in at the provider. If it does not ask again, the next click brings you back in.
+- **In a browser, only names with `localhost` work today.** Browsers keep a `Secure` cookie only with https, or if the program is on the same computer. With `http://wiki.example.com:8600`, Chromium threw the cookie away. This ends with TLS.
+  I tried only Chromium, and Safari is stricter.
+- **Two logins in two tabs disturb each other.** The second one wins, and the first tab gets an error until you open the page again. With a cookie for each tab, a bad website could open so many of them that the headers become too large, and then
+  nobody in this browser comes in.
+- **A form is lost if the session ends before you send it.**
+- **The check for other websites is only for requests that change something.** If an upstream deletes things with a `GET`, a link is enough.
 - **A stolen key works for up to 5 minutes more** after the provider has deleted it, or for one hour if the gate cannot reach the provider.
 - **A new key can need 10 seconds**, if the gate has just asked. An attacker who invents names of keys can cause this all the time. Good providers show a new key some time before they use it.
 - **The upstream gets only `sub`.** At many providers this is a long number, and not a mail address. But it never changes, and a mail address can later belong to somebody else.
 - **Not every provider fits.** Each key needs a name (`kid`). `RS512`, `PS256`, `ES384` and the new name `Ed25519` for `EdDSA` do not work, and there can be only one provider.
-- **An upstream with its own login in `Authorization`** does not work together with tokens, because both need the same header.
+- **An upstream with its own login in `Authorization`** does not work behind the gate. Tokens need this header, and some programs believe a name in it without a password.
 - **There is no TLS between the client and the gate yet.** This comes with the certificates. To an upstream, `https://` works, and its certificate is checked. `http://` to another computer is
   not encrypted, and the gate gives no warning.
 - **Who reaches the upstream directly does not meet the gate.** The upstream should only listen on 127.0.0.1, or only take connections from the gate.
@@ -263,3 +364,6 @@ sees that something is missing. A short answer that looks complete is worse than
 The tests speak to a real gate on a port of this computer, with bytes and not with the HTTP client of Go, because this one refuses to send what an attacker sends. They need no internet.
 The tests for the tokens make false ones on purpose. They also check the examples in the standards (RFC 7515 and RFC 8037), because a test with only my own signatures would have my own misunderstandings. Some of them
 need one hour, but on a clock that jumps (`testing/synctest`).
+
+The tests for the login speak to the fake provider. This one is strict: it takes a code only once, and only with the right verifier, secret and address. Not in the tests, but tried by hand: a login in Chromium, also with
+[`oidc-provider`](https://github.com/panva/node-oidc-provider) 9.16.4, which other people have written, and with all three algorithms.

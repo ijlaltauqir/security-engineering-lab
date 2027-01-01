@@ -305,3 +305,44 @@ func TestTheClock(t *testing.T) {
 		refused(t, v, "over", token, "the token is over since 30 seconds")
 	})
 }
+
+// An ID token is the answer to one login of one client. Everything else in it is checked as in TestGoodTokens.
+func TestVerifyLogin(t *testing.T) {
+	v, _, _ := start()
+	sign := func(changes map[string]any) string {
+		all := with(alice(), map[string]any{"aud": "gate", "nonce": "n-1"})
+		return fakeidp.Sign(ecKey, head("ES256"), with(all, changes))
+	}
+	for name, changes := range map[string]map[string]any{"a text": nil, "a list": {"aud": []string{"gate"}}} {
+		if user, err := v.VerifyLogin(sign(changes), "gate", "n-1"); user != "alice" || err != nil {
+			t.Errorf("%s: %q, %v", name, user, err)
+		}
+	}
+	for name, test := range map[string]struct {
+		changes map[string]any
+		nonce   string
+		want    string
+	}{
+		"another nonce":    {nil, "n-2", "from another login"},
+		"another case":     {nil, "N-1", "from another login"},
+		"no nonce":         {map[string]any{"nonce": nil}, "n-1", "from another login"},
+		"no nonce at all":  {map[string]any{"nonce": nil}, "", "from another login"},
+		"for programs":     {map[string]any{"aud": "zerogate"}, "n-1", "is for"},
+		"also for others":  {map[string]any{"aud": []string{"gate", "shop"}}, "n-1", "also for others"},
+		"two times for us": {map[string]any{"aud": []string{"gate", "gate"}}, "n-1", "also for others"},
+		"over":             {map[string]any{"exp": 1}, "n-1", "is over"},
+		"another provider": {map[string]any{"iss": "https://evil.example"}, "n-1", "is from"},
+		"no user":          {map[string]any{"sub": nil}, "n-1", "does not say who"},
+	} {
+		user, err := v.VerifyLogin(sign(test.changes), "gate", test.nonce)
+		if user != "" || err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s: %q, %v", name, user, err)
+		}
+	}
+	// The other direction: an ID token is not for programs.
+	refused(t, v, "an ID token", sign(nil), `the token is for ["gate"]`)
+	parts := strings.Split(sign(nil), ".")
+	if user, err := v.VerifyLogin(parts[0]+"."+parts[1]+".", "gate", "n-1"); user != "" || err == nil {
+		t.Errorf("without a signature: %q, %v", user, err)
+	}
+}

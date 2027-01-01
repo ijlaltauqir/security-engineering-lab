@@ -62,6 +62,7 @@ type claims struct {
 	Issuer    string   `json:"iss"`
 	Audience  audience `json:"aud"`
 	Subject   string   `json:"sub"`
+	Nonce     string   `json:"nonce"`
 	Expires   float64  `json:"exp"`
 	NotBefore float64  `json:"nbf"`
 }
@@ -80,45 +81,68 @@ func (a *audience) UnmarshalJSON(data []byte) error {
 
 // Verify gives the user if everything is right. The errors are for the log, and not for the client.
 func (v *Verifier) Verify(text string) (user string, err error) {
+	said, err := v.read(text, v.audience)
+	return said.Subject, err
+}
+
+// VerifyLogin checks an ID token. This is the answer of the provider to one login that we have sent to
+// him with this nonce. So a token of another login is not good, also if everything else in it is right.
+func (v *Verifier) VerifyLogin(text, clientID, nonce string) (user string, err error) {
+	said, err := v.read(text, clientID)
+	if err != nil {
+		return "", err
+	}
+	// Who else is in the list could have got this token too, and we do not know him.
+	if len(said.Audience) != 1 {
+		return "", fmt.Errorf("the token is also for others: %.100q", said.Audience)
+	}
+	if nonce == "" || said.Nonce != nonce {
+		return "", errors.New("the token is from another login (nonce)")
+	}
+	return said.Subject, nil
+}
+
+// read gives what the provider says to this audience. With an error, it gives nothing.
+func (v *Verifier) read(text, audience string) (claims, error) {
 	if len(text) > maxTokenBytes {
-		return "", fmt.Errorf("the token is larger than %d bytes", maxTokenBytes)
+		return claims{}, fmt.Errorf("the token is larger than %d bytes", maxTokenBytes)
 	}
 	parts := strings.Split(text, ".")
 	if len(parts) != 3 {
-		return "", fmt.Errorf("a signed token has 3 parts, and this has %d", len(parts))
+		return claims{}, fmt.Errorf("a signed token has 3 parts, and this has %d", len(parts))
 	}
 	var head header
 	if err := decode(parts[0], &head); err != nil {
-		return "", fmt.Errorf("header: %w", err)
+		return claims{}, fmt.Errorf("header: %w", err)
 	}
 	if err := v.checkHeader(head); err != nil {
-		return "", err
+		return claims{}, err
 	}
 	signer, err := v.keys.find(head.KeyID)
 	if err != nil {
-		return "", fmt.Errorf("key %.60q: %w", head.KeyID, err)
+		return claims{}, fmt.Errorf("key %.60q: %w", head.KeyID, err)
 	}
 	if signer.algorithm != head.Algorithm {
-		return "", fmt.Errorf("key %.60q is for %s, and the token says %s",
+		return claims{}, fmt.Errorf("key %.60q is for %s, and the token says %s",
 			head.KeyID, signer.algorithm, head.Algorithm)
 	}
 	signature, err := decodeBytes(parts[2])
 	if err != nil {
-		return "", fmt.Errorf("signature: %w", err)
+		return claims{}, fmt.Errorf("signature: %w", err)
 	}
 	if !signer.hasSigned(parts[0]+"."+parts[1], signature) {
-		return "", errors.New("the signature is wrong")
+		return claims{}, errors.New("the signature is wrong")
 	}
 
 	// From here on, the provider has said it. But maybe not to us, or not today.
 	var said claims
 	if err := decode(parts[1], &said); err != nil {
-		return "", fmt.Errorf("claims: %w", err)
+		return claims{}, fmt.Errorf("claims: %w", err)
 	}
-	if err := v.checkClaims(said, time.Now()); err != nil {
-		return "", err
+	if err := v.checkClaims(said, audience, time.Now()); err != nil {
+		return claims{}, err
 	}
-	return said.Subject, nil
+	return said, nil
 }
 
 func (v *Verifier) checkHeader(head header) error {
@@ -143,13 +167,13 @@ func (v *Verifier) checkHeader(head header) error {
 	return fmt.Errorf("the type %.20q is not for a login", head.Type)
 }
 
-func (v *Verifier) checkClaims(said claims, now time.Time) error {
+func (v *Verifier) checkClaims(said claims, audience string, now time.Time) error {
 	if said.Issuer != v.issuer {
 		return fmt.Errorf("the token is from %.100q", said.Issuer)
 	}
 	// The same provider also makes tokens for other programs. Without this check, each of these
 	// programs could come to us with the tokens of its users.
-	if !slices.Contains(said.Audience, v.audience) {
+	if !slices.Contains(said.Audience, audience) {
 		return fmt.Errorf("the token is for %.100q", said.Audience)
 	}
 	// With float64, a very large number cannot become a negative one.

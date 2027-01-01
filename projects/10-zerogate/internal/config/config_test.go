@@ -21,7 +21,7 @@ func TestTheExampleWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Routes) != 2 || cfg.Routes[0].Upstream.Host != "127.0.0.1:9001" {
+	if len(cfg.Routes) != 4 || cfg.Routes[0].Upstream.Host != "127.0.0.1:9001" {
 		t.Errorf("routes: %v", cfg.Routes)
 	}
 	// The README says that these are the defaults.
@@ -32,6 +32,9 @@ func TestTheExampleWorks(t *testing.T) {
 	if !slices.Equal(cfg.Tokens.Algorithms, tokens.Algorithms) || cfg.Tokens.Refresh != tokens.Refresh ||
 		cfg.Tokens.StaleAfter != tokens.StaleAfter || cfg.WithoutLogin {
 		t.Errorf("not the defaults: %+v, %v", cfg.Tokens, cfg.WithoutLogin)
+	}
+	if cfg.Login == nil || cfg.Login.Session.Duration != time.Hour || cfg.Login.Secret != "" {
+		t.Errorf("login: %+v", cfg.Login)
 	}
 }
 
@@ -302,5 +305,119 @@ func TestNobodyForgetsTheLogin(t *testing.T) {
 		if err := parse(test.more); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%s:\n got %v\nwant %s", test.more, err, test.want)
 		}
+	}
+}
+
+const (
+	goodTokens = `"tokens": {"issuer": "https://login.example.com", "audience": "zerogate",
+		"keys_url": "https://login.example.com/keys"}`
+	client    = `"client_id": "gate"`
+	authorize = `"authorize_url": "https://login.example.com/authorize?tenant=7"`
+	tokenURL  = `"token_url": "http://127.0.0.1:9100/token"`
+	length    = `"session": "1h"`
+)
+
+func parseLogin(parts ...string) (Config, error) {
+	return Parse(strings.NewReader(`{"routes": [` + route + `], ` + goodTokens + `, "login": {` +
+		strings.Join(parts, ", ") + `}}`))
+}
+
+func TestLogin(t *testing.T) {
+	cfg, err := parseLogin(client, authorize, tokenURL, length)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Login; got.ClientID != "gate" || got.Session.Duration != time.Hour || got.Secret != "" ||
+		got.AuthorizeURL.String() != "https://login.example.com/authorize?tenant=7" ||
+		got.TokenURL.String() != "http://127.0.0.1:9100/token" {
+		t.Errorf("login: %+v", got)
+	}
+	for _, good := range []string{"1m", "24h"} {
+		if _, err := parseLogin(client, authorize, tokenURL, `"session": "`+good+`"`); err != nil {
+			t.Errorf("%s: %v", good, err)
+		}
+	}
+	// Without it, only programs with a token can come in.
+	cfg, err = Parse(strings.NewReader(`{"routes": [` + route + `], ` + goodTokens + `, "login": null}`))
+	if err != nil || cfg.Login != nil {
+		t.Errorf("login: %+v, error %v", cfg.Login, err)
+	}
+
+	for _, test := range []struct {
+		parts []string
+		want  string
+	}{
+		{nil, "login: client_id: it is missing"},
+		{[]string{authorize, tokenURL, length}, "login: client_id: it is missing"},
+		{[]string{client, tokenURL, length}, "login: authorize_url: it is missing"},
+		{[]string{client, authorize, length}, "login: token_url: it is missing"},
+		{[]string{client, authorize, tokenURL}, "login: session: 0s is not between 1m0s and 24h0m0s"},
+		{[]string{client, authorize, tokenURL, `"session": "59s"`}, "login: session: 59s"},
+		{[]string{client, authorize, tokenURL, `"session": "24h1s"`}, "login: session: 24h0m1s"},
+		{[]string{client, authorize, tokenURL, `"session": "-1h"`}, "login: session: -1h"},
+		// A password in the settings would sooner or later be in Git.
+		{[]string{client, authorize, tokenURL, length, `"secret": "x"`}, `unknown object member name "secret"`},
+		{[]string{client, authorize, tokenURL, length, `"Secret": "x"`}, `unknown object member name "Secret"`},
+		// Somebody on the way could read the password, or the code.
+		{[]string{client, `"authorize_url": "http://login.example.com/"`, tokenURL, length}, "authorize_url: \"http://login.example.com/\": http://"},
+		{[]string{client, authorize, `"token_url": "http://192.0.2.1/"`, length}, "token_url: \"http://192.0.2.1/\": http://"},
+		{[]string{client, `"authorize_url": "javascript:alert(1)"`, tokenURL, length}, "http:// or https://"},
+		{[]string{client, `"authorize_url": "https://a/#x"`, tokenURL, length}, "'#'"},
+	} {
+		if _, err := parseLogin(test.parts...); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s:\n got %v\nwant %s", test.parts, err, test.want)
+		}
+	}
+	_, err = Parse(strings.NewReader(`{` + open + `"routes": [` + route + `], "login": {` + client + `}}`))
+	if err == nil || !strings.Contains(err.Error(), "what is right?") {
+		t.Errorf("without_login and a login: %v", err)
+	}
+}
+
+func TestTheSecretFile(t *testing.T) {
+	dir := t.TempDir()
+	write := func(text string, mode os.FileMode) string {
+		path := filepath.Join(dir, "secret")
+		os.Remove(path)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil { // WriteFile obeys the umask, and this does not
+			t.Fatal(err)
+		}
+		return path
+	}
+	try := func(path string) (string, error) {
+		cfg, err := parseLogin(client, authorize, tokenURL, length, `"secret_file": "`+path+`"`)
+		if err != nil {
+			return "", err
+		}
+		return cfg.Login.Secret, nil
+	}
+	long := strings.Repeat("x", 4096)
+	for text, want := range map[string]string{
+		"a b:%2F~": "a b:%2F~", "abc\n": "abc", "abc\r\n": "abc", " abc ": " abc ", long: long,
+	} {
+		for _, mode := range []os.FileMode{0o600, 0o400} {
+			if got, err := try(write(text, mode)); got != want || err != nil {
+				t.Errorf("%.20q: %.20q, error %v", text, got, err)
+			}
+		}
+	}
+	for _, text := range []string{"", "\n", "hunter2\nhunter3", "hunter2\x00", "hunter2é", "\ufeffhunter2", long + "x"} {
+		got, err := try(write(text, 0o600))
+		if err == nil || !strings.Contains(err.Error(), "login: secret_file: ") || got != "" {
+			t.Errorf("%.20q: %.20q, error %v", text, got, err)
+		} else if strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("the secret is in the message: %v", err)
+		}
+	}
+	for _, mode := range []os.FileMode{0o640, 0o604, 0o620, 0o602, 0o601, 0o644, 0o666} {
+		if _, err := try(write("abc", mode)); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+			t.Errorf("%o: %v", mode, err)
+		}
+	}
+	if _, err := try(filepath.Join(dir, "missing")); err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Errorf("missing: %v", err)
 	}
 }

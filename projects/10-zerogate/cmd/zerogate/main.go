@@ -77,6 +77,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		say("there is no login: everybody on this computer can use these services")
 	} else {
 		say("only with a token from %s for %s", cfg.Tokens.Issuer, cfg.Tokens.Audience)
+		if cfg.Login != nil {
+			say("or with a browser and a login at %s, good for %s", cfg.Login.AuthorizeURL, cfg.Login.Session)
+		}
 	}
 	return serve(ctx, server, listener, stopTime, say)
 }

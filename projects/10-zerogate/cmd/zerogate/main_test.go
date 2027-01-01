@@ -153,8 +153,20 @@ func TestItSaysWhoCanComeIn(t *testing.T) {
 		t.Errorf("exit code %d", code)
 	}
 	if text := stderr.String(); strings.Contains(text, "there is no login") ||
-		!strings.Contains(text, "only with a token from https://login.example.com for us") {
+		!strings.Contains(text, "only with a token from https://login.example.com for us") ||
+		strings.Contains(text, "browser") {
 		t.Errorf("the messages are %q", text)
+	}
+
+	text = strings.TrimSuffix(text, "}") + `, "login": {"client_id": "gate", "session": "8h",
+		"authorize_url": "https://login.example.com/authorize", "token_url": "https://login.example.com/token"}}`
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if code := run(ctx, []string{"run", "--config", path}, io.Discard, &stderr); code != 0 || !strings.Contains(
+		stderr.String(), "a browser and a login at https://login.example.com/authorize, good for 8h0m0s") {
+		t.Errorf("exit code %d, the messages are %q", code, &stderr)
 	}
 }
 

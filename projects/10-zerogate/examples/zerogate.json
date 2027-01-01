@@ -8,9 +8,17 @@
     "refresh": "5m",
     "stale_after": "1h"
   },
+  "login": {
+    "client_id": "zerogate-login",
+    "authorize_url": "http://127.0.0.1:9100/authorize",
+    "token_url": "http://127.0.0.1:9100/token",
+    "session": "1h"
+  },
   "routes": [
     {"host": "wiki.example.com", "upstream": "http://127.0.0.1:9001"},
-    {"host": "shop.example.com", "upstream": "http://127.0.0.1:9002"}
+    {"host": "shop.example.com", "upstream": "http://127.0.0.1:9002"},
+    {"host": "wiki.localhost", "upstream": "http://127.0.0.1:9001"},
+    {"host": "shop.localhost", "upstream": "http://127.0.0.1:9002"}
   ],
   "limits": {
     "header_bytes": 16384,

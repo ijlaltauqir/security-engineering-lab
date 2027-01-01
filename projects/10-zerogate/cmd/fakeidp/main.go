@@ -6,6 +6,8 @@
 //	curl -s http://127.0.0.1:9100/token -d user=alice -d seconds=-60      a token that is over
 //	curl -s http://127.0.0.1:9100/rotate -X POST                          a new key
 //	curl -s http://127.0.0.1:9100/keys                                    the public keys
+//
+// It also has a page for the login in a browser. zerogate sends people there.
 package main
 
 import (
@@ -19,9 +21,15 @@ import (
 const listen = "127.0.0.1:9100"
 
 func main() {
+	provider := fakeidp.New("http://" + listen)
+	// The same names as in examples/zerogate.json.
+	provider.Register(fakeidp.Client{ID: "zerogate-login", Redirects: []string{
+		"http://wiki.localhost:8600/.zerogate/callback",
+		"http://shop.localhost:8600/.zerogate/callback",
+	}})
 	server := &http.Server{
 		Addr:              listen,
-		Handler:           fakeidp.New("http://" + listen),
+		Handler:           provider,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("fakeidp: listening on http://%s", listen)

@@ -21,6 +21,8 @@ const (
 	maxFileBytes = 1 << 20
 	maxTimeout   = time.Hour
 	maxStale     = 24 * time.Hour
+	maxSession   = 24 * time.Hour
+	maxSecret    = 4 << 10
 )
 
 // algorithms are the ones that zerogate can check. All of them have a private and a public key. There
@@ -32,6 +34,7 @@ type Config struct {
 	Listen        string   `json:"listen"`
 	WithoutLogin  bool     `json:"without_login"`
 	Tokens        Tokens   `json:"tokens"`
+	Login         *Login   `json:"login"` // nil if there is no login for browsers
 	Routes        []Route  `json:"routes"`
 	RemoveHeaders []string `json:"remove_headers"`
 	Limits        Limits   `json:"limits"`
@@ -53,6 +56,19 @@ type Tokens struct {
 	Refresh    Duration `json:"refresh"`    // so often, we look if the keys are still the same
 	// If we cannot reach the provider for so long, the keys that we have are not good any more.
 	StaleAfter Duration `json:"stale_after"`
+}
+
+// Login is for people with a browser. All of it must be in the file, but not SecretFile.
+type Login struct {
+	ClientID     string `json:"client_id"`     // our name at the provider, for logins
+	SecretFile   string `json:"secret_file"`   // our password at the provider, if it wants one
+	AuthorizeURL URL    `json:"authorize_url"` // here, people log in
+	TokenURL     URL    `json:"token_url"`     // here, the gate asks who it was
+	// After this time, the browser must go to the provider again. Until then, the gate does not notice
+	// that somebody may not come in any more. So there is no default: somebody must decide this.
+	Session Duration `json:"session"`
+
+	Secret string `json:"-"` // from SecretFile, and never from the settings
 }
 
 // Limits are about size.
@@ -185,14 +201,19 @@ func (c *Config) check() error {
 // checkLogin makes sure that a gate without a login is never an accident. Who forgets "tokens", or
 // deletes it by mistake, gets an error, and not an open door.
 func (c *Config) checkLogin() error {
-	if !c.WithoutLogin {
-		if err := c.Tokens.check(); err != nil {
-			return fmt.Errorf("tokens: %w", err)
+	if c.WithoutLogin {
+		if c.Tokens.Issuer != "" || c.Tokens.Audience != "" || c.Tokens.KeysURL.URL != nil || c.Login != nil {
+			return errors.New("without_login: there are also tokens or a login, so what is right?")
 		}
 		return nil
 	}
-	if c.Tokens.Issuer != "" || c.Tokens.Audience != "" || c.Tokens.KeysURL.URL != nil {
-		return errors.New("without_login: there are also tokens, so what is right?")
+	if err := c.Tokens.check(); err != nil {
+		return fmt.Errorf("tokens: %w", err)
+	}
+	if c.Login != nil {
+		if err := c.Login.check(); err != nil {
+			return fmt.Errorf("login: %w", err)
+		}
 	}
 	return nil
 }
@@ -237,13 +258,9 @@ func (t Tokens) check() error {
 	if t.Audience == "" {
 		return errors.New("audience: it is missing. Without it, tokens for other programs would work")
 	}
-	if err := t.KeysURL.check(); err != nil {
-		return fmt.Errorf("keys_url: %w", err)
-	}
 	// Who can change the keys on their way to us can be everybody.
-	if ip, err := netip.ParseAddr(t.KeysURL.Hostname()); t.KeysURL.Scheme != "https" &&
-		(err != nil || !ip.IsLoopback()) {
-		return fmt.Errorf("keys_url: %q: http:// is only possible for 127.0.0.1 or [::1]", t.KeysURL)
+	if err := t.KeysURL.checkSafe(); err != nil {
+		return fmt.Errorf("keys_url: %w", err)
 	}
 	if len(t.Algorithms) == 0 {
 		return errors.New("algorithms: there must be at least one")
@@ -259,6 +276,71 @@ func (t Tokens) check() error {
 	// If it was shorter, there would be a time without keys before each refresh.
 	if t.StaleAfter.Duration <= t.Refresh.Duration || t.StaleAfter.Duration > maxStale {
 		return fmt.Errorf("stale_after: %s is not between refresh and %s", t.StaleAfter, maxStale)
+	}
+	return nil
+}
+
+func (l *Login) check() (err error) {
+	if l.ClientID == "" {
+		return errors.New("client_id: it is missing")
+	}
+	// People write their password there.
+	if err := l.AuthorizeURL.checkSafe(); err != nil {
+		return fmt.Errorf("authorize_url: %w", err)
+	}
+	// Our secret goes there, and the name of the user comes back.
+	if err := l.TokenURL.checkSafe(); err != nil {
+		return fmt.Errorf("token_url: %w", err)
+	}
+	if l.Session.Duration < time.Minute || l.Session.Duration > maxSession {
+		return fmt.Errorf("session: %s is not between 1m0s and %s", l.Session, maxSession)
+	}
+	if l.SecretFile != "" {
+		if l.Secret, err = readSecret(l.SecretFile); err != nil {
+			return fmt.Errorf("secret_file: %w", err)
+		}
+	}
+	return nil
+}
+
+// readSecret reads a password from a file that is only for its owner. In the settings, it would
+// sooner or later be in a Git repository.
+func readSecret(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	// Ask the open file, and not the path. Behind the path, there could be another file now.
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("%s: other users can read it (%s). Use chmod 600", path, info.Mode())
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxSecret+1))
+	if err != nil {
+		return "", err
+	}
+	secret := strings.TrimRight(string(data), "\r\n") // most editors add a line break
+	// OAuth allows only these letters. So this also finds a second line, and the invisible bytes that
+	// some editors write at the beginning.
+	strange := strings.ContainsFunc(secret, func(char rune) bool { return char < ' ' || char > '~' })
+	if secret == "" || len(data) > maxSecret || strange {
+		return "", fmt.Errorf("%s: this must be one line of ASCII with up to %d bytes", path, maxSecret)
+	}
+	return secret, nil
+}
+
+// checkSafe is for the addresses of the provider. Nobody on the way may read or change what we say to
+// each other, so http:// is only good if it does not leave this computer.
+func (u URL) checkSafe() error {
+	if err := u.check(); err != nil {
+		return err
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); u.Scheme != "https" && (err != nil || !ip.IsLoopback()) {
+		return fmt.Errorf("%q: http:// is only possible for 127.0.0.1 or [::1]", u)
 	}
 	return nil
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/login"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/token"
 )
 
@@ -32,6 +33,8 @@ type Gate struct {
 	upstreams    map[string]*url.URL // by the public name
 	withoutLogin bool
 	tokens       *token.Verifier
+	login        *login.Login // nil if there is no login for browsers
+	crossOrigin  http.CrossOriginProtection
 	extra        []string // more headers to remove
 	bodyBytes    int64
 	total        time.Duration
@@ -67,6 +70,9 @@ func New(cfg config.Config, log *slog.Logger) *Gate {
 	if !cfg.WithoutLogin {
 		gate.tokens = token.New(cfg.Tokens, log)
 	}
+	if cfg.Login != nil {
+		gate.login = login.New(*cfg.Login, gate.tokens)
+	}
 	return gate
 }
 
@@ -98,11 +104,16 @@ type exchange struct {
 	id       string
 	started  time.Time
 	host     string
-	user     string // from a valid token, and never what somebody only says
+	user     string // from a valid token or session, and never what somebody only says
 	status   int
 	removed  []string // the headers that the client must not send
 	problem  string
 	finished bool
+}
+
+// done is for an answer of our own that is not an error.
+func (ex *exchange) done(status int) {
+	ex.status, ex.finished = status, true
 }
 
 func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -125,9 +136,23 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, ex, http.StatusNotImplemented, "this method is not possible")
 		return
 	}
+	// There is no TLS for clients yet, so the browser always comes with http.
+	site := login.Site{Host: name, Origin: "http://" + public}
+	if g.login != nil && strings.HasPrefix(r.URL.Path, ownPaths) {
+		g.ownPage(w, r, ex, site)
+		return
+	}
 	if !g.withoutLogin {
 		var err error
-		if ex.user, err = g.identify(r); err != nil {
+		ex.user, err = g.identify(r, name)
+		if errors.Is(err, login.ErrNobody) && login.IsPage(r) {
+			if err != login.ErrNobody {
+				ex.problem = err.Error() // he can log in again, but a false cookie is worth a warning
+			}
+			g.beginLogin(w, r, ex, site)
+			return
+		}
+		if err != nil {
 			refuseUser(w, ex, err)
 			return
 		}
@@ -160,8 +185,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !g.withoutLogin {
 				pr.Out.Header.Set(userHeader, ex.user)
 				// The token was for us. If the upstream got it, it could come to the gate with it, and
-				// be this user at all other services.
+				// be this user at all other services. Some programs also believe the name in "Basic"
+				// without a password, if there is a proxy in front of them.
 				pr.Out.Header.Del("Authorization")
+				login.RemoveCookies(pr.Out.Header)
 			}
 		},
 		ModifyResponse: func(answer *http.Response) error {

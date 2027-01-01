@@ -3,6 +3,48 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-01: 10 zerogate, a login in the browser
+
+**Built:** people can now log in to zerogate with a browser, and not only programs with a token. Who has no session goes to the identity provider, logs in there, and comes back to the page that he wanted to see. This is
+*OpenID Connect*. There is also a page to log out, and the fake provider has a login page now. There are 132 tests in Go, before there were 94.
+
+**Main idea:** the login goes through the browser, and the browser is not a safe way. Somebody can read the address, change it, or send it to another person. So nothing that comes back is believed because it came back. It must fit to
+something that only we know.
+
+**How it works:** `Begin` in `login.go` makes three random numbers, and sends the browser away. `Finish` is for the way back. It checks `state`, gives the code to the provider together with the PKCE verifier (`provider.go`), and checks the
+`nonce` in the answer. Then the browser gets its session. The gate remembers nothing: everything is in encrypted cookies (`cookies.go`), with a key that is new at each start. So I have no list of sessions, and no key on a disk. But I also cannot
+end one single session before its time.
+
+**Security point:** the three numbers look the same, but each one stops another attack. `state` stops Mallory from giving Alice *her* login, so that Alice writes her secrets into the account of Mallory. PKCE stops her from using a code that she
+found somewhere. `nonce` shows that the ID token is the answer to this login, also if a provider ignores PKCE. And a cookie has the name of its service in the encryption, as *associated data*. I switched this off in a copy, and
+then the session of the wiki was good in the shop, and the cookie of a login that had just begun was good as a session, for a user without a name.
+
+**Mistakes, found by trying it:**
+
+- A cookie is a new danger, because the browser adds it alone. In Chromium, I made a page on another port of the same host, with a form to the wiki. Without an extra check, the wiki got a `POST /transfer` from Alice. `SameSite=Lax` does not help
+  here, because for a browser this is the same site. In minisiem I had seen this already, so here I looked for it from the beginning.
+- I also tried `SameSite=Strict`. It sounds better, but then nobody can log in, because the way back from the provider counts as another website.
+- I tested with `oidc-provider`, a library of other people. It refused my secret, because there was an `é` in it. The standard allows only ASCII, and my check of the settings took everything. Now it is strict, and this also finds the
+  invisible bytes that some editors write. After this, the login worked with all three algorithms.
+- A browser throws away a cookie with more than 4096 bytes. An address with many `\` would have made it larger, because JSON writes each of them as two bytes. My first test was green, because I had allowed 6000 bytes in it.
+
+I broke the new code in 419 small ways, and the first tests missed seven real things, for example the limit of 10 minutes for a login. Now they notice 357. What is left are mostly texts of messages, and errors that cannot happen. I also sent
+60,000 damaged requests. No false user reached the upstream, and no answer sent the browser to a strange address.
+
+**What does not work:** there are no rules, so Alice can still open everything. In a browser, only names with `localhost` work, because the cookies need https for all others, and there is no TLS yet. Two logins in two tabs disturb each other. And
+the logout only deletes the cookie in this browser: who has a copy of it can use it until the hour is over.
+
+**Can you explain it?**
+1. Mallory has the code of Alice and begins her own login, so the `state` is right. What does the provider calculate, and why does it refuse her?
+2. The callback has a correct `state`, but it comes from another browser. Which line in `Finish` stops this, and why is the value in the address not enough?
+3. `SameSite=Lax` is on the cookie. Why does the gate also look at `Sec-Fetch-Site` and `Origin`? And why not for a request with a token?
+
+**Try it yourself:** in `projects/10-zerogate`, start `go run ./cmd/echo`, `go run ./cmd/fakeidp` and `go run ./cmd/zerogate run --config examples/zerogate.json` in three terminals, open <http://wiki.localhost:8600/>, and log in. Now be the
+thief: press F12, copy the value of the cookie `__Host-zerogate-session`, and call `curl http://wiki.localhost:8600/ -H "Cookie: __Host-zerogate-session=VALUE"`. Who are you? Try the same with `shop.localhost`. Then log out in the browser at
+`/.zerogate/logout`, and try the copy again. And after a restart of the gate? Now be Mallory, and begin a login, but do not open the last address:
+`address=$(curl -s -D - -o /dev/null http://wiki.localhost:8600/ -H 'Accept: text/html' | grep -i '^location' | cut -d' ' -f2 | tr -d '\r')`, and then
+`curl -s -o /dev/null -w '%{redirect_url}\n' "$address" -d user=mallory`. Open what it prints in your browser. What would happen if `Finish` did not check `state`, and which test says this?
+
 ## 2027-01-01: 10 zerogate, a text that everybody can write
 
 **Built:** zerogate now knows who somebody is. Each request needs a *token* (JWT), a text in which an identity provider says "this is Alice", with a signature. The gate checks it, and tells the upstream the name in
