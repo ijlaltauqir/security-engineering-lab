@@ -53,3 +53,10 @@ func (p *Places) Leave(client string) {
 		delete(p.open, client) // otherwise, the map would grow for ever
 	}
 }
+
+// Total says how many are open now.
+func (p *Places) Total() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.total
+}

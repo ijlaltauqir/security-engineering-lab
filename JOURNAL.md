@@ -3,6 +3,43 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-02: 10 zerogate, a log that nobody can change in secret
+
+**Built:** zerogate writes down who did what, and `zerogate verify-log` finds each change that somebody makes later. There is also `new-log`, which makes the key, and a page with numbers for Prometheus. There are 262 tests in Go, before there were 220.
+
+**Main idea:** the normal way is a *hash chain*: each line has the hash of the line before. But who can write into the file can also calculate all hashes again. With a secret key it is the same, because the gate needs the key, and who breaks in reads it. So each line has its
+own key. The gate makes the next key with a hash, and writes it over the old one. There is no way back. So an attacker finds only the key for the next line, and everything before is safe. This is called *forward security*.
+
+**How it works:** `key.go` has the keys: `next` makes the next one, and `sign` puts the MAC at the end of a line. `log.go` writes the line, and then the state, which is a file with only the next key. `verify.go` starts with the first key and goes through all lines. In the gate, `announce` in
+`audit.go` writes `allowed` before the upstream gets the request.
+
+**Security point:** the time of the line is as important as the MAC. Normally, a log gets its line when the request is over. So Mallory starts an export, kills the gate, and there is nothing. Now the line comes first. And if it cannot be written, because the disk is full, nobody comes in. The
+price is that a full disk closes everything. I think that this is right for a gate, but for a shop it could be wrong.
+
+**Mistakes and surprises, found by trying it:**
+
+- I killed the gate 40 times with `kill -9`, with as many requests as possible. Four times, the line was in the log, but the state did not know it yet. Without an extra step at the start, the next line would get the same number, and it would look like an attack. All 311,112 lines were good.
+- Who deletes a file that is open does not stop the program that writes into it. All new lines go into a file that nobody can find. So the gate looks every second if its log is still there. In my first version it began a new file, but told nobody. Now it is also a warning on the standard output.
+- If somebody cuts off the end of the log, all lines that are left are correct. Only the state shows it. Mallory can write another number into the state, but he does not have the key for this number.
+- An attacker can also attack the command that verifies. With the number 1000000000000000000 in a line, it would calculate keys for years. So there is a limit.
+- On a disk of 64 KB, 92 requests came through and then none. The beginning of the last line was already on the disk, and the gate has to take it away again. Otherwise, the log looks as if somebody had changed it.
+
+I broke the new code in 441 small ways, and the tests first noticed 404. One gap was important: nobody tested a line with more than 64 KB, and the reader of Go stops there if you do not tell it something else. Now there are tests for this, for a full disk at the start and for some more. The 21 that are left
+make no real difference, for example a file that is not closed before the program ends.
+
+I could not get `promtool`, the checker of Prometheus, because its server was not reachable from here. So I read the page with the parser from `prometheus_client`. I also wrote a second `verify-log` in 10 lines of Python, and both say the same.
+
+**What does not work:** who is root on the computer of the gate can write false lines from now on, and he can delete everything. The log only shows this, and it does not stop it. Who has an old backup of the state has an old key. If the computer loses its power, the lines of the last second can be lost, and it looks
+the same as an attack.
+
+**Can you explain it?**
+1. Mallory is root on the computer of the gate since line 5000. Which lines can you still believe, and why? What would be different with one HMAC key for all lines?
+2. He deletes the last 10 lines, and writes the right number into `audit.state`. Why does `verify-log` notice it? And why can it not notice it if he has a copy of the state from yesterday?
+3. Why are there two lines for a request that goes through, but only one for a request that is refused?
+
+**Try it yourself:** in `projects/10-zerogate`, follow "Who did what" in the README until `verify audit.log` says that everything is good. Stop the gate, and be Mallory: keep only the first two lines (`head -2 audit.log > x; cp x audit.log`), and write `3` into the state (`sed -i 's/^[0-9]* /3 /' audit.state`).
+First say what `verify-log` will answer. Then break it: in `key.go`, in `next`, write `next.secret = k.secret`, so that the key is always the same. Which two tests fail? Build it again, begin a new log with new files, and do the same attack. What does it say now?
+
 ## 2027-01-01: 10 zerogate, nobody can take everything
 
 **Built:** zerogate counts now. Each user can only send so many requests in a minute, and only have so many open at the same time. Strangers have their own limit for each address, and there is one for connections too. If a service does not answer, a

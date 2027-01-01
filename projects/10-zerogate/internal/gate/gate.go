@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/audit"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/certs"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/limit"
@@ -41,9 +42,10 @@ type Gate struct {
 	policy       policy.Policy
 	crossOrigin  http.CrossOriginProtection
 	extra        []string // more headers to remove
-	bodyBytes    int64
+	limits       config.Limits
 	timeouts     config.Timeouts
 	forClients   *certs.Watched                 // nil if the clients come with http://
+	onlyDevices  bool                           // nobody comes in without a certificate
 	forUpstreams *certs.Watched                 // nil if there is nothing special for the upstreams
 	transport    atomic.Pointer[http.Transport] // a new one comes with each new certificate for the upstreams
 	users        share
@@ -51,68 +53,82 @@ type Gate struct {
 	connections  *limit.Places
 	warnings     *limit.Rates
 	penalty      time.Duration
-	log          *slog.Logger
+	stats        *stats
+	log          *slog.Logger // if there is an audit log, each line also goes there
+	audit        *audit.Log   // nil if there is none
+	auditLines   slog.Handler // writes only into the audit log, and says if this works
 }
 
-// New makes a Gate from checked settings. It reads the files with the certificates.
+// New makes a Gate from checked settings. It reads the files with the certificates, and opens the audit log.
+// At the end, somebody must call Close.
 func New(cfg config.Config, log *slog.Logger) (*Gate, error) {
 	gate := &Gate{
 		upstreams:    newUpstreams(cfg),
 		withoutLogin: cfg.WithoutLogin,
 		policy:       cfg.Policy,
 		extra:        cfg.RemoveHeaders,
-		bodyBytes:    cfg.Limits.BodyBytes,
+		limits:       cfg.Limits,
 		timeouts:     cfg.Timeouts,
 		users:        newShare(cfg.RateLimits.User),
 		strangers:    newShare(cfg.RateLimits.Stranger),
 		connections:  limit.NewPlaces(cfg.Limits.ConnectionsPerAddress, cfg.Limits.Connections),
 		warnings:     limit.NewRates(warningsPerMinute, 1),
 		penalty:      penalty,
+		stats:        newStats(),
 		log:          log,
 	}
-	if err := gate.openCertificates(cfg, log); err != nil {
+	if cfg.Audit != nil {
+		if err := gate.openAudit(*cfg.Audit); err != nil {
+			return nil, err
+		}
+	}
+	if err := gate.openCertificates(cfg, gate.log); err != nil {
+		gate.closeAudit()
 		return nil, err
 	}
 	gate.transport.Store(gate.newTransport())
 	if !cfg.WithoutLogin {
-		gate.tokens = token.New(cfg.Tokens, log)
+		gate.tokens = token.New(cfg.Tokens, gate.log)
 	}
 	if cfg.Login != nil {
 		gate.login = login.New(*cfg.Login, gate.tokens, cfg.Policy.Groups())
+	}
+	if err := writeLine(gate.log.Handler(), "start", "settings", cfg.Digest); err != nil {
+		gate.closeAudit()
+		return nil, fmt.Errorf("the log: %w", err)
 	}
 	return gate, nil
 }
 
 // NewServer puts the Gate into a server with limits. In net/http, most of them are off. Until ctx is
-// over, the keys for the tokens and the certificates stay fresh.
-func NewServer(ctx context.Context, cfg config.Config, log *slog.Logger) (*http.Server, error) {
-	gate, err := New(cfg, log)
-	if err != nil {
-		return nil, err
+// over, the gate takes care of the keys for the tokens, the certificates and the audit log.
+func (g *Gate) NewServer(ctx context.Context) *http.Server {
+	if g.tokens != nil {
+		go g.tokens.Run(ctx)
 	}
-	if !cfg.WithoutLogin {
-		go gate.tokens.Run(ctx)
+	if g.audit != nil {
+		go g.careForAudit(ctx)
 	}
-	go gate.watch(ctx)
-	header, total := cfg.Timeouts.Header.Duration, cfg.Timeouts.Total.Duration
+	go g.watch(ctx)
+	header, total := g.timeouts.Header.Duration, g.timeouts.Total.Duration
 	server := &http.Server{
-		Handler:             gate,
+		Handler:             g,
 		ReadHeaderTimeout:   header,
-		MaxHeaderBytes:      cfg.Limits.HeaderBytes,
-		MaxHeaderValueCount: cfg.Limits.HeaderCount,
-		IdleTimeout:         cfg.Timeouts.Idle.Duration,
-		ConnState:           gate.countConnection,
+		MaxHeaderBytes:      g.limits.HeaderBytes,
+		MaxHeaderValueCount: g.limits.HeaderCount,
+		IdleTimeout:         g.timeouts.Idle.Duration,
+		ConnState:           g.countConnection,
 		// The context in ServeHTTP is the clock for a request, because only this one can also stop an
 		// upstream. But it cannot stop a read or a write that waits for the client. These two can.
 		// Reading ends at the same time. Writing has a moment more, to say "this needs too long".
 		ReadTimeout:  total,
 		WriteTimeout: total + grace,
-		ErrorLog:     slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		ErrorLog:     slog.NewLogLogger(g.log.Handler(), slog.LevelWarn),
 	}
-	if cfg.TLS != nil {
-		server.TLSConfig = gate.clientTLS(cfg.TLS.RequireClientCertificate)
+	if g.forClients != nil {
+		server.TLSConfig = g.clientTLS()
 	}
-	return server, nil
+	return server
 }
 
 // exchange is one request and its answer. At the end, it becomes one line in the log.
@@ -127,8 +143,16 @@ type exchange struct {
 	status   int
 	removed  []string // the headers that the client must not send
 	problem  string
+	asked    bool // the upstream got the request
 	finished bool
 	quiet    bool // then there is no line, because there is one about the same a moment ago
+}
+
+// fields are for the log: who wants to do what. There is no query and no value of a header, because there
+// are often tokens in them.
+func (ex *exchange) fields(r *http.Request) []any {
+	return []any{"id", ex.id, "client", r.RemoteAddr, "method", r.Method, "host", ex.host, "path", r.URL.Path,
+		"user", ex.user, "device", ex.device, "rule", ex.rule}
 }
 
 // done is for an answer of our own that is not an error.
@@ -204,8 +228,13 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.ContentLength > g.bodyBytes {
+	if r.ContentLength > g.limits.BodyBytes {
 		refuse(w, ex, http.StatusRequestEntityTooLarge, "the body is too large")
+		return
+	}
+	// From here on, something can happen. So first, it must be written down.
+	if err := g.announce(r, ex); err != nil {
+		refuseUnwritten(w, ex, err)
 		return
 	}
 	// Only here, after the rules. Who may not use a service does not learn if it works.
@@ -217,7 +246,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), g.timeouts.Total.Duration)
 	defer cancel()
 	r = r.Clone(ctx)
-	body := &clientBody{ReadCloser: http.MaxBytesReader(w, r.Body, g.bodyBytes)}
+	body := &clientBody{ReadCloser: http.MaxBytesReader(w, r.Body, g.limits.BodyBytes)}
 	r.Body = body
 	// ReverseProxy would allow a change to another protocol, such as WebSocket or h2c. After it, the
 	// connection is a tunnel, and nobody checks what goes through. Without this header, it is a
@@ -259,6 +288,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 	}
+	ex.asked = true
 	proxy.ServeHTTP(w, r)
 	ex.finished = true
 }
@@ -315,9 +345,9 @@ func refuse(w http.ResponseWriter, ex *exchange, status int, text string) {
 	http.Error(w, fmt.Sprintf("zerogate: %s (request %s)", text, ex.id), status)
 }
 
-// write makes the line for the log. It has no query and no values of headers, because there are
-// often tokens in them.
+// write makes the line for the log.
 func (g *Gate) write(r *http.Request, ex *exchange) {
+	g.count(ex)
 	if ex.quiet {
 		return
 	}
@@ -328,10 +358,9 @@ func (g *Gate) write(r *http.Request, ex *exchange) {
 	if ex.problem != "" || len(ex.removed) > 0 {
 		level = slog.LevelWarn
 	}
-	g.log.Log(context.Background(), level, "request",
-		"id", ex.id, "client", r.RemoteAddr, "method", r.Method, "host", ex.host, "path", r.URL.Path,
-		"user", ex.user, "device", ex.device, "rule", ex.rule, "status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
-		"removed", ex.removed, "problem", ex.problem)
+	g.log.Log(context.Background(), level, "request", append(ex.fields(r),
+		"status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
+		"removed", ex.removed, "problem", ex.problem)...)
 }
 
 // splitHost takes apart the Host header. It gives the name, to find the route, and the header as the

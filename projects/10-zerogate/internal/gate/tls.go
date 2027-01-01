@@ -21,6 +21,7 @@ const lookEvery = 10 * time.Second
 // openCertificates reads the files with the certificates for both sides of the gate.
 func (g *Gate) openCertificates(cfg config.Config, log *slog.Logger) (err error) {
 	if t := cfg.TLS; t != nil {
+		g.onlyDevices = t.RequireClientCertificate
 		files := certs.Files{Certificate: t.Certificate, Key: t.Key, CA: t.ClientCA}
 		if g.forClients, err = certs.Open(files, cfg.Hosts(), log); err != nil {
 			return fmt.Errorf("tls: %w", err)
@@ -59,7 +60,7 @@ func (g *Gate) refresh() {
 
 // clientTLS is for the connections of the clients. Go asks for it at the beginning of each of them, so a
 // new certificate needs no restart.
-func (g *Gate) clientTLS(require bool) *tls.Config {
+func (g *Gate) clientTLS() *tls.Config {
 	return &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 		content := g.forClients.Content()
 		answer := &tls.Config{
@@ -73,7 +74,7 @@ func (g *Gate) clientTLS(require bool) *tls.Config {
 		if content.CA != nil {
 			answer.ClientCAs = content.CA
 			answer.ClientAuth = tls.VerifyClientCertIfGiven
-			if require {
+			if g.onlyDevices {
 				answer.ClientAuth = tls.RequireAndVerifyClientCert
 			}
 		}

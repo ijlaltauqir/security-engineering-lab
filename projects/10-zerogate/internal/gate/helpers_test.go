@@ -85,11 +85,12 @@ func startAt(t *testing.T, upstream string, change func(*config.Config)) testGat
 		t.Fatal(err)
 	}
 	log := &safeBuffer{}
-	server, err := NewServer(t.Context(), cfg, slog.New(slog.NewJSONHandler(log, nil)))
+	gate, err := New(cfg, slog.New(slog.NewJSONHandler(log, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate := server.Handler.(*Gate)
+	t.Cleanup(func() { gate.Close() })
+	server := gate.NewServer(t.Context())
 	gate.penalty = 0 // otherwise, the tests with many requests would need minutes
 	if server.TLSConfig != nil {
 		go server.ServeTLS(listener, "", "")

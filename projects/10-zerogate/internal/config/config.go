@@ -3,6 +3,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -48,6 +50,23 @@ type Config struct {
 	RateLimits    RateLimits    `json:"rate_limits"`
 	Breaker       Breaker       `json:"breaker"`
 	Timeouts      Timeouts      `json:"timeouts"`
+	Audit         *Audit        `json:"audit"`   // nil if the log is only on the standard output
+	Metrics       *Metrics      `json:"metrics"` // nil if nobody wants them
+
+	// Digest is the SHA-256 of the file, and it goes into the log. So who changes the rules for five minutes, and
+	// then changes them back, leaves a trace.
+	Digest string `json:"-"`
+}
+
+// Audit says where the log is that nobody can change without being noticed. Both are names of files.
+type Audit struct {
+	Log   string `json:"log"`
+	State string `json:"state"` // the key for the next line, from "zerogate new-log"
+}
+
+// Metrics are numbers for a program that watches the gate, such as Prometheus.
+type Metrics struct {
+	Listen string `json:"listen"`
 }
 
 // TLS is for the connections of the clients. All names here are names of files.
@@ -235,6 +254,8 @@ func Parse(r io.Reader) (Config, error) {
 	if err := cfg.check(); err != nil {
 		return Config{}, err
 	}
+	digest := sha256.Sum256(data)
+	cfg.Digest = hex.EncodeToString(digest[:])
 	return cfg, nil
 }
 
@@ -296,6 +317,14 @@ func (c *Config) check() error {
 	if err := c.Timeouts.check(); err != nil {
 		return fmt.Errorf("timeouts: %w", err)
 	}
+	if c.Audit != nil && (c.Audit.Log == "" || c.Audit.State == "" || c.Audit.Log == c.Audit.State) {
+		return errors.New("audit: log, state: there must be two files")
+	}
+	if c.Metrics != nil {
+		if err := c.Metrics.check(); err != nil {
+			return fmt.Errorf("metrics: listen: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -331,12 +360,9 @@ func (c *Config) checkLogin() error {
 
 // checkListen makes sure that other computers only reach a gate that is safe to use from there.
 func (c *Config) checkListen() error {
-	addr, err := netip.ParseAddrPort(c.Listen)
-	if err != nil {
-		return fmt.Errorf("%q: this must be an address and a port, like 127.0.0.1:8600", c.Listen)
-	}
-	if addr.Addr().IsLoopback() {
-		return nil
+	loopback, err := isLoopback(c.Listen)
+	if err != nil || loopback {
+		return err
 	}
 	// On the way from another computer, everybody could read the tokens and use them.
 	if c.TLS == nil {
@@ -347,6 +373,24 @@ func (c *Config) checkListen() error {
 			"This is only possible with require_client_certificate", c.Listen)
 	}
 	return nil
+}
+
+// isLoopback says if only programs on this computer can reach an address.
+func isLoopback(listen string) (bool, error) {
+	addr, err := netip.ParseAddrPort(listen)
+	if err != nil {
+		return false, fmt.Errorf("%q: this must be an address and a port, like 127.0.0.1:8600", listen)
+	}
+	return addr.Addr().IsLoopback(), nil
+}
+
+// The metrics have no login, and they say which services we have and how much somebody uses them.
+func (m *Metrics) check() error {
+	loopback, err := isLoopback(m.Listen)
+	if err == nil && !loopback {
+		err = fmt.Errorf("%q: only 127.0.0.1 or [::1] is possible", m.Listen)
+	}
+	return err
 }
 
 func (t *TLS) check() error {

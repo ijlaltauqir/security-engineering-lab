@@ -33,5 +33,8 @@ projects/10-zerogate/zerogate
 projects/10-zerogate/echo
 projects/10-zerogate/fakeidp
 projects/10-zerogate/fakeca
+# the audit log of zerogate has names of people in it, and the state is a key
+projects/10-zerogate/audit.*
+projects/10-zerogate/gate.log
 # private keys from cmd/fakeca
 projects/10-zerogate/demo-certs/

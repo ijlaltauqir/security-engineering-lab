@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -622,5 +624,46 @@ func TestTheSecretFile(t *testing.T) {
 	}
 	if _, err := try(filepath.Join(dir, "missing")); err == nil || !strings.Contains(err.Error(), "no such file") {
 		t.Errorf("missing: %v", err)
+	}
+}
+
+func TestAuditAndMetrics(t *testing.T) {
+	parse := func(more string) (Config, error) {
+		return Parse(strings.NewReader(`{` + open + `"routes": [` + route + `]` + more + `}`))
+	}
+	cfg, err := parse("")
+	if err != nil || cfg.Audit != nil || cfg.Metrics != nil {
+		t.Errorf("error %v, audit %v, metrics %v", err, cfg.Audit, cfg.Metrics)
+	}
+	cfg, err = parse(`, "audit": {"log": "a.log", "state": "a.state"}, "metrics": {"listen": "[::1]:8601"}`)
+	if err != nil || *cfg.Audit != (Audit{"a.log", "a.state"}) || cfg.Metrics.Listen != "[::1]:8601" {
+		t.Errorf("error %v, audit %v, metrics %v", err, cfg.Audit, cfg.Metrics)
+	}
+	for _, test := range []struct{ more, want string }{
+		{`, "audit": {}`, "audit: log, state: there must be two files"},
+		{`, "audit": {"log": "a.log"}`, "audit: log, state: there must be two files"},
+		{`, "audit": {"state": "a.state"}`, "audit: log, state: there must be two files"},
+		{`, "audit": {"log": "a", "state": "a"}`, "audit: log, state: there must be two files"},
+		{`, "audit": {"log": "a", "state": "b", "key": "c"}`, `unknown object member name "key"`},
+		{`, "metrics": {}`, `metrics: listen: "": this must be an address and a port`},
+		{`, "metrics": {"listen": "localhost:8601"}`, "metrics: listen: \"localhost:8601\": this must be an address"},
+		{`, "metrics": {"listen": "0.0.0.0:8601"}`, "metrics: listen: \"0.0.0.0:8601\": only 127.0.0.1 or [::1] is possible"},
+		{`, "metrics": {"listen": "192.0.2.1:8601"}`, "only 127.0.0.1 or [::1] is possible"},
+	} {
+		if _, err := parse(test.more); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s:\n got %v\nwant %s", test.more, err, test.want)
+		}
+	}
+}
+
+// Who wants to know which settings a line in the log is about calls sha256sum.
+func TestDigest(t *testing.T) {
+	text := `{` + open + `"routes": [` + route + `]}`
+	cfg, err := Parse(strings.NewReader(text))
+	if err != nil || cfg.Digest != fmt.Sprintf("%x", sha256.Sum256([]byte(text))) {
+		t.Errorf("error %v, digest %q", err, cfg.Digest)
+	}
+	if other, err := Parse(strings.NewReader(text + " ")); err != nil || other.Digest == cfg.Digest {
+		t.Errorf("error %v, digest %q", err, other.Digest)
 	}
 }

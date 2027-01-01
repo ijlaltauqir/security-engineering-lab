@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -62,6 +63,14 @@ func TestWrongUse(t *testing.T) {
 		{[]string{"test-policy", "--config", example, "--tests", bad + ".missing"}, "no such file"},
 		{[]string{"test-policy", "--config", example, "--tests", example}, "zerogate.json: json: "},
 		{[]string{"test-policy", "--config", open, "--tests", exampleTests}, "there is no login, so there are no rules"},
+		{[]string{"new-log"}, "usage:"},
+		{[]string{"new-log", "--key", bad}, "usage:"},
+		{[]string{"new-log", "--key", bad, "--state", ""}, "usage:"},
+		{[]string{"new-log", "--key", bad + ".key", "--state", bad + ".state", "more"}, "usage:"},
+		{[]string{"new-log", "--key", bad, "--state", bad + ".state"}, "file exists"},
+		{[]string{"verify-log", "--key", bad, "--state", bad}, "usage:"},
+		{[]string{"verify-log", "--key", bad, "--state", bad, "--config", bad, bad}, "usage:"},
+		{[]string{"verify-log", "--key", bad, "--state", bad, bad}, "this is not a file from new-log"},
 	} {
 		var stdout, stderr bytes.Buffer
 		if code := run(t.Context(), test.args, &stdout, &stderr); code != 2 {
@@ -107,6 +116,138 @@ func TestPolicyCommand(t *testing.T) {
 		!strings.Contains(stderr.String(), "login: secret_file: open /not/here") {
 		t.Errorf("exit code %d, stderr %q", code, &stderr)
 	}
+}
+
+// From the new log until somebody finds the change in it.
+func TestTheAuditLog(t *testing.T) {
+	t.Chdir(t.TempDir())
+	text := `{"listen": "127.0.0.1:0", "without_login": true, "routes": [{"host": "a", "upstream": "http://127.0.0.1:1"}],
+		"audit": {"log": "audit.log", "state": "audit.state"}, "metrics": {"listen": "127.0.0.1:0"}}`
+	if err := os.WriteFile("zerogate.json", []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := func(want int, args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := run(t.Context(), args, &stdout, &stderr); code != want {
+			t.Errorf("%q: exit code %d, and not %d", args, code, want)
+		}
+		return stdout.String() + stderr.String()
+	}
+	verify := []string{"verify-log", "--key", "audit.key", "--state", "audit.state", "audit.log"}
+	if said := command(2, "run", "--config", "zerogate.json"); !strings.Contains(said, "zerogate.json: audit: open audit.state: ") {
+		t.Errorf("without new-log, it says %q", said)
+	}
+	if said := command(0, "new-log", "--key", "audit.key", "--state", "audit.state"); !strings.Contains(said, "audit.key is for you") {
+		t.Errorf("new-log says %q", said)
+	}
+
+	messages, stderr := io.Pipe()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	code := make(chan int, 1)
+	go func() {
+		code <- run(ctx, []string{"run", "--config", "zerogate.json"}, io.Discard, stderr)
+		stderr.Close()
+	}()
+	said := bufio.NewScanner(messages)
+	address, start := map[string]string{}, ""
+	for said.Scan() {
+		start += said.Text() + "\n"
+		for _, name := range []string{"listening on ", "the metrics are at "} {
+			if _, found, ok := strings.Cut(said.Text(), name); ok {
+				address[name] = found
+			}
+		}
+		if strings.Contains(said.Text(), "there is no login") { // the last message of the start
+			break
+		}
+	}
+	go io.Copy(io.Discard, messages)
+	if !strings.Contains(start, "zerogate: each request is written into audit.log before it goes on\n") {
+		t.Errorf("at the start, it says %q", start)
+	}
+	request, _ := http.NewRequest("GET", address["listening on "]+"/page", nil)
+	request.Host = "a"
+	answer, err := http.DefaultClient.Do(request)
+	if err != nil || answer.StatusCode != 502 {
+		t.Fatalf("error %v, answer %v", err, answer)
+	}
+	answer.Body.Close()
+	answer, err = http.Get(address["the metrics are at "])
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics, _ := io.ReadAll(answer.Body)
+	answer.Body.Close()
+	if !strings.Contains(string(metrics), "zerogate_requests_total{service=\"a\",status=\"502\"} 1\n") {
+		t.Errorf("the metrics are %s", metrics)
+	}
+	stop()
+	if got := <-code; got != 0 {
+		t.Errorf("exit code %d", got)
+	}
+	if answer, err := http.Get(address["the metrics are at "]); err == nil {
+		t.Errorf("the gate has stopped, and the metrics still answer: %s", answer.Status)
+	}
+
+	// Start, allowed, request, stop.
+	if said := command(0, verify...); said != "zerogate: good lines: 4, and nothing is missing\n" {
+		t.Errorf("verify-log says %q", said)
+	}
+	data, err := os.ReadFile("audit.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("audit.log", bytes.Replace(data, []byte("/page"), []byte("/help"), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if said := command(1, verify...); said != "WRONG  audit.log, line 2: number 2 was changed\nzerogate: good lines: 3, problems: 1\n" {
+		t.Errorf("verify-log says %q", said)
+	}
+}
+
+func TestThePortForTheMetricsIsNotFree(t *testing.T) {
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	path := filepath.Join(t.TempDir(), "zerogate.json")
+	text := fmt.Sprintf(`{"listen": "127.0.0.1:0", "without_login": true, "metrics": {"listen": %q},
+		"routes": [{"host": "a", "upstream": "http://127.0.0.1:1"}]}`, other.Addr())
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	if code := run(t.Context(), []string{"run", "--config", path}, io.Discard, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "zerogate: metrics: ") || !strings.Contains(stderr.String(), "address already in use") {
+		t.Errorf("exit code %d, stderr %q", code, &stderr)
+	}
+}
+
+// At the end, the last line could not be written. Then it must not look as if everything was good.
+func TestTheLastLineIsLost(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	var stderr bytes.Buffer
+	stdout := &oneLine{}
+	path := settings(t, "127.0.0.1:0", "http://127.0.0.1:1")
+	if code := run(ctx, []string{"run", "--config", path}, stdout, &stderr); code != 1 ||
+		!strings.HasSuffix(stderr.String(), "zerogate: the log: the disk is full\n") {
+		t.Errorf("exit code %d, stderr %q", code, &stderr)
+	}
+}
+
+// oneLine has place for one line, and then it is full.
+type oneLine struct{ full bool }
+
+func (o *oneLine) Write(p []byte) (int, error) {
+	if o.full {
+		return 0, errors.New("the disk is full")
+	}
+	o.full = true
+	return len(p), nil
 }
 
 func TestThePortIsNotFree(t *testing.T) {

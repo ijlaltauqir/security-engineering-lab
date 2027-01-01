@@ -454,11 +454,11 @@ func TestTheGateLooksForNewCertificates(t *testing.T) {
 		c.tls(&cfg)
 		c.upstreamTLS(&cfg)
 		ctx, stop := context.WithCancel(t.Context())
-		server, err := NewServer(ctx, cfg, slog.New(slog.DiscardHandler))
+		gate, err := New(cfg, slog.New(slog.DiscardHandler))
 		if err != nil {
 			t.Fatal(err)
 		}
-		gate := server.Handler.(*Gate)
+		gate.NewServer(ctx)
 		before := [2]any{gate.forClients.Content().Own.Leaf.SerialNumber.String(), gate.transport.Load()}
 		now := func() [2]any {
 			synctest.Wait()
@@ -492,9 +492,9 @@ func TestBadFilesStopTheStart(t *testing.T) {
 	} {
 		cfg := settings(t, "https://127.0.0.1:1")
 		test.change(&cfg)
-		server, err := NewServer(t.Context(), cfg, slog.New(slog.DiscardHandler))
-		if server != nil || err == nil || !strings.Contains(err.Error(), test.want) {
-			t.Errorf("server %v, error %v, and not %q", server, err, test.want)
+		gate, err := New(cfg, slog.New(slog.DiscardHandler))
+		if gate != nil || err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("gate %v, error %v, and not %q", gate, err, test.want)
 		}
 	}
 }

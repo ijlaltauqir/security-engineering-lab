@@ -74,3 +74,10 @@ func (b *Breaker) Done(client string, began time.Time, answered bool) (changed b
 	b.began = time.Now()
 	return true
 }
+
+// IsOpen says if the service is closed at the moment, but for the few who can try.
+func (b *Breaker) IsOpen() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.open
+}

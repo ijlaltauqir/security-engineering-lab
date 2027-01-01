@@ -3,6 +3,7 @@ package gate
 import (
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -238,7 +239,7 @@ func TestTheWayToTheUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate, err := New(cfg, nil)
+	gate, err := New(cfg, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

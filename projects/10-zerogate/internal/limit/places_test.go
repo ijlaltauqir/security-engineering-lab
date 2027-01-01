@@ -30,6 +30,9 @@ func TestPlaces(t *testing.T) {
 	if err := places.Enter("carol"); err != ErrFull {
 		t.Errorf("there are 4 in 3 places again: %v", err)
 	}
+	if open := places.Total(); open != 4 {
+		t.Errorf("%d are open, with the one that got an error", open)
+	}
 	places.Leave("carol")
 	places.Leave("alice")
 	if err := places.Enter("carol"); err != nil {

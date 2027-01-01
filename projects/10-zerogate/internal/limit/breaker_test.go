@@ -26,6 +26,9 @@ func opened(t *testing.T) *Breaker {
 func TestTheBreakerOpensAndCloses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := opened(t)
+		if NewBreaker(3, pause).IsOpen() || !b.IsOpen() {
+			t.Error("a new one is closed, and this one is open")
+		}
 		time.Sleep(pause - 1)
 		for _, client := range []string{"alice", "dave"} {
 			if wait := b.Try(client); wait != 1 {
@@ -48,7 +51,10 @@ func TestTheBreakerOpensAndCloses(t *testing.T) {
 		if b.Try("frank") == 0 {
 			t.Error("the chances did not work, but it is closed")
 		}
-		if !b.Done("erin", time.Now(), true) {
+		if !b.IsOpen() {
+			t.Error("some can try, but this does not close it")
+		}
+		if !b.Done("erin", time.Now(), true) || b.IsOpen() {
 			t.Error("erin got an answer, and it does not close")
 		}
 		for range 10 {

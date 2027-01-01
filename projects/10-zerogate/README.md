@@ -9,7 +9,8 @@ if he may do this. zerogate is this somebody, for programs that have no login of
 
 **It is not finished.** Today, it is a proxy that is hard to trick. A program must send a token with each request, and a person logs in with the browser. So the gate knows *who* somebody
 is, and it has rules about who may do what. What no rule allows is forbidden. It speaks TLS, and both the computers of the clients and the programs behind it can show a certificate (*mTLS*). One client cannot take
-everything for himself, and one broken service does not stop the others. But the log is a normal file, so who can write to it can also delete what he has done. This is the [next step](../../ROADMAP.md).
+everything for himself, and one broken service does not stop the others. It writes down who did what, and nobody can change this later without being noticed. What is missing are tests with random input, a container, and a list of all threats. This is
+the [next step](../../ROADMAP.md).
 
 ## Try it
 
@@ -390,6 +391,160 @@ Mallory has tried three times, and this counts only once. And when the breaker i
 
 Any answer is good for the breaker, also a `500`. It shows that the program works, and one broken page is no reason to close all others. If there is only one user, the breaker never opens. But then he can only hurt himself: he has his 50 requests, and not more.
 
+## Who did what
+
+After an attack, everybody asks the same: what did he see, and when did it begin? The answer is in the log. An attacker knows this too, so he changes the log. With `audit` in the settings, the gate also writes each line into a file where such a change is visible
+later (*tamper-evident*). First, this file needs a key, and there are some more settings:
+
+```console
+$ ./zerogate new-log --key audit.key --state audit.state
+zerogate: audit.state is for the gate
+zerogate: audit.key is for you. Bring it to another computer, because who has it can write a false log
+$ jq '.audit = {log: "audit.log", state: "audit.state"} | .metrics = {listen: "127.0.0.1:8601"}' \
+    examples/zerogate.json > mine.json
+$ ./zerogate run --config mine.json 2>&1 > gate.log | grep -E 'written|metrics'
+zerogate: each request is written into audit.log before it goes on
+zerogate: the metrics are at http://127.0.0.1:8601/metrics
+```
+
+In another terminal, Mallory opens two pages. Then we look if the log is good. For this example, everything is on one computer, and `get` and `ask` are from [above](#who-may-do-what):
+
+```console
+$ get mallory staff
+$ ask http://127.0.0.1:8600/export -o /dev/null; ask http://127.0.0.1:8600/admin
+zerogate: you may not do this (request NJIUTLL3VIZGBNVT2CXHBG7U7W)
+$ jq -c '[.n, .msg, .user, .path, .status, .mac[:8]]' audit.log
+[1,"start",null,null,null,"a21a6b93"]
+[2,"keys",null,null,null,"0de2defc"]
+[3,"allowed","mallory","/export",null,"c3ea86cb"]
+[4,"request","mallory","/export",200,"fc2e0ae5"]
+[5,"request","mallory","/admin",403,"3929ec50"]
+$ verify() { ./zerogate verify-log --key audit.key --state audit.state "$@"; }
+$ verify audit.log
+zerogate: good lines: 5, and nothing is missing
+```
+
+Now Mallory wants that it was Alice. Or that there was no export. Or that the log ends before he came:
+
+```console
+$ sed 's/mallory/alice/' audit.log > false.log; verify false.log
+WRONG  false.log, line 3: number 3 was changed
+WRONG  false.log, line 4: number 4 was changed
+WRONG  false.log, line 5: number 5 was changed
+zerogate: good lines: 2, problems: 3
+$ grep -v export audit.log > false.log; verify false.log
+WRONG  false.log, line 3: before it, the numbers 3 to 4 are missing
+zerogate: good lines: 3, problems: 1
+$ head -2 audit.log > false.log; verify false.log
+WRONG  at the end, the numbers 3 to 5 are missing
+zerogate: good lines: 2, problems: 1
+```
+
+The exit code is 0 if everything is good, 1 if something is wrong, and 2 if it could not read a file.
+
+### A key for each line
+
+| Idea | The problem |
+|---|---|
+| Each line has the hash of the line before it. This is the normal *hash chain* | Who can write into the file changes a line, and calculates all hashes after it again. Then everything fits |
+| The same with a secret key (HMAC), as in [filewatch](../02-filewatch) | The gate needs this key for each line, so it is on this computer. Who is root there reads it, and calculates everything again |
+| **Each line has its own key, and the gate forgets the old ones** | Who breaks in finds only the key for the next line. This is what zerogate does |
+
+```
+   key 1  ------->  key 2  ------->  key 3  ------->  key 4     a hash makes the next key. There is no way back
+     |                |                |                |
+   line 1           line 2           line 3          (next)     each line has a MAC with its key
+```
+
+So the chain is in the keys, and not in the lines. This is called *forward security*, and the journal of systemd does it too, with a new key every 15 minutes. In `audit.state`, there is always only one key: the one for the next line. It is written over the old one. You have key 1
+in `audit.key`, so you can calculate all others, and check each line.
+
+**The end of the log** is the difficult part. If somebody cuts off the last lines, the rest is still correct. But the state says which number comes next, so Mallory must change this too. He can write another number there, but for number 3 he needs key 3, and it is gone:
+
+```console
+$ sed 's/^0*6 /00000000000000000003 /' audit.state > false.state
+$ ./zerogate verify-log --key audit.key --state false.state false.log
+WRONG  the state is false, or from another log. So nobody can say if lines are missing at the end
+zerogate: good lines: 2, problems: 1
+```
+
+You do not need to believe my program. The MAC is HMAC-SHA256 with the key of the line, over the word `line` and everything before `,"mac"`. The next key is HMAC-SHA256 with the old key, over the word `next`. I have written the same check in 10 lines of Python, and it says the same.
+
+### First write, then act
+
+A log normally gets its line when the request is over. Then somebody can do something, and stop the gate before the line is written. So there are two lines for a request that goes on: `allowed` comes **before** the upstream gets it, and `request` comes at the end and has the status. Here the wiki is slow, and
+somebody kills the gate in the middle of an export:
+
+```console
+$ pkill -STOP echo; ask -m 1 http://127.0.0.1:8600/export & sleep 0.5; pkill -KILL zerogate; pkill -CONT echo
+$ ./zerogate run --config mine.json > gate.log 2> /dev/null &
+$ jq -c '[.n, .msg, .user, .path, .status]' audit.log | tail -3
+[6,"allowed","mallory","/export",null]
+[7,"start",null,null,null]
+[8,"keys",null,null,null]
+```
+
+There is an `allowed` without an end, and a `start` without a `stop` before it. What the rules refuse has only the line at the end, because nothing has happened.
+
+**If the gate cannot write the line, nobody can come in** (503). Otherwise, an attacker would first fill the disk, and then begin. I tried this with a disk of 64 KB: 92 requests came through, and then none. When there was space again, it went on, and the log was good.
+
+`start` has the SHA-256 of the settings. So who changes a rule for five minutes and then changes it back leaves a trace, and you can compare it with your Git:
+
+```console
+$ sha256sum mine.json | cut -c1-16
+05c9a01aaef37b38
+$ jq -r 'select(.msg == "start") | .settings[:16]' audit.log
+05c9a01aaef37b38
+05c9a01aaef37b38
+```
+
+### Every day
+
+- **Verify it on another computer**, because you need the key for it, and the key must never be on the computer of the gate. First copy the state, and then the log. In this order, it also works while the gate writes.
+- **The file can be moved**, for example by `logrotate`. The gate notices this after one second, and begins a new file with the next number. Then verify all files together, the oldest one first: `verify audit.log.1 audit.log`. If you want to delete old files, begin again with `new-log`.
+- **It is the same if somebody deletes it.** What is gone is gone, but the gate also says this at once on the standard output, and another computer can get that:
+
+  ```console
+  $ rm audit.log; sleep 1
+  $ jq -c 'select(.msg == "audit") | [.level, .problem]' gate.log
+  ["WARN","somebody has moved or deleted the audit log, so this is a new file"]
+  $ verify audit.log
+  WRONG  audit.log, line 1: before it, the numbers 1 to 8 are missing
+  zerogate: good lines: 1, problems: 1
+  ```
+- **A crash is no alarm.** I killed the gate 40 times with `kill -9`, each time with as many requests as it can take. All 311,112 lines were good. Four times, the log had one line more than the state knew, and at the start the gate repaired this.
+- **It costs 0.02 ms** for each request. On a computer with 2 CPUs, the gate could do 4,900 requests in a second without it, and 4,500 with it. To verify 289,336 lines needs 2 seconds.
+
+## Numbers about the gate
+
+With `metrics` in the settings, there is a page for a program that watches the gate, in the format of [Prometheus](https://prometheus.io/docs/instrumenting/exposition_formats/). It has its own port, only for programs on the same computer. At the normal port, every client could read it. Here are some lines:
+
+```console
+$ curl -s http://127.0.0.1:8601/metrics | grep -vE '^#|localhost|le="(0|5|10|30)'
+zerogate_requests_total{service="wiki.example.com",status="200"} 3
+zerogate_requests_total{service="wiki.example.com",status="403"} 1
+zerogate_request_seconds_bucket{service="wiki.example.com",le="1"} 3
+zerogate_request_seconds_bucket{service="wiki.example.com",le="+Inf"} 3
+zerogate_request_seconds_sum{service="wiki.example.com"} 0.002717802
+zerogate_request_seconds_count{service="wiki.example.com"} 3
+zerogate_open_requests 0
+zerogate_open_connections 0
+zerogate_breaker_open{service="shop.example.com"} 0
+zerogate_breaker_open{service="wiki.example.com"} 0
+zerogate_audit_lines_total 16
+zerogate_audit_errors_total 0
+```
+
+| Look at it if | Because |
+|---|---|
+| `zerogate_audit_errors_total` grows | The log cannot be written, so nobody can come in |
+| `zerogate_audit_lines_total` is smaller than before | Somebody has brought back an old log together with its old state. `verify-log` cannot see this |
+| `zerogate_requests_total` with `401`, `403` or `429` grows fast | Somebody tries tokens or pages, or sends a flood. In the log, there is only one line in 10 seconds about a flood, but here each request counts |
+| `zerogate_breaker_open` is 1 | This service does not answer |
+| `zerogate_certificate_end_timestamp_seconds` is less than some days away | Somebody has forgotten the new certificate. This line is only there with `tls` or `upstream_tls` |
+
+There are no users in it, because this would be a list of who works when. And the names of services are only the ones from the settings. If a client could bring a new name into it with each request, he would fill the memory. All wrong names count together, with `service=""`. The status 0 means that the client left before the answer.
+
 ## How a login in the browser works
 
 This is *OpenID Connect*. The gate never sees a password. It only asks the provider who it was:
@@ -553,6 +708,9 @@ Everything has a default, but not `routes`, `policy`, the first three of `tokens
 | `rate_limits.stranger` | `{"per_minute": 300, "burst": 100, "at_once": 50}` | The same for one address, without a good token or session. If there is a login, this must be enough for the first two requests of everybody who logs in from there |
 | `breaker.clients` | `3` | So many different users must get no answer. At least 2 |
 | `breaker.pause` | `10s` | Then nobody can ask the service for this time. After it, as many can try if it works again |
+| `audit.log` | | The file for the [log that nobody can change](#who-did-what). Without `audit`, the log is only on the standard output |
+| `audit.state` | | The key for the next line, from `new-log`. It must be only for the gate (`chmod 600`), and not in a backup |
+| `metrics.listen` | | Address and port for the [numbers](#numbers-about-the-gate). Only addresses of this computer are possible. Without `metrics`, there is no such page |
 | `timeouts.header` | `5s` | The client must have sent all headers |
 | `timeouts.connect` | `5s` | The upstream must have taken the connection, and also finished the handshake of TLS |
 | `timeouts.answer` | `30s` | The upstream must have started with the answer |
@@ -630,7 +788,7 @@ With Ctrl+C, the gate takes no new requests, and gives the open ones 8 seconds t
 | 429 | This client sends too much. `Retry-After` says how many seconds he should wait |
 | 501 | `CONNECT` and `TRACE` are not possible |
 | 502 | The upstream does not work, or the provider gives no answer to a login |
-| 503 | The gate has no keys, so it can check nobody. Or the service does not answer, and the breaker is open |
+| 503 | The gate has no keys, so it can check nobody. Or the audit log cannot be written. Or the service does not answer, and the breaker is open |
 | 504 | The upstream needs too long |
 
 The client gets only this and a number. The details are in the log, because there are addresses of our network in them, and because who tries false tokens should not learn what is still wrong. The upstream gets the same number, so
@@ -669,6 +827,8 @@ $ jq -c 'select(.msg == "breaker") | [.level, .upstream, .open, .problem]' gate.
 ["INFO","http://127.0.0.1:9001",false,null]
 ```
 
+The first line is `start`, and the last one is `stop`. If one of them cannot be written, the gate does not start, or its exit code is 1. In the audit log, there are the same lines, and also `allowed`.
+
 Each time that the gate gets the keys, there is also a line. Here, the provider has made a new key, and a token with it came before the 5 minutes were over:
 
 ```console
@@ -692,6 +852,11 @@ $ jq -c 'select(.msg == "keys") | [.level, .known, .problem]' gate.log
 | [`internal/gate/permission.go`](internal/gate/permission.go) | Gives the request to the rules, and answers who may not do it |
 | [`internal/gate/tls.go`](internal/gate/tls.go) | TLS to the clients and to the upstreams, and which device it is |
 | [`internal/gate/limits.go`](internal/gate/limits.go) | For whom a request counts, and the answers if it is one too many |
+| [`internal/gate/audit.go`](internal/gate/audit.go) | Writes a request down before it goes on, and the first and the last line |
+| [`internal/gate/metrics.go`](internal/gate/metrics.go) | Counts, and the page with the numbers |
+| [`internal/audit/key.go`](internal/audit/key.go) | The keys for the lines, and how a line gets its MAC |
+| [`internal/audit/log.go`](internal/audit/log.go) | Writes the audit log and its state, also after a crash, a full disk or a new file |
+| [`internal/audit/verify.go`](internal/audit/verify.go) | The command `verify-log` |
 | [`internal/limit/rates.go`](internal/limit/rates.go) | Requests in a minute |
 | [`internal/limit/places.go`](internal/limit/places.go) | What is open at the same time: requests and connections |
 | [`internal/limit/breaker.go`](internal/limit/breaker.go) | The circuit breaker |
@@ -771,6 +936,14 @@ sees that something is missing. A short answer that looks complete is worse than
 - **The breaker does not see half a problem.** If one page works and all others hang, each good answer closes it again. Then only the limits for each user help. It also does not count users who leave before the timeout, so `answer` should not be longer than people wait.
 - **Three accounts can open the breaker**, if they belong to the same attacker and nobody else uses the service at this moment.
 - **Two requests to the provider have no breaker**: the one for the keys, and the one at the end of a login. They have a timeout of a few seconds.
+- **Who is root on the computer of the gate can write false lines from now on**, because he has the next key. Only the lines from before are safe. He can also stop the gate, or start it without `audit`. Then you see a time without a gate, but not what happened in it.
+- **The audit log shows a change, but does not stop it.** Who can write there can also delete everything. So also send the standard output to another computer, for example to [minisiem](../09-minisiem), and call `verify-log` from time to time. Nobody does this alone.
+- **An old state is an old key.** With a backup of `audit.state`, somebody can change all lines since the backup. On an SSD, an old key can also be there for some time after it was written over, and the gate cannot delete it from there. In the memory of Go, it is the same.
+- **If the computer loses its power, the lines of the last second can be lost.** Then `verify-log` says that lines are missing or damaged. It cannot know if this was an attacker.
+- **`allowed` means that the rules have allowed it**, and not what the upstream did. What is in a form or after the `?` is not in the log.
+- **Who fills the disk closes the gate for everybody**, and lines about strangers fill it too, up to 300 in a minute for each address. This is the price if nothing may happen without a line. So give the log its own disk, and watch how full it is.
+- **In the audit log, there are names and addresses of people.** Who may read it, and when it is deleted, can be a question for the law.
+- **Everybody on the computer of the gate can read the metrics**, because this page has no login.
 - **With `without_login`, there are no rules**, and the path goes on as it is, also with `..` and `%2F`.
 - **A part of the query can disappear.** `ReverseProxy` deletes parameters that are not correct, such as `a=%zz` or `a=1;b=2`, because two programs could understand them differently.
 - **Some attacks are not in the log.** `net/http` refuses a damaged request (400) or too many headers (431) before the gate sees it.
@@ -792,6 +965,10 @@ The tests for the limits compare them with a simple bucket that forgets nobody, 
 and the floods in the tables above.
 
 The tests for the certificates make new ones for each test, good and bad ones, and change the files of a gate that works. Not in the tests, but tried by hand: all commands here with `curl` and OpenSSL, and Chromium with the certificate of a laptop.
+
+The tests for the audit log are the attacker: one changes each byte of a log, one has all files of the gate and tries to change the past, and one is an upstream that looks if its request is already in the log. For a full disk, they ask the system to refuse larger files. One
+log is from a program in Python, so the format cannot change by mistake. Not in the tests, but tried by hand: `kill -9` under load, a small disk, and the metrics with the parser of
+[`prometheus_client`](https://github.com/prometheus/client_python) 0.27.0.
 
 The tests for the login speak to the fake provider. This one is strict: it takes a code only once, and only with the right verifier, secret and address. Not in the tests, but tried by hand: a login in Chromium, also with
 [`oidc-provider`](https://github.com/panva/node-oidc-provider) 9.16.4, which other people have written, and with all three algorithms.

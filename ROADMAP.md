@@ -116,7 +116,7 @@ Teaches: zero trust, token validation, policy engines, secure Go.
 - [x] Policy engine: default deny, rules on user, group, path, method, time and network. A `test-policy` command.
 - [x] mTLS to upstreams and optional client certificates, with certificate reload.
 - [x] Per-identity rate limiting and a circuit breaker.
-- [ ] Tamper-evident audit log (hash chain) with a verify command, plus metrics.
+- [x] Tamper-evident audit log (hash chain) with a verify command, plus metrics.
 - [ ] Fuzz tests, `govulncheck`, SBOM, distroless container, STRIDE threat model, README.
 
 ## After project 10
