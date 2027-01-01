@@ -3,6 +3,45 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-01: 10 zerogate, a text that everybody can write
+
+**Built:** zerogate now knows who somebody is. Each request needs a *token* (JWT), a text in which an identity provider says "this is Alice", with a signature. The gate checks it, and tells the upstream the name in
+`X-Zerogate-User`. There is also a small false provider, `cmd/fakeidp`, to try it. There are 94 tests in Go now, before there were 53.
+
+**Main idea:** a token is only base64. Everybody can read it, and everybody can write one that says "I am admin". Only the signature makes it true. So the program must not believe anything in it before, and this is harder than it
+sounds, because the token itself says how it wants to be checked.
+
+**How it works:** `Verify` in `token.go` goes step by step: the header, then the key, then the signature, and only then what the token says. `keys.go` reads the public keys of the provider (JWKS). `source.go` gets them every
+5 minutes, and also at once if a token names a key that we do not know. The signatures themselves are from the library of Go. I did not take a package for JWT, because most of the famous mistakes are not in
+the mathematics, and I want to be able to explain them.
+
+**Security point:** the header of a token has `alg`, the name of the algorithm. With `none`, there is no signature, and some libraries said "correct". The other trick is *key confusion*. `RS256` has two keys, a private one and a
+public one. `HS256` has only one password for both sides. An attacker writes `HS256` and signs with the public key, which everybody can download. A bad library takes the same public key as the password, and it fits. In
+my code, the key decides the algorithm, and not the token. So there is no key for which `HS256` is right.
+
+**Mistakes, found by trying it:**
+
+- With `without_login`, the gate crashed at the start, because it still wanted to build the part that checks tokens, and this had no address. The old tests found it.
+- I made a new key at the provider, and Bob was refused. This is the price of the pause: an attacker can invent names of keys, so the gate asks the provider only once in 10 seconds, and it had just asked. Now this is in the README.
+- I was not sure if `admin` with a space at the end is a real attack, or only an idea. So I switched my check off in a copy. The upstream saw `admin`, because HTTP deletes the space.
+- The race detector found two goroutines that used the same log without a lock. This was only in my test, but it would have failed in CI sometimes, and nobody would have known why.
+
+I broke the code in 412 small ways, and the tests noticed 374. Three gaps were real, for example an answer of the provider that breaks off, and they have tests now. What is left are mostly texts of messages. I also sent 300,000
+damaged tokens, and none came in. And PyJWT, a library of other people, made tokens for all three algorithms that zerogate accepts, and it could read the ones of my false provider.
+
+**What does not work:** there is no login in the browser, so somebody must get the token and send it. There are no rules, so Alice can open everything. A stolen token works until it is over. There is no TLS, so the gate
+still only listens on this computer.
+
+**Can you explain it?**
+1. An attacker downloads the public key and signs a token with it as `HS256`. Why does this work with a bad library? And which line in `keys.go` or `token.go` stops it here?
+2. The provider has deleted a stolen key. Why is it not enough that the gate asks for new keys when it sees an unknown name? And why do the old keys end after one hour if the provider does not answer?
+3. Why does the upstream not get the token, although the name in it is correct?
+
+**Try it yourself:** in `projects/10-zerogate`, start `go run ./cmd/echo`, `go run ./cmd/fakeidp` and `go run ./cmd/zerogate run --config examples/zerogate.json` in three terminals. Get a token with
+`token=$(curl -s http://127.0.0.1:9100/token -d user=alice)`, and look into it: `echo "$token" | cut -d. -f2 | basenc --base64url -d` (at the end it says "invalid input", because a token leaves out the `=`). Use it with `curl http://127.0.0.1:8600/ -H 'Host: wiki.example.com' -H "Authorization: Bearer $token"`.
+Now be the attacker: take a token with `-d audience=shop`, or change one letter, and find the reason in the log of the gate. Then the key is stolen: call `curl -X POST http://127.0.0.1:9100/rotate` two times, and use the token of Alice again.
+How long does it still work, and how can a token of Bob make this shorter?
+
 ## 2027-01-01: 10 zerogate, a proxy that is hard to trick
 
 **Built:** the core of zerogate, a reverse proxy that stands in front of web programs. This is the last project, and the first one in Go. It takes a request, checks it, cleans it, and gives it to the

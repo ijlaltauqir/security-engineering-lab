@@ -19,7 +19,7 @@ import (
 func settings(t *testing.T, listen, upstream string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "zerogate.json")
-	text := fmt.Sprintf(`{"listen": %q, "routes": [{"host": "wiki.example.com", "upstream": %q}]}`,
+	text := fmt.Sprintf(`{"listen": %q, "without_login": true, "routes": [{"host": "wiki.example.com", "upstream": %q}]}`,
 		listen, upstream)
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
@@ -40,7 +40,7 @@ func TestWrongUse(t *testing.T) {
 		{[]string{"run", "--confg", bad}, "usage:"},
 		{[]string{"run", "--config", bad, "more"}, "usage:"},
 		{[]string{"run", "--config", bad + ".missing"}, "no such file"},
-		{[]string{"run", "--config", bad}, "no login yet"},
+		{[]string{"run", "--config", bad}, "no TLS yet"},
 	} {
 		var stdout, stderr bytes.Buffer
 		if code := run(t.Context(), test.args, &stdout, &stderr); code != 2 {
@@ -131,11 +131,30 @@ func TestStopWaitsForOpenRequests(t *testing.T) {
 		t.Errorf("exit code %d", got)
 	}
 	if text := <-rest; !strings.Contains(text, "wiki.example.com goes to "+upstream.URL) ||
-		!strings.Contains(text, "there is no login yet") || !strings.HasSuffix(text, "zerogate: stopped\n") {
+		!strings.Contains(text, "there is no login") || !strings.HasSuffix(text, "zerogate: stopped\n") {
 		t.Errorf("the messages are %q", text)
 	}
 	if !strings.Contains(stdout.String(), `"status":200`) {
 		t.Errorf("the log is %q", &stdout)
+	}
+}
+
+func TestItSaysWhoCanComeIn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "zerogate.json")
+	text := `{"listen": "127.0.0.1:0", "routes": [{"host": "a", "upstream": "http://127.0.0.1:1"}],
+		"tokens": {"issuer": "https://login.example.com", "audience": "us", "keys_url": "http://127.0.0.1:1/"}}`
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	stop() // it starts, and stops at once
+	var stderr bytes.Buffer
+	if code := run(ctx, []string{"run", "--config", path}, io.Discard, &stderr); code != 0 {
+		t.Errorf("exit code %d", code)
+	}
+	if text := stderr.String(); strings.Contains(text, "there is no login") ||
+		!strings.Contains(text, "only with a token from https://login.example.com for us") {
+		t.Errorf("the messages are %q", text)
 	}
 }
 

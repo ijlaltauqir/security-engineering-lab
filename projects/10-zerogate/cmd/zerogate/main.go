@@ -68,12 +68,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	// The log goes to stdout and the messages for people to stderr, so both can be used alone.
-	server := gate.NewServer(cfg, slog.New(slog.NewJSONHandler(stdout, nil)))
+	server := gate.NewServer(ctx, cfg, slog.New(slog.NewJSONHandler(stdout, nil)))
 	say("listening on http://%s", listener.Addr())
 	for _, route := range cfg.Routes {
 		say("%s goes to %s", route.Host, route.Upstream)
 	}
-	say("there is no login yet: everybody on this computer can use these services")
+	if cfg.WithoutLogin {
+		say("there is no login: everybody on this computer can use these services")
+	} else {
+		say("only with a token from %s for %s", cfg.Tokens.Issuer, cfg.Tokens.Audience)
+	}
 	return serve(ctx, server, listener, stopTime, say)
 }
 

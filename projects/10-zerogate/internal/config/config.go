@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,11 +20,18 @@ import (
 const (
 	maxFileBytes = 1 << 20
 	maxTimeout   = time.Hour
+	maxStale     = 24 * time.Hour
 )
+
+// algorithms are the ones that zerogate can check. All of them have a private and a public key. There
+// is no "HS256", because then the gate would need the secret, and could make tokens itself.
+var algorithms = []string{"RS256", "ES256", "EdDSA"}
 
 // Config is what the settings file says, after all checks.
 type Config struct {
 	Listen        string   `json:"listen"`
+	WithoutLogin  bool     `json:"without_login"`
+	Tokens        Tokens   `json:"tokens"`
 	Routes        []Route  `json:"routes"`
 	RemoveHeaders []string `json:"remove_headers"`
 	Limits        Limits   `json:"limits"`
@@ -34,6 +42,17 @@ type Config struct {
 type Route struct {
 	Host     string `json:"host"`
 	Upstream URL    `json:"upstream"`
+}
+
+// Tokens says which tokens are good, and where the keys are to check them.
+type Tokens struct {
+	Issuer     string   `json:"issuer"`     // who has made the token: the identity provider
+	Audience   string   `json:"audience"`   // for whom it is: our name at the provider
+	KeysURL    URL      `json:"keys_url"`   // the public keys of the provider (JWKS)
+	Algorithms []string `json:"algorithms"` // everything else is refused
+	Refresh    Duration `json:"refresh"`    // so often, we look if the keys are still the same
+	// If we cannot reach the provider for so long, the keys that we have are not good any more.
+	StaleAfter Duration `json:"stale_after"`
 }
 
 // Limits are about size.
@@ -78,6 +97,11 @@ func (u *URL) UnmarshalText(text []byte) error {
 func defaults() Config {
 	return Config{
 		Listen: "127.0.0.1:8600",
+		Tokens: Tokens{
+			Algorithms: slices.Clone(algorithms),
+			Refresh:    Duration{5 * time.Minute},
+			StaleAfter: Duration{time.Hour},
+		},
 		Limits: Limits{HeaderBytes: 16 << 10, HeaderCount: 100, BodyBytes: 10 << 20},
 		Timeouts: Timeouts{
 			Header:  Duration{5 * time.Second},
@@ -128,6 +152,9 @@ func (c *Config) check() error {
 	if err := checkListen(c.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	if err := c.checkLogin(); err != nil {
+		return err
+	}
 	if len(c.Routes) == 0 {
 		return errors.New("routes: there must be at least one")
 	}
@@ -155,15 +182,30 @@ func (c *Config) check() error {
 	return nil
 }
 
-// checkListen takes only addresses of this computer. zerogate does not check who somebody is yet,
-// so on another address it would be an open door, and not a gate.
+// checkLogin makes sure that a gate without a login is never an accident. Who forgets "tokens", or
+// deletes it by mistake, gets an error, and not an open door.
+func (c *Config) checkLogin() error {
+	if !c.WithoutLogin {
+		if err := c.Tokens.check(); err != nil {
+			return fmt.Errorf("tokens: %w", err)
+		}
+		return nil
+	}
+	if c.Tokens.Issuer != "" || c.Tokens.Audience != "" || c.Tokens.KeysURL.URL != nil {
+		return errors.New("without_login: there are also tokens, so what is right?")
+	}
+	return nil
+}
+
+// checkListen takes only addresses of this computer. There is no TLS for clients yet, so on the way
+// from another computer, everybody could read the tokens and use them.
 func checkListen(listen string) error {
 	addr, err := netip.ParseAddrPort(listen)
 	if err != nil {
 		return fmt.Errorf("%q: this must be an address and a port, like 127.0.0.1:8600", listen)
 	}
 	if !addr.Addr().IsLoopback() {
-		return fmt.Errorf("%q: zerogate has no login yet, so only 127.0.0.1 or [::1] is possible", listen)
+		return fmt.Errorf("%q: zerogate has no TLS yet, so only 127.0.0.1 or [::1] is possible", listen)
 	}
 	return nil
 }
@@ -181,6 +223,42 @@ func (r Route) check() error {
 	}
 	if err := r.Upstream.check(); err != nil {
 		return fmt.Errorf("upstream: %w", err)
+	}
+	if u := r.Upstream; strings.TrimSuffix(u.Path, "/") != "" || u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("upstream: %q: only the host and the port are possible, and no path", u)
+	}
+	return nil
+}
+
+func (t Tokens) check() error {
+	if t.Issuer == "" {
+		return errors.New("issuer: it is missing. Without it, nobody can be checked")
+	}
+	if t.Audience == "" {
+		return errors.New("audience: it is missing. Without it, tokens for other programs would work")
+	}
+	if err := t.KeysURL.check(); err != nil {
+		return fmt.Errorf("keys_url: %w", err)
+	}
+	// Who can change the keys on their way to us can be everybody.
+	if ip, err := netip.ParseAddr(t.KeysURL.Hostname()); t.KeysURL.Scheme != "https" &&
+		(err != nil || !ip.IsLoopback()) {
+		return fmt.Errorf("keys_url: %q: http:// is only possible for 127.0.0.1 or [::1]", t.KeysURL)
+	}
+	if len(t.Algorithms) == 0 {
+		return errors.New("algorithms: there must be at least one")
+	}
+	for i, name := range t.Algorithms {
+		if !slices.Contains(algorithms, name) {
+			return fmt.Errorf("algorithms[%d]: %q is not one of %s", i, name, strings.Join(algorithms, ", "))
+		}
+	}
+	if t.Refresh.Duration < time.Minute || t.Refresh.Duration > maxTimeout {
+		return fmt.Errorf("refresh: %s is not between 1m0s and %s", t.Refresh, maxTimeout)
+	}
+	// If it was shorter, there would be a time without keys before each refresh.
+	if t.StaleAfter.Duration <= t.Refresh.Duration || t.StaleAfter.Duration > maxStale {
+		return fmt.Errorf("stale_after: %s is not between refresh and %s", t.StaleAfter, maxStale)
 	}
 	return nil
 }
@@ -202,8 +280,8 @@ func (u URL) check() error {
 	if port := u.Port(); port != "" && !ValidPort(port) {
 		return fmt.Errorf("%q: %q is not a port", u, port)
 	}
-	if strings.TrimSuffix(u.Path, "/") != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return fmt.Errorf("%q: only the host and the port are possible, and no path", u)
+	if u.Fragment != "" {
+		return fmt.Errorf("%q: a part after '#' is not possible", u)
 	}
 	return nil
 }

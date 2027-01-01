@@ -111,7 +111,7 @@ Identity-aware reverse proxy. Go. The first task also adds a pinned `actions/set
 Teaches: zero trust, token validation, policy engines, secure Go.
 
 - [x] Reverse proxy core with strict timeouts, header limits, hop-by-hop handling and removal of spoofed identity headers.
-- [ ] JWT validation against JWKS: algorithm allowlist, issuer, audience, expiry, key rotation. Tests for `alg: none` and key confusion.
+- [x] JWT validation against JWKS: algorithm allowlist, issuer, audience, expiry, key rotation. Tests for `alg: none` and key confusion.
 - [ ] OIDC login with PKCE, state and nonce, and encrypted session cookies. Tested against a local fake provider.
 - [ ] Policy engine: default deny, rules on user, group, path, method, time and network. A `test-policy` command.
 - [ ] mTLS to upstreams and optional client certificates, with certificate reload.

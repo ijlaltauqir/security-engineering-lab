@@ -31,3 +31,4 @@ projects/08-peek/demo/
 # the programs of zerogate, after "go build"
 projects/10-zerogate/zerogate
 projects/10-zerogate/echo
+projects/10-zerogate/fakeidp

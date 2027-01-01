@@ -59,7 +59,7 @@ func start(t *testing.T, upstream http.Handler, change func(*config.Config)) tes
 func startAt(t *testing.T, upstream string, change func(*config.Config)) testGate {
 	t.Helper()
 	cfg, err := config.Parse(strings.NewReader(fmt.Sprintf(
-		`{"routes": [{"host": %q, "upstream": %q}]}`, host, upstream)))
+		`{"without_login": true, "routes": [{"host": %q, "upstream": %q}]}`, host, upstream)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func startAt(t *testing.T, upstream string, change func(*config.Config)) testGat
 		t.Fatal(err)
 	}
 	log := &safeBuffer{}
-	server := NewServer(cfg, slog.New(slog.NewJSONHandler(log, nil)))
+	server := NewServer(t.Context(), cfg, slog.New(slog.NewJSONHandler(log, nil)))
 	go server.Serve(listener)
 	t.Cleanup(func() { server.Close() })
 	return testGate{t: t, addr: listener.Addr().String(), log: log}
@@ -139,6 +139,7 @@ type logLine struct {
 	Method  string
 	Host    string
 	Path    string
+	User    string
 	Status  int
 	MS      int
 	Removed []string

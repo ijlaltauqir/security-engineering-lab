@@ -1,5 +1,13 @@
 {
   "listen": "127.0.0.1:8600",
+  "tokens": {
+    "issuer": "http://127.0.0.1:9100",
+    "audience": "zerogate",
+    "keys_url": "http://127.0.0.1:9100/keys",
+    "algorithms": ["RS256", "ES256", "EdDSA"],
+    "refresh": "5m",
+    "stale_after": "1h"
+  },
   "routes": [
     {"host": "wiki.example.com", "upstream": "http://127.0.0.1:9001"},
     {"host": "shop.example.com", "upstream": "http://127.0.0.1:9002"}

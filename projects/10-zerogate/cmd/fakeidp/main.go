@@ -1,0 +1,29 @@
+// Command fakeidp is a small identity provider to try zerogate. It gives a token to everybody who asks,
+// for every name. So it is only for tests, and it only listens on this computer.
+//
+//	curl -s http://127.0.0.1:9100/token -d user=alice                     a token
+//	curl -s http://127.0.0.1:9100/token -d user=alice -d audience=shop    for another program
+//	curl -s http://127.0.0.1:9100/token -d user=alice -d seconds=-60      a token that is over
+//	curl -s http://127.0.0.1:9100/rotate -X POST                          a new key
+//	curl -s http://127.0.0.1:9100/keys                                    the public keys
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/fakeidp"
+)
+
+const listen = "127.0.0.1:9100"
+
+func main() {
+	server := &http.Server{
+		Addr:              listen,
+		Handler:           fakeidp.New("http://" + listen),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	log.Printf("fakeidp: listening on http://%s", listen)
+	log.Fatal(server.ListenAndServe())
+}

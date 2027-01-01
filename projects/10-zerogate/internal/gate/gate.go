@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/token"
 )
 
 const (
@@ -28,12 +29,14 @@ const (
 
 // Gate is the handler for all requests.
 type Gate struct {
-	upstreams map[string]*url.URL // by the public name
-	extra     []string            // more headers to remove
-	bodyBytes int64
-	total     time.Duration
-	transport http.RoundTripper
-	log       *slog.Logger
+	upstreams    map[string]*url.URL // by the public name
+	withoutLogin bool
+	tokens       *token.Verifier
+	extra        []string // more headers to remove
+	bodyBytes    int64
+	total        time.Duration
+	transport    http.RoundTripper
+	log          *slog.Logger
 }
 
 // New makes a Gate from checked settings.
@@ -42,12 +45,13 @@ func New(cfg config.Config, log *slog.Logger) *Gate {
 	for _, route := range cfg.Routes {
 		upstreams[route.Host] = route.Upstream.URL
 	}
-	return &Gate{
-		upstreams: upstreams,
-		extra:     cfg.RemoveHeaders,
-		bodyBytes: cfg.Limits.BodyBytes,
-		total:     cfg.Timeouts.Total.Duration,
-		log:       log,
+	gate := &Gate{
+		upstreams:    upstreams,
+		withoutLogin: cfg.WithoutLogin,
+		extra:        cfg.RemoveHeaders,
+		bodyBytes:    cfg.Limits.BodyBytes,
+		total:        cfg.Timeouts.Total.Duration,
+		log:          log,
 		// Not http.DefaultTransport. It has no limit for the time until an answer, and it obeys
 		// the variable HTTP_PROXY, so our requests could go to somebody else.
 		transport: &http.Transport{
@@ -60,13 +64,22 @@ func New(cfg config.Config, log *slog.Logger) *Gate {
 			DisableCompression:     true, // give the body on as it is
 		},
 	}
+	if !cfg.WithoutLogin {
+		gate.tokens = token.New(cfg.Tokens, log)
+	}
+	return gate
 }
 
-// NewServer puts the Gate into a server with limits. In net/http, most of them are off.
-func NewServer(cfg config.Config, log *slog.Logger) *http.Server {
+// NewServer puts the Gate into a server with limits. In net/http, most of them are off. Until ctx is
+// over, the keys for the tokens stay fresh.
+func NewServer(ctx context.Context, cfg config.Config, log *slog.Logger) *http.Server {
+	gate := New(cfg, log)
+	if !cfg.WithoutLogin {
+		go gate.tokens.Run(ctx)
+	}
 	header, total := cfg.Timeouts.Header.Duration, cfg.Timeouts.Total.Duration
 	return &http.Server{
-		Handler:             New(cfg, log),
+		Handler:             gate,
 		ReadHeaderTimeout:   header,
 		MaxHeaderBytes:      cfg.Limits.HeaderBytes,
 		MaxHeaderValueCount: cfg.Limits.HeaderCount,
@@ -85,6 +98,7 @@ type exchange struct {
 	id       string
 	started  time.Time
 	host     string
+	user     string // from a valid token, and never what somebody only says
 	status   int
 	removed  []string // the headers that the client must not send
 	problem  string
@@ -110,7 +124,15 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// headers that only the upstream should see.
 		refuse(w, ex, http.StatusNotImplemented, "this method is not possible")
 		return
-	case r.ContentLength > g.bodyBytes:
+	}
+	if !g.withoutLogin {
+		var err error
+		if ex.user, err = g.identify(r); err != nil {
+			refuseUser(w, ex, err)
+			return
+		}
+	}
+	if r.ContentLength > g.bodyBytes {
 		refuse(w, ex, http.StatusRequestEntityTooLarge, "the body is too large")
 		return
 	}
@@ -135,6 +157,12 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			ex.removed = removeSpoofed(pr.In.Header, pr.Out.Header, g.extra)
 			prepare(pr, upstream, public, ex.id)
+			if !g.withoutLogin {
+				pr.Out.Header.Set(userHeader, ex.user)
+				// The token was for us. If the upstream got it, it could come to the gate with it, and
+				// be this user at all other services.
+				pr.Out.Header.Del("Authorization")
+			}
 		},
 		ModifyResponse: func(answer *http.Response) error {
 			ex.status = answer.StatusCode
@@ -215,7 +243,7 @@ func (g *Gate) write(r *http.Request, ex *exchange) {
 	}
 	g.log.Log(context.Background(), level, "request",
 		"id", ex.id, "client", r.RemoteAddr, "method", r.Method, "host", ex.host, "path", r.URL.Path,
-		"status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
+		"user", ex.user, "status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
 		"removed", ex.removed, "problem", ex.problem)
 }
 

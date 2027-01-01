@@ -3,12 +3,18 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-const route = `{"host": "wiki.example.com", "upstream": "http://127.0.0.1:9001"}`
+const (
+	route = `{"host": "wiki.example.com", "upstream": "http://127.0.0.1:9001"}`
+
+	// Most tests here are not about the login.
+	open = `"without_login": true, `
+)
 
 func TestTheExampleWorks(t *testing.T) {
 	cfg, err := Load("../../examples/zerogate.json")
@@ -22,10 +28,15 @@ func TestTheExampleWorks(t *testing.T) {
 	if cfg.Limits != defaults().Limits || cfg.Timeouts != defaults().Timeouts {
 		t.Errorf("not the defaults: %+v, %+v", cfg.Limits, cfg.Timeouts)
 	}
+	tokens := defaults().Tokens
+	if !slices.Equal(cfg.Tokens.Algorithms, tokens.Algorithms) || cfg.Tokens.Refresh != tokens.Refresh ||
+		cfg.Tokens.StaleAfter != tokens.StaleAfter || cfg.WithoutLogin {
+		t.Errorf("not the defaults: %+v, %v", cfg.Tokens, cfg.WithoutLogin)
+	}
 }
 
 func TestDefaults(t *testing.T) {
-	cfg, err := Parse(strings.NewReader(`{"routes": [` + route + `], "timeouts": {"answer": "1500ms"}}`))
+	cfg, err := Parse(strings.NewReader(`{` + open + `"routes": [` + route + `], "timeouts": {"answer": "1500ms"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,21 +60,21 @@ func TestDefaults(t *testing.T) {
 }
 
 func TestGoodSettings(t *testing.T) {
-	shortest := `{"routes": [` + route + `]}`
+	shortest := `{` + open + `"routes": [` + route + `]}`
 	label := strings.Repeat("a", 63) + "."
 	longest := strings.Repeat(label, 3) + strings.Repeat("a", 61) // 253 letters, the limit of the DNS
 	for _, text := range []string{
 		shortest + strings.Repeat(" ", 1<<20-len(shortest)),
-		`{"routes": [{"host": "` + longest + `", "upstream": "http://127.0.0.1"}]}`,
-		`{"listen": "[::1]:8600", "routes": [` + route + `]}`,
-		`{"listen": "127.0.0.2:0", "routes": [` + route + `]}`,
-		`{"routes": [{"host": "localhost", "upstream": "https://wiki.internal.example/"}]}`,
-		`{"routes": [{"host": "a.b-c.example", "upstream": "http://[::1]:9001"}]}`,
-		`{"routes": [` + route + `], "remove_headers": ["x-company-user", "x-company-"]}`,
-		`{"routes": [` + route + `], "timeouts": {"answer": "60s", "connect": "60s"}}`,
-		`{"routes": [` + route + `], "timeouts": {"total": "1h"}}`,
-		`{"routes": [` + route + `], "limits": {"header_bytes": 1024, "header_count": 10, "body_bytes": 1}}`,
-		`{"routes": [` + route + `], "limits": {"header_bytes": 1048576, "header_count": 1000}}`,
+		`{` + open + `"routes": [{"host": "` + longest + `", "upstream": "http://127.0.0.1"}]}`,
+		`{` + open + `"listen": "[::1]:8600", "routes": [` + route + `]}`,
+		`{` + open + `"listen": "127.0.0.2:0", "routes": [` + route + `]}`,
+		`{` + open + `"routes": [{"host": "localhost", "upstream": "https://wiki.internal.example/"}]}`,
+		`{` + open + `"routes": [{"host": "a.b-c.example", "upstream": "http://[::1]:9001"}]}`,
+		`{` + open + `"routes": [` + route + `], "remove_headers": ["x-company-user", "x-company-"]}`,
+		`{` + open + `"routes": [` + route + `], "timeouts": {"answer": "60s", "connect": "60s"}}`,
+		`{` + open + `"routes": [` + route + `], "timeouts": {"total": "1h"}}`,
+		`{` + open + `"routes": [` + route + `], "limits": {"header_bytes": 1024, "header_count": 10, "body_bytes": 1}}`,
+		`{` + open + `"routes": [` + route + `], "limits": {"header_bytes": 1048576, "header_count": 1000}}`,
 	} {
 		if _, err := Parse(strings.NewReader(text)); err != nil {
 			t.Errorf("%.300s: %v", text, err)
@@ -73,18 +84,18 @@ func TestGoodSettings(t *testing.T) {
 
 func TestEveryMistakeIsAnError(t *testing.T) {
 	withRoute := func(host, upstream string) string {
-		return `{"routes": [{"host": "` + host + `", "upstream": "` + upstream + `"}]}`
+		return `{` + open + `"routes": [{"host": "` + host + `", "upstream": "` + upstream + `"}]}`
 	}
 	with := func(more string) string {
-		return `{"routes": [` + route + `], ` + more + `}`
+		return `{` + open + `"routes": [` + route + `], ` + more + `}`
 	}
 	const upstream = "http://127.0.0.1:9001"
 
 	for _, test := range []struct{ text, want string }{
 		// The form of the file.
 		{``, "EOF"},
-		{`{"routes": [` + route + `]`, "EOF"},
-		{`{"routes": [` + route + `]} {}`, "after top-level value"},
+		{`{` + open + `"routes": [` + route + `]`, "EOF"},
+		{`{` + open + `"routes": [` + route + `]} {}`, "after top-level value"},
 		{with(`"lisen": "127.0.0.1:1"`), `unknown object member name "lisen"`},
 		{with(`"Listen": "127.0.0.1:1"`), `unknown object member name "Listen"`},
 		{with(`"limits": {"body": 5}`), `unknown object member name "body"`},
@@ -92,19 +103,19 @@ func TestEveryMistakeIsAnError(t *testing.T) {
 		{with(`"limits": {"body_bytes": "5"}`), "/limits/body_bytes"},
 		{strings.Repeat(" ", 1<<20) + `{}`, "larger than 1048576 bytes"},
 
-		// Nobody is checked yet, so only this computer may come in.
-		{with(`"listen": "0.0.0.0:8600"`), "no login yet"},
-		{with(`"listen": "[::]:8600"`), "no login yet"},
-		{with(`"listen": "192.0.2.1:8600"`), "no login yet"},
+		// On the way from another computer, everybody could read the tokens.
+		{with(`"listen": "0.0.0.0:8600"`), "no TLS yet"},
+		{with(`"listen": "[::]:8600"`), "no TLS yet"},
+		{with(`"listen": "192.0.2.1:8600"`), "no TLS yet"},
 		{with(`"listen": ":8600"`), "an address and a port"},
 		{with(`"listen": "localhost:8600"`), "an address and a port"},
 		{with(`"listen": "127.0.0.1"`), "an address and a port"},
 		{with(`"listen": null`), "an address and a port"},
 
 		// Routes.
-		{`{}`, "at least one"},
-		{`{"routes": []}`, "at least one"},
-		{`{"routes": [` + route + `, ` + route + `]}`, `routes[1]: host: "wiki.example.com" is there twice`},
+		{`{` + open + `"routes": null}`, "at least one"},
+		{`{` + open + `"routes": []}`, "at least one"},
+		{`{` + open + `"routes": [` + route + `, ` + route + `]}`, `routes[1]: host: "wiki.example.com" is there twice`},
 		{withRoute("", upstream), "routes[0]: host"},
 		{withRoute("Wiki.example.com", upstream), "small letters"},
 		{withRoute("wiki.example.com:80", upstream), "without a port"},
@@ -113,8 +124,8 @@ func TestEveryMistakeIsAnError(t *testing.T) {
 		{withRoute("a..b", upstream), "small letters"},
 		{withRoute("-a.example", upstream), "small letters"},
 		{withRoute(strings.Repeat("a", 254), upstream), "small letters"},
-		{`{"routes": [{"host": "wiki.example.com"}]}`, "upstream: it is missing"},
-		{`{"routes": [{"host": "wiki.example.com", "upstream": null}]}`, "upstream: it is missing"},
+		{`{` + open + `"routes": [{"host": "wiki.example.com"}]}`, "upstream: it is missing"},
+		{`{` + open + `"routes": [{"host": "wiki.example.com", "upstream": null}]}`, "upstream: it is missing"},
 		{withRoute("a", ""), "http:// or https://"},
 		{withRoute("a", "127.0.0.1:9001"), "first path segment"},
 		{withRoute("a", "ftp://127.0.0.1"), "http:// or https://"},
@@ -128,7 +139,7 @@ func TestEveryMistakeIsAnError(t *testing.T) {
 		{withRoute("a", "http://a/app"), "no path"},
 		{withRoute("a", "http://a/?x=1"), "no path"},
 		{withRoute("a", "http://a?"), "no path"},
-		{withRoute("a", "http://a/#x"), "no path"},
+		{withRoute("a", "http://a/#x"), "'#'"},
 
 		// More headers.
 		{with(`"remove_headers": ["X-User"]`), `remove_headers[0]: "X-User"`},
@@ -172,7 +183,7 @@ func TestAPasswordIsNotInTheMessage(t *testing.T) {
 	for _, address := range []string{"127.0.0.1:9001", "a:x"} {
 		// Put together here, because secretsniff would find a whole URL with a password.
 		upstream := "http://me:" + password + "@" + address
-		_, err := Parse(strings.NewReader(`{"routes": [{"host": "a", "upstream": "` + upstream + `"}]}`))
+		_, err := Parse(strings.NewReader(`{` + open + `"routes": [{"host": "a", "upstream": "` + upstream + `"}]}`))
 		if err == nil || strings.Contains(err.Error(), password) {
 			t.Errorf("%s: %v", address, err)
 		}
@@ -181,7 +192,7 @@ func TestAPasswordIsNotInTheMessage(t *testing.T) {
 
 func TestLoadSaysWhichFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bad.json")
-	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"without_login": true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{
@@ -202,6 +213,94 @@ func TestValidPort(t *testing.T) {
 	} {
 		if ValidPort(port) != want {
 			t.Errorf("%q: %v", port, !want)
+		}
+	}
+}
+
+func TestTokens(t *testing.T) {
+	cfg, err := Parse(strings.NewReader(`{"routes": [` + route + `], "tokens": {
+		"issuer": "https://login.example.com", "audience": "zerogate",
+		"keys_url": "https://login.example.com/keys?v=2", "algorithms": ["ES256"], "refresh": "1m"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.Tokens
+	// The list in the file replaces the default, and does not only add to it.
+	if !slices.Equal(got.Algorithms, []string{"ES256"}) {
+		t.Errorf("algorithms: %q", got.Algorithms)
+	}
+	if got.Issuer != "https://login.example.com" || got.Audience != "zerogate" || cfg.WithoutLogin ||
+		got.KeysURL.String() != "https://login.example.com/keys?v=2" ||
+		got.Refresh.Duration != time.Minute || got.StaleAfter.Duration != time.Hour {
+		t.Errorf("tokens: %+v", got)
+	}
+}
+
+// A gate that lets everybody in must never be an accident.
+func TestNobodyForgetsTheLogin(t *testing.T) {
+	const (
+		issuer   = `"issuer": "https://login.example.com"`
+		audience = `"audience": "zerogate"`
+		keys     = `"keys_url": "https://login.example.com/keys"`
+		all      = issuer + ", " + audience + ", " + keys
+	)
+	parse := func(more string) error {
+		_, err := Parse(strings.NewReader(`{"routes": [` + route + `]` + more + `}`))
+		return err
+	}
+	tokens := func(text string) string { return `, "tokens": {` + text + `}` }
+
+	for _, more := range []string{
+		tokens(all),
+		tokens(all) + `, "without_login": false`,
+		tokens(all + `, "refresh": "1h", "stale_after": "24h"`),
+		tokens(all + `, "refresh": "1m", "stale_after": "61s"`),
+		tokens(issuer + ", " + audience + `, "keys_url": "http://127.0.0.1:9100/keys"`),
+		tokens(issuer + ", " + audience + `, "keys_url": "http://[::1]:9100/keys"`),
+		`, "without_login": true`,
+	} {
+		if err := parse(more); err != nil {
+			t.Errorf("%s: %v", more, err)
+		}
+	}
+	for _, test := range []struct{ more, want string }{
+		{``, "tokens: issuer: it is missing"},
+		{`, "without_login": false`, "tokens: issuer: it is missing"},
+		{`, "without_login": null`, "tokens: issuer: it is missing"},
+		{`, "without_login": "yes"`, "/without_login"},
+		{`, "tokens": null`, "tokens: issuer: it is missing"},
+		{tokens(audience + ", " + keys), "issuer: it is missing"},
+		{tokens(issuer + ", " + keys), "audience: it is missing"},
+		{tokens(issuer + ", " + audience), "keys_url: it is missing"},
+		{tokens(all) + `, "without_login": true`, "what is right?"},
+		{tokens(issuer) + `, "without_login": true`, "what is right?"},
+		{tokens(audience) + `, "without_login": true`, "what is right?"},
+		{tokens(keys) + `, "without_login": true`, "what is right?"},
+		{tokens(all + `, "key": "x"`), `unknown object member name "key"`},
+
+		// Who can change the keys on their way can be everybody.
+		{tokens(issuer + ", " + audience + `, "keys_url": "http://login.example.com/keys"`), "only possible for 127.0.0.1"},
+		{tokens(issuer + ", " + audience + `, "keys_url": "http://192.0.2.1/keys"`), "only possible for 127.0.0.1"},
+		{tokens(issuer + ", " + audience + `, "keys_url": "http://localhost/keys"`), "only possible for 127.0.0.1"},
+		{tokens(issuer + ", " + audience + `, "keys_url": "http://127.0.0.1.evil.example/"`), "only possible for 127.0.0.1"},
+		{tokens(issuer + ", " + audience + `, "keys_url": "file:///etc/keys"`), "http:// or https://"},
+		{tokens(issuer + ", " + audience + `, "keys_url": "https://a/keys#x"`), "'#'"},
+
+		// With these, the gate would need the secret of the provider, or nothing at all.
+		{tokens(all + `, "algorithms": ["none"]`), `algorithms[0]: "none" is not one of RS256, ES256, EdDSA`},
+		{tokens(all + `, "algorithms": ["RS256", "HS256"]`), `algorithms[1]: "HS256"`},
+		{tokens(all + `, "algorithms": ["rs256"]`), `algorithms[0]: "rs256"`},
+		{tokens(all + `, "algorithms": []`), "at least one"},
+		{tokens(all + `, "algorithms": null`), "at least one"},
+
+		{tokens(all + `, "refresh": "59s"`), "refresh: 59s"},
+		{tokens(all + `, "refresh": "61m"`), "refresh: 1h1m0s"},
+		{tokens(all + `, "stale_after": "5m"`), "stale_after: 5m0s is not between refresh"},
+		{tokens(all + `, "stale_after": "0s"`), "stale_after: 0s"},
+		{tokens(all + `, "stale_after": "24h1s"`), "stale_after: 24h0m1s"},
+	} {
+		if err := parse(test.more); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s:\n got %v\nwant %s", test.more, err, test.want)
 		}
 	}
 }
