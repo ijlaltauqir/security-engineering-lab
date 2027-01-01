@@ -8,7 +8,7 @@ attacker. *Zero trust* means that the network is no proof of anything: each requ
 if he may do this. zerogate is this somebody, for programs that have no login of their own.
 
 **It is not finished.** Today, it is a proxy that is hard to trick. A program must send a token with each request, and a person logs in with the browser. So the gate knows *who* somebody
-is. What is missing are rules about who may do what. These are the [next step](../../ROADMAP.md).
+is, and it has rules about who may do what. What no rule allows is forbidden. There is no TLS for the clients yet, so it only listens on this computer. This is the [next step](../../ROADMAP.md).
 
 ## Try it
 
@@ -34,17 +34,18 @@ zerogate: wiki.localhost goes to http://127.0.0.1:9001
 zerogate: shop.localhost goes to http://127.0.0.1:9002
 zerogate: only with a token from http://127.0.0.1:9100 for zerogate
 zerogate: or with a browser and a login at http://127.0.0.1:9100/authorize, good for 1h0m0s
+zerogate: what none of the 6 rules allows is forbidden
 ```
 
-Now open <http://wiki.localhost:8600/page> in a browser. You land at the provider. Say that you are `alice`, and you are back at the page that you wanted to see. The last line of it is `X-Zerogate-User: alice`.
-To log out, open <http://wiki.localhost:8600/.zerogate/logout>.
+Now open <http://wiki.localhost:8600/page> in a browser. You land at the provider. Say that you are `alice` from the group `staff`, and you are back at the page that you wanted to see. The last line of it is `X-Zerogate-User: alice`.
+At <http://wiki.localhost:8600/admin>, you may not come in. To log out, open <http://wiki.localhost:8600/.zerogate/logout>.
 
 A program has no browser, so it needs a token. Without one, it does not come in. So we get one for Alice, and then she tries to be `admin`:
 
 ```console
 $ curl -s http://127.0.0.1:8600/ -H 'Host: wiki.example.com'
-zerogate: this needs a token (request X4MLGBT3FMZKF6SLGPS56KTFFQ)
-$ token=$(curl -s http://127.0.0.1:9100/token -d user=alice)
+zerogate: this needs a token (request C7PN3M47ROSA6GRX67VNQBPAMJ)
+$ token=$(curl -s http://127.0.0.1:9100/token -d user=alice -d groups=staff)
 $ curl -s http://127.0.0.1:8600/ -H 'Host: wiki.example.com' -H "Authorization: Bearer $token" \
     -H 'X-Forwarded-User: admin' -H 'X-Zerogate-User: admin'
 GET /
@@ -54,11 +55,135 @@ User-Agent: curl/8.5.0
 X-Forwarded-For: 127.0.0.1
 X-Forwarded-Host: wiki.example.com
 X-Forwarded-Proto: http
-X-Zerogate-Request-Id: KXCCHPVUWJ42B6E4SOWQ6XSFDE
+X-Zerogate-Request-Id: G6YZT3IGUMEJ4DY425HI2DC3DC
 X-Zerogate-User: alice
 ```
 
 The lies are gone. The last five lines are from the gate, and the program behind it can believe them. This program is called the *upstream*.
+
+## Who may do what
+
+The rules are in the settings, at `policy`. These are three of the six in [`examples/zerogate.json`](examples/zerogate.json):
+
+```json
+{"name": "nobody else sees admin pages", "effect": "deny",
+ "users": ["*"], "hosts": ["*"], "paths": ["/admin"]},
+{"name": "contractors only read", "effect": "deny",
+ "groups": ["contractors"], "hosts": ["*"], "methods": ["POST", "PUT", "PATCH", "DELETE"]},
+{"name": "staff uses the shop at work", "effect": "allow",
+ "groups": ["staff"], "hosts": ["shop.example.com", "shop.localhost"],
+ "days": ["mon", "tue", "wed", "thu", "fri"], "hours": "08:00-18:00"}
+```
+
+For each request, also in the same session, the gate goes through the list from top to bottom. **The first rule that fits decides.** If none fits, the answer is no (*default deny*). A rule fits if all of its conditions are true, and in a list,
+one entry is enough. So the order is important, as in a firewall. The example begins with the admins, then `/admin` is closed for everybody else, and only then comes what the staff may do.
+
+| Name | Meaning |
+|---|---|
+| `name`, `effect` | The name for the log, and `allow` or `deny` |
+| `users` or `groups` | One of them must be there. `["*"]` in `users` is everybody who has logged in |
+| `hosts` | This must be there too. `["*"]` stands for all services |
+| `paths` | `/admin` stands for `/admin` and everything below it, such as `/admin/users`, but not for `/administrator` |
+| `methods` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. With `GET` alone, `HEAD` is not allowed |
+| `days`, `hours` | In the time zone from `policy.time_zone`. At `18:00`, it is over. For a night, take two rules |
+| `networks` | Such as `192.0.2.0/24`. This is the address of the connection, and never one from a header |
+
+Here is Carol, who is from the staff, but also a contractor, and then an admin. The admins may only come from one address, and `--interface` takes another one:
+
+```console
+$ get() { token=$(curl -s http://127.0.0.1:9100/token -d user=$1 -d "groups=$2"); }
+$ ask() { curl -s --path-as-is -H 'Host: wiki.example.com' -H "Authorization: Bearer $token" "$@"; }
+$ get carol 'staff contractors'
+$ ask http://127.0.0.1:8600/save | head -1
+GET /save
+$ ask http://127.0.0.1:8600/save -d x=1
+zerogate: you may not do this (request SIJAJKFH2SZJJ7OYCT6KV7CVG6)
+$ get root admins
+$ ask http://127.0.0.1:8600/admin | head -1
+GET /admin
+$ ask http://127.0.0.1:8600/admin --interface 127.0.0.2
+zerogate: you may not do this (request YI4QZISHUCZ7UWHDFN4GGADIRI)
+```
+
+The client does not learn which rule it was. The log says it:
+
+```console
+$ jq -c 'select(.msg == "request") | [.status, .user, .method, .path, .rule, .problem]' gate.log
+[200,"carol","GET","/save","staff uses the wiki",""]
+[403,"carol","POST","/save","contractors only read","the rule \"contractors only read\" forbids this"]
+[200,"root","GET","/admin","admins from the admin computer",""]
+[403,"root","GET","/admin","nobody else sees admin pages","the rule \"nobody else sees admin pages\" forbids this"]
+```
+
+### Two programs, one path
+
+The gate reads a path, and then the upstream reads it again. If they understand it differently, the rules were asked about the wrong page. Alice may see everything in `/help`, so she asks for `/help/..;/admin`.
+For Tomcat, this is the page `/admin`, because it deletes `;` and what comes after it. So the gate refuses each path that could have two meanings (400), and does not try to repair it:
+
+| In the path | The problem |
+|---|---|
+| `/../`, `/./`, also as `%2e%2e` | Many programs go one folder up |
+| `//` | Some programs make one `/` of it |
+| `%2F` and `\` or `%5C` | For some programs, this is the same as `/` |
+| `;` | Java programs delete the part behind it |
+| `%2561` | After one time it is `%61`, and after two times it is `a` |
+| A zero, a line break, bytes that are no UTF-8 | In C, a zero is the end of the text |
+| No `/` at the beginning | With `GET http:admin/users`, the path was empty for the gate, and the upstream got `GET admin/users` |
+
+I tried this with real programs: Express 5, Tomcat 10.1 and nginx 1.24. There was one rule that forbids `/admin`, and Alice sent 7231 strange paths. In the second column, I had switched these checks off in a copy:
+
+| Upstream | Paths that opened an admin page without the checks | With them |
+|---|---|---|
+| Express | 2 (`/ADMIN`, `/ADMIN/`) | 0 |
+| Tomcat | 231 | 0 |
+| nginx | 488 | 24, all of them like `/admin.x`, see the [limits](#limits) |
+
+The two of Express have another reason. For this program, large and small letters are the same. The gate cannot know this. So `allow` is strict and `deny` is not: a permission for `/docs` is not good for `/DOCS`, but if `/admin` is forbidden,
+`/ADMIN` is forbidden too.
+
+It is the same with the groups. If a token says nothing about them, we do not know if Alice is a contractor. So she gets nothing that needs a group, and what is forbidden for a group is also forbidden for her. Microsoft, for example, leaves the list out
+if somebody is in more than 200 groups. An unknown method like `post` or `FOO` is refused as well, because some programs take it for `POST` or `GET`.
+
+### Test the rules
+
+A mistake in a rule is a hole that nobody sees. So there is a command that asks the rules about requests from a file, and compares the answers with what you want. It starts no gate, and it does not need the password for the provider, so it also works in
+CI. What is in `usual` counts for each test that does not say something else:
+
+```json
+{
+  "usual": {"groups": [], "host": "wiki.example.com", "method": "GET", "path": "/",
+            "from": "127.0.0.1", "at": "2027-01-04T10:00:00+05:00"},
+  "tests": [
+    {"want": "allow", "user": "alice", "groups": ["staff"]},
+    {"want": "deny", "user": "alice", "groups": ["staff"], "path": "/help/..;/admin"}
+  ]
+}
+```
+
+```console
+$ go build ./cmd/zerogate
+$ ./zerogate test-policy --config examples/zerogate.json --tests examples/policy-tests.json 2>&1 | sed -n '1,4p; $p'
+ok     allow  alice GET wiki.example.com/: the rule "staff uses the wiki" allows this
+ok     allow  alice POST wiki.example.com/save: the rule "staff uses the wiki" allows this
+ok     allow  alice GET wiki.example.com/administrator: the rule "staff uses the wiki" allows this
+ok     deny   alice GET wiki.example.com/admin: the rule "nobody else sees admin pages" forbids this
+zerogate: the rules do what the tests want
+```
+
+In `order.json`, somebody has moved the rule for the staff to the top, because it is used most. Now the two rules with `deny` come too late:
+
+```console
+$ ./zerogate test-policy --config order.json --tests examples/policy-tests.json | grep WRONG
+zerogate: problems: 5
+WRONG  allow  alice GET wiki.example.com/admin: the rule "staff uses the wiki" allows this
+WRONG  allow  alice GET wiki.example.com/Admin/users: the rule "staff uses the wiki" allows this
+WRONG  allow  alice GET wiki.example.com/%61dmin/: the rule "staff uses the wiki" allows this
+WRONG  allow  carol POST wiki.example.com/save: the rule "staff uses the wiki" allows this
+WRONG  the rule "contractors only read" decides in no test
+```
+
+Each rule must decide in at least one test. So the command also finds a rule that can never do something, because another one always comes first, or because there is a wrong name in it. The exit code is 0 if everything is right, 1 if
+something is wrong, and 2 if it could not test.
 
 ## How a login in the browser works
 
@@ -172,7 +297,7 @@ nobody comes in (503). Without this end, who has the stolen key would only need 
 | **He sends too much** | Limits for the size and the number of headers, and for the body |
 
 This is `X_Zerogate_User` with a small program in Python (`wsgiref`) as the upstream. It prints `HTTP_X_ZEROGATE_USER`, first directly, and then
-through the gate:
+through the gate (with the rules of the example, this only works at work time):
 
 ```console
 $ curl -s http://127.0.0.1:9002/ -H 'X_Zerogate_User: admin'
@@ -184,7 +309,7 @@ user: alice
 
 ## Settings
 
-Everything has a default, but not `routes`, the first three of `tokens`, and what is in `login`. These are the values in [`examples/zerogate.json`](examples/zerogate.json):
+Everything has a default, but not `routes`, `policy`, the first three of `tokens`, and what is in `login`. These are the values in [`examples/zerogate.json`](examples/zerogate.json):
 
 | Name | Default | Meaning |
 |---|---|---|
@@ -195,13 +320,17 @@ Everything has a default, but not `routes`, the first three of `tokens`, and wha
 | `tokens.algorithms` | `["RS256", "ES256", "EdDSA"]` | More are not possible, but you can take some away |
 | `tokens.refresh` | `5m` | So often, the gate looks if the keys have changed |
 | `tokens.stale_after` | `1h` | If the provider does not answer for so long, nobody comes in |
+| `tokens.groups_claim` | `groups` | In this part of the token, the provider writes a list with the groups of the user. At some providers, it has another name, such as `roles` |
 | `login` | | Without it, only programs with a token can come in |
 | `login.client_id` | | Our name at the provider for logins (`aud` of an ID token). Take another one than in `tokens.audience`, then nobody can use one kind of token as the other one |
 | `login.secret_file` | | A file with our password at the provider. Most providers want one |
 | `login.authorize_url` | | Here, people log in. The rule for `http://` is the same as for the keys |
 | `login.token_url` | | Here, the gate asks who it was |
+| `login.scopes` | `[]` | What we want to know about somebody. Many providers say the groups only if we ask for `groups` |
 | `login.session` | | So long, a session is good, from `1m` to `24h`. Before the end, the gate does not notice that somebody has left the company |
-| `without_login` | `false` | With `true`, and without `tokens` and `login`, everybody can come in |
+| `policy.rules` | | Who may do what, see [above](#who-may-do-what) |
+| `policy.time_zone` | | Such as `Asia/Karachi`. It must be there if a rule has `days` or `hours` |
+| `without_login` | `false` | With `true`, and without `tokens`, `login` and `policy`, everybody can come in, and may do everything |
 | `routes` | | A list of a `host`, the public name, and its `upstream`, such as `http://127.0.0.1:9001` |
 | `remove_headers` | `[]` | More headers that a client must not send, in small letters. `x-company-` stands for all names that begin like this |
 | `limits.header_bytes` | `16384` | Size of all headers and the first line. `net/http` adds 4096 to this |
@@ -235,6 +364,18 @@ $ ./zerogate run --config forgotten.json
 zerogate: forgotten.json: tokens: issuer: it is missing. Without it, nobody can be checked
 ```
 
+And in the rules, each mistake is an error that would make a rule larger than it looks, or useless. In the first file, somebody has deleted the last group from the list. He means "nobody", but for a program, an empty list could
+also mean "I do not care who":
+
+```console
+$ ./zerogate run --config empty.json
+zerogate: empty.json: json: cannot unmarshal JSON array into Go policy.List[string] within "/policy/rules/3/groups": an empty list could mean everything or nothing, so this is not possible
+$ ./zerogate run --config host.json
+zerogate: host.json: policy: rules[3]: hosts[0]: "wikki.example.com": there is no route with this host
+$ ./zerogate run --config star.json
+zerogate: star.json: policy: rules[1]: paths[0]: "/admin/*": a '*' is not possible. A path always stands for everything below it, too
+```
+
 The password for the provider is not in the settings, because these are often in Git. And the file must be only for you:
 
 ```console
@@ -251,9 +392,9 @@ With Ctrl+C, the gate takes no new requests, and gives the open ones 8 seconds t
 | Status | Meaning |
 |---|---|
 | 302 | A browser without a session goes to the provider |
-| 400 | The request or its body is damaged, or a login did not work |
+| 400 | The request or its body is damaged, its path or method could have two meanings, or a login did not work |
 | 401 | There is no token and no session, or the token is not valid |
-| 403 | Another website has sent this request with the session of somebody |
+| 403 | The rules do not allow this, or another website has sent this request with the session of somebody |
 | 404 | This path begins with `/.zerogate/`, but there is no such page. All others are from the upstream |
 | 408 | The body came too slowly |
 | 413, 431 | The body is too large, or the headers are |
@@ -285,7 +426,7 @@ $ jq -c 'select(.msg == "request") | [.level, .status, .host, .user, .problem]' 
 ["WARN",502,"shop.example.com","alice","dial tcp 127.0.0.1:9002: connect: connection refused"]
 ```
 
-`user` is only there if the token was good. The second line is a warning although it worked, because Alice has sent a header that a client must not send. The names of such headers are in
+`user` is only there if the token was good, and `rule` says which rule has decided. The second line is a warning although it worked, because Alice has sent a header that a client must not send. The names of such headers are in
 `removed`. This is worth a look: a normal browser sends none of them. The values are not in the log, and also no tokens, no cookies, and not the part of the address after the `?`. For a login,
 there is the code in it.
 
@@ -303,8 +444,13 @@ $ jq -c 'select(.msg == "keys") | [.level, .known, .problem]' gate.log
 |---|---|
 | [`cmd/zerogate/main.go`](cmd/zerogate/main.go) | Command, start and stop |
 | [`internal/config/config.go`](internal/config/config.go) | Reads and checks the settings |
+| [`internal/policy/policy.go`](internal/policy/policy.go) | Asks the rules about one request |
+| [`internal/policy/rules.go`](internal/policy/rules.go) | How a rule looks in the settings, and the mistakes in it |
+| [`internal/policy/path.go`](internal/policy/path.go) | Finds paths that could have two meanings |
+| [`internal/policy/examples.go`](internal/policy/examples.go) | The command `test-policy` |
 | [`internal/gate/gate.go`](internal/gate/gate.go) | The way of one request: check, clean, give on, write the log |
 | [`internal/gate/identity.go`](internal/gate/identity.go) | Takes the token or the session from the request, and answers who has no good one |
+| [`internal/gate/permission.go`](internal/gate/permission.go) | Gives the request to the rules, and answers who may not do it |
 | [`internal/gate/pages.go`](internal/gate/pages.go) | The pages of the gate itself: the way back from the provider, and the logout |
 | [`internal/gate/headers.go`](internal/gate/headers.go) | The headers that a client must not send |
 | [`internal/gate/body.go`](internal/gate/body.go) | Remembers if a problem is the fault of the client or of the upstream |
@@ -328,7 +474,15 @@ sees that something is missing. A short answer that looks complete is worse than
 
 ## Limits
 
-- **There are no rules yet.** Each user can open every service, and one token is good for all of them.
+- **The rules see the host, the path and the method, but not what is in the request.** They do not see `?action=delete`, and no form. Rails and Laravel, for example, take a `POST` with `_method=DELETE` in the form for a `DELETE`. So do not forbid only `DELETE`.
+- **The gate does not know how the upstream finds its pages.** In nginx, `location /admin` is also good for `/admin.x`, and some programs show `/export` as `/export.json` too. On Windows, `/admin.` can be the same as `/admin`. If you forbid a path, test this with your
+  program. It is safer to allow only the paths that somebody needs.
+- **A good path can be refused.** GitLab needs `%2F` in some addresses, and old Java programs write `;jsessionid=` into them. These do not work behind the gate, and WebDAV does not work either, because of its methods.
+- **A wrong name in `users` or `groups` is no error**, because the gate does not know which names exist. Only a test for this rule can find it, if the name in the test is right.
+- **The groups in a session are from the login.** Who leaves the group of the admins can use it until the session is over, so `session` should be short. With a token, it is the same until the token is over.
+- **The groups must be in the token itself.** Some providers only say them at another address (*UserInfo*), and the gate does not ask there. Then it knows no groups, and the log says so. A token with more than 8192 bytes is refused, so who is in very many groups may
+  not come in at all.
+- **`users` compares with `sub`.** At many providers this is a long number, so groups are easier to read.
 - **A stolen token works until it is over, and a stolen session too.** The gate cannot take them back, because it remembers nothing. The logout only deletes the cookie in this browser. So tokens should be good for
   some minutes only, and `session` should be short. To end all sessions at once, start the gate again.
 - **After a restart, everybody must log in again**, because there is a new key. For the same reason, two gates cannot share their sessions.
@@ -351,7 +505,7 @@ sees that something is missing. A short answer that looks complete is worse than
 - **WebSocket does not work**, because it needs `Upgrade`. A tunnel would also have no timeout, and nobody would check what goes through it.
 - **A download that needs longer than `total` breaks off.** One clock for everything is simple, but it is not right for large files.
 - **The number of connections has no limit**, and one client can use all of them. This comes with the task about rate limits.
-- **The path goes on as it is**, also with `..` and `%2F`. Today, nothing depends on it. The rules will need one clear path.
+- **With `without_login`, there are no rules**, and the path goes on as it is, also with `..` and `%2F`.
 - **A part of the query can disappear.** `ReverseProxy` deletes parameters that are not correct, such as `a=%zz` or `a=1;b=2`, because two programs could understand them differently.
 - **Some attacks are not in the log.** `net/http` refuses a damaged request (400) or too many headers (431) before the gate sees it.
 
@@ -364,6 +518,9 @@ sees that something is missing. A short answer that looks complete is worse than
 The tests speak to a real gate on a port of this computer, with bytes and not with the HTTP client of Go, because this one refuses to send what an attacker sends. They need no internet.
 The tests for the tokens make false ones on purpose. They also check the examples in the standards (RFC 7515 and RFC 8037), because a test with only my own signatures would have my own misunderstandings. Some of them
 need one hour, but on a clock that jumps (`testing/synctest`).
+
+The rules have tests for each condition, always with `allow` and with `deny`. One test sends about 7000 strange paths through a real gate, and looks if the upstream gets the same path that the rules have seen. The rules of the example are
+tested with `policy-tests.json`, in CI too.
 
 The tests for the login speak to the fake provider. This one is strict: it takes a code only once, and only with the right verifier, secret and address. Not in the tests, but tried by hand: a login in Chromium, also with
 [`oidc-provider`](https://github.com/panva/node-oidc-provider) 9.16.4, which other people have written, and with all three algorithms.

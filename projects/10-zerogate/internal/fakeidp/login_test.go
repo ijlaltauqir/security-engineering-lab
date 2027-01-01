@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -94,12 +95,37 @@ func TestTheWholeLogin(t *testing.T) {
 	}
 }
 
+// As at a real provider, the groups are only for a program that asks for them.
+func TestGroupsNeedAScope(t *testing.T) {
+	p := withClient()
+	for scope, want := range map[string]string{
+		"openid": "<nil>", "openid email": "<nil>", "openid groups": "[staff]", "groups openid": "[staff]",
+	} {
+		answer := send(p, "POST", "/authorize", changed(wanted(), "scope", scope), url.Values{"user": {"alice"}, "groups": {"staff"}}, "")
+		back, err := url.Parse(answer.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		answer = send(p, "POST", "/token", nil, url.Values{"grant_type": {"authorization_code"},
+			"code": {back.Query().Get("code")}, "redirect_uri": {callback}, "code_verifier": {verifier}}, "a:b")
+		var got map[string]any
+		if err := json.Unmarshal(answer.Body.Bytes(), &got); err != nil || answer.Code != 200 {
+			t.Fatalf("%s: status %d, error %v", scope, answer.Code, err)
+		}
+		data, err := base64.RawURLEncoding.DecodeString(strings.Split(got["id_token"].(string), ".")[1])
+		var claims map[string]any
+		if err != nil || json.Unmarshal(data, &claims) != nil || fmt.Sprint(claims["groups"]) != want {
+			t.Errorf("%s: %s, and not %s", scope, data, want)
+		}
+	}
+}
+
 // The tests of the gate are only worth something if this provider really checks these things.
 func TestTheProviderIsStrict(t *testing.T) {
 	p := withClient()
 	for name, value := range map[string]string{
 		"client_id": "unknown", "redirect_uri": "http://evil.example/", "response_type": "token",
-		"scope": "", "code_challenge": "", "code_challenge_method": "plain",
+		"scope": "groups", "code_challenge": "", "code_challenge_method": "plain",
 	} {
 		for _, method := range []string{"GET", "POST"} {
 			answer := send(p, method, "/authorize", changed(wanted(), name, value), nil, "")

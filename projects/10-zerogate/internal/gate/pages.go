@@ -41,7 +41,8 @@ func (g *Gate) ownPage(w http.ResponseWriter, r *http.Request, ex *exchange, sit
 			refuseUser(w, ex, errOtherSite)
 			return
 		}
-		ex.user, _ = g.login.User(r, site.Host) // for the log, and nobody is also fine
+		who, _ := g.login.Who(r, site.Host) // for the log, and nobody is also fine
+		ex.user = who.User
 		g.login.Logout(w)
 		io.WriteString(w, "zerogate: you are logged out of "+site.Host+"\n")
 		ex.done(http.StatusOK)

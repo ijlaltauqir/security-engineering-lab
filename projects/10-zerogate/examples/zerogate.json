@@ -6,13 +6,63 @@
     "keys_url": "http://127.0.0.1:9100/keys",
     "algorithms": ["RS256", "ES256", "EdDSA"],
     "refresh": "5m",
-    "stale_after": "1h"
+    "stale_after": "1h",
+    "groups_claim": "groups"
   },
   "login": {
     "client_id": "zerogate-login",
     "authorize_url": "http://127.0.0.1:9100/authorize",
     "token_url": "http://127.0.0.1:9100/token",
+    "scopes": ["groups"],
     "session": "1h"
+  },
+  "policy": {
+    "time_zone": "Asia/Karachi",
+    "rules": [
+      {
+        "name": "admins from the admin computer",
+        "effect": "allow",
+        "groups": ["admins"],
+        "hosts": ["*"],
+        "networks": ["127.0.0.1/32"]
+      },
+      {
+        "name": "nobody else sees admin pages",
+        "effect": "deny",
+        "users": ["*"],
+        "hosts": ["*"],
+        "paths": ["/admin"]
+      },
+      {
+        "name": "contractors only read",
+        "effect": "deny",
+        "groups": ["contractors"],
+        "hosts": ["*"],
+        "methods": ["POST", "PUT", "PATCH", "DELETE"]
+      },
+      {
+        "name": "staff uses the wiki",
+        "effect": "allow",
+        "groups": ["staff"],
+        "hosts": ["wiki.example.com", "wiki.localhost"]
+      },
+      {
+        "name": "staff uses the shop at work",
+        "effect": "allow",
+        "groups": ["staff"],
+        "hosts": ["shop.example.com", "shop.localhost"],
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "hours": "08:00-18:00"
+      },
+      {
+        "name": "everybody reads the help",
+        "effect": "allow",
+        "users": ["*"],
+        "hosts": ["wiki.example.com", "wiki.localhost"],
+        "paths": ["/help"],
+        "methods": ["GET", "HEAD"]
+      }
+    ]
   },
   "routes": [
     {"host": "wiki.example.com", "upstream": "http://127.0.0.1:9001"},

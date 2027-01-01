@@ -140,6 +140,7 @@ type logLine struct {
 	Host    string
 	Path    string
 	User    string
+	Rule    string
 	Status  int
 	MS      int
 	Removed []string

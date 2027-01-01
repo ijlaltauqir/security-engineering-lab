@@ -3,6 +3,48 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-01: 10 zerogate, what no rule allows is forbidden
+
+**Built:** zerogate now knows who may do what. The rules are a list in the settings. They can ask for the user, his groups, the service, the path, the method, the time and the network. There is also a command, `zerogate test-policy`, which asks the
+rules about requests from a file. The groups come from the token, and the fake provider can give some. There are 159 tests in Go, before there were 132.
+
+**Main idea:** the answer is no until a rule says yes. This is *default deny*. So a mistake, or something that I have forgotten, closes a door and does not open one. The first rule that fits decides, as in a firewall. I have also thought about "a deny always wins",
+as in the cloud of Amazon. But then I could not write "only the admins see `/admin`, and the staff sees everything else" in a simple way.
+
+**How it works:** after the login, `decide` in `permission.go` gives the request to `Decide` in `policy.go`. It goes through the list, and `fits` checks all conditions of a rule. `rules.go` reads the rules from the settings and refuses the ones with a mistake, and
+`examples.go` is the command for the tests. It uses the same `Decide`, so a test cannot say something else than the gate.
+
+**Security point:** the gate reads a path, and then the program behind it reads it again. If they do not understand it in the same way, the rules were asked about the wrong page. `/help/..;/admin` is something in `/help` for the gate, but Tomcat opens
+`/admin`. I do not repair such paths, I refuse them (`path.go`). The other point is what to do if the gate does not know something. If a token says nothing about groups, Alice could be a contractor or not. So rules that allow do not fit, and rules that
+forbid do fit. It is the same with `/ADMIN`.
+
+**Mistakes, found by trying it:**
+
+- I did not want to believe my own list of tricks, so I took three real programs: Express, Tomcat and nginx. I forbade `/admin`, and sent 7231 strange paths. Without the checks, Alice came to an admin page 2, 231 and 488 times. With them, 0, 0 and 24 times. The
+  24 are all like `/admin.x`. In nginx, `location /admin` means every name that begins like this, and the gate cannot know it. This is in the README now.
+- For Go, `GET http:admin/users` is a correct request. I thought that the gate would not know the host. But it did, and the path was empty, so no rule for `/admin` would fit. I looked at what the upstream gets without the check, and it was `GET admin/users`. So a
+  path must begin with `/`.
+- I also tried `oidc-provider`, a provider of other people, in Chromium. The login with groups works, but only with one change in its settings. Normally, it does not write the groups into the token. Then Alice could only read the help, and the log said why.
+- My test with somebody in 200 groups failed, because the token was larger than 8192 bytes, and the gate takes no such token. I left this limit, and wrote it down.
+- `zerogate test-policy` should work in CI. But reading the settings also read the file with the password for the provider, and this must never be in CI. So now only the gate reads it.
+
+Two traps I saw before. In Go, a list that is missing becomes `[]` in JSON. So in the cookie of the session, "we do not know the groups" would become "he is in no group". Now there is an extra field for it. And a browser throws away a cookie with more than 4096 bytes,
+so the session has only the groups that a rule names.
+
+I broke the new code in 389 small ways, and the tests noticed 378. One gap was real: nobody tested a session that is still too large for a cookie, and now there is a test. The others make no difference, or are errors that cannot happen.
+
+**What does not work:** the gate does not see what is in a form or after the `?`. Who leaves the group of the admins can use it until the session is over. Some good addresses are refused, for example the ones of GitLab with `%2F`. And there is no TLS yet, so the gate
+still only listens on this computer.
+
+**Can you explain it?**
+1. Alice may see `/help`, and `/admin` is forbidden. She sends `/help/..;/admin`. What does the gate see, what does Tomcat see, and why is a 400 better than repairing the path?
+2. A token has no list of groups. Why does a rule with `deny` for contractors fit, and a rule with `allow` for the staff not? What could an attacker do if both did not fit?
+3. `"groups": []` in a rule is an error, and the gate does not start. What are the two things that it could mean, and which one is dangerous in a rule with `allow`?
+
+**Try it yourself:** in `projects/10-zerogate`, copy `examples/zerogate.json` to `/tmp/mine.json`, and move the rule "staff uses the wiki" to the top. What can Alice do now? First say it, and then ask
+`go run ./cmd/zerogate test-policy --config /tmp/mine.json --tests examples/policy-tests.json`. Why does it also say that "contractors only read" decides in no test? Then put it back, and write a new rule: Bob may change pages in the wiki, but only on Saturday. Write
+two tests for it first, one for Saturday and one for Sunday, and look how they fail.
+
 ## 2027-01-01: 10 zerogate, a login in the browser
 
 **Built:** people can now log in to zerogate with a browser, and not only programs with a token. Who has no session goes to the identity provider, logs in there, and comes back to the page that he wanted to see. This is

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/login"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/token"
 )
 
@@ -20,11 +21,11 @@ var (
 
 // identify finds out who sends a request, or says why it is nobody. A program sends a token, and a
 // browser sends the cookie of its session.
-func (g *Gate) identify(r *http.Request, name string) (user string, err error) {
+func (g *Gate) identify(r *http.Request, name string) (policy.Person, error) {
 	headers := r.Header["Authorization"]
 	// The next program could take the other one.
 	if len(headers) > 1 {
-		return "", errors.New("there is more than one Authorization header")
+		return policy.Person{}, errors.New("there is more than one Authorization header")
 	}
 	if len(headers) == 1 {
 		if scheme, text, _ := strings.Cut(headers[0], " "); strings.EqualFold(scheme, "Bearer") {
@@ -33,18 +34,19 @@ func (g *Gate) identify(r *http.Request, name string) (user string, err error) {
 		}
 	}
 	if g.login == nil {
-		return "", errNoToken
+		return policy.Person{}, errNoToken
 	}
-	if user, err = g.login.User(r, name); err != nil {
-		return "", err
+	who, err := g.login.Who(r, name)
+	if err != nil {
+		return policy.Person{}, err
 	}
 	// The browser adds the cookie alone, also if the page of somebody else sends a form to us. With
 	// SameSite, this stops for other websites, but not for other hosts of the same domain, or for
 	// another port. So we also ask the browser where the request is from.
 	if g.crossOrigin.Check(r) != nil {
-		return "", fmt.Errorf("%w with the session of %q", errOtherSite, user)
+		return policy.Person{}, fmt.Errorf("%w with the session of %q", errOtherSite, who.User)
 	}
-	return user, nil
+	return who, nil
 }
 
 // refuseUser answers somebody whom we do not know. The reason is only for the log: who tries false

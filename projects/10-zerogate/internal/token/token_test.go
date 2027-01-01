@@ -11,12 +11,14 @@ import (
 	"encoding/json/v2"
 	"encoding/pem"
 	"math/big"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/fakeidp"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 )
 
 func encode(data []byte) string {
@@ -314,8 +316,8 @@ func TestVerifyLogin(t *testing.T) {
 		return fakeidp.Sign(ecKey, head("ES256"), with(all, changes))
 	}
 	for name, changes := range map[string]map[string]any{"a text": nil, "a list": {"aud": []string{"gate"}}} {
-		if user, err := v.VerifyLogin(sign(changes), "gate", "n-1"); user != "alice" || err != nil {
-			t.Errorf("%s: %q, %v", name, user, err)
+		if who, err := v.VerifyLogin(sign(changes), "gate", "n-1"); who.User != "alice" || err != nil {
+			t.Errorf("%s: %+v, %v", name, who, err)
 		}
 	}
 	for name, test := range map[string]struct {
@@ -334,15 +336,63 @@ func TestVerifyLogin(t *testing.T) {
 		"another provider": {map[string]any{"iss": "https://evil.example"}, "n-1", "is from"},
 		"no user":          {map[string]any{"sub": nil}, "n-1", "does not say who"},
 	} {
-		user, err := v.VerifyLogin(sign(test.changes), "gate", test.nonce)
-		if user != "" || err == nil || !strings.Contains(err.Error(), test.want) {
-			t.Errorf("%s: %q, %v", name, user, err)
+		who, err := v.VerifyLogin(sign(test.changes), "gate", test.nonce)
+		if !reflect.DeepEqual(who, policy.Person{}) || err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s: %+v, %v", name, who, err)
 		}
 	}
 	// The other direction: an ID token is not for programs.
 	refused(t, v, "an ID token", sign(nil), `the token is for ["gate"]`)
 	parts := strings.Split(sign(nil), ".")
-	if user, err := v.VerifyLogin(parts[0]+"."+parts[1]+".", "gate", "n-1"); user != "" || err == nil {
-		t.Errorf("without a signature: %q, %v", user, err)
+	if who, err := v.VerifyLogin(parts[0]+"."+parts[1]+".", "gate", "n-1"); who.User != "" || err == nil {
+		t.Errorf("without a signature: %+v, %v", who, err)
 	}
+}
+
+// "In no group" and "we do not know" are different things, because a rule can forbid something for a group.
+func TestGroups(t *testing.T) {
+	v, _, _ := start()
+	known := func(names ...string) policy.Person {
+		return policy.Person{User: "alice", Groups: append([]string{}, names...)}
+	}
+	unknown := policy.Person{User: "alice", GroupsUnknown: true}
+	check := func(name string, changes map[string]any, want policy.Person) {
+		t.Helper()
+		// The same for a program with a token, and for a login in a browser.
+		got, err := v.Verify(fakeidp.Sign(ecKey, head("ES256"), with(alice(), changes)))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, and not %+v, error %v", name, got, want, err)
+		}
+		changes = with(with(alice(), changes), map[string]any{"aud": "gate", "nonce": "n-1"})
+		got, err = v.VerifyLogin(fakeidp.Sign(ecKey, head("ES256"), changes), "gate", "n-1")
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s, with a login: %+v, and not %+v, error %v", name, got, want, err)
+		}
+	}
+	check("two", map[string]any{"groups": []string{"staff", "Köln "}}, known("staff", "Köln "))
+	check("an empty list", map[string]any{"groups": []string{}}, known())
+	check("another name", map[string]any{"Groups": []string{"staff"}, "roles": []string{"staff"}}, unknown)
+	for name, value := range map[string]any{
+		// With more than 200 groups, Microsoft Entra ID writes no list, but an address with the list.
+		"nothing":  nil,
+		"a text":   "staff,contractors",
+		"a number": 7,
+		"mixed":    []any{"staff", 7},
+		"an object": map[string]any{
+			"staff": true,
+		},
+	} {
+		check(name, map[string]any{"groups": value}, unknown)
+	}
+	v.groupsClaim = "https://example.com/roles"
+	check("a long name", map[string]any{"groups": []string{"x"}, "https://example.com/roles": []string{"staff"}}, known("staff"))
+
+	const start = `{"iss":"` + issuer + `","aud":"zerogate","sub":"alice","exp":9999999999,`
+	v.groupsClaim = "groups"
+	got, err := v.Verify(fakeidp.SignText(ecKey, `{"alg":"ES256","kid":"ES256"}`, start+`"groups":null}`))
+	if err != nil || !reflect.DeepEqual(got, unknown) {
+		t.Errorf("null: %+v, error %v", got, err)
+	}
+	refused(t, v, "two lists", fakeidp.SignText(ecKey, `{"alg":"ES256","kid":"ES256"}`,
+		start+`"groups":["contractors"],"groups":["staff"]}`), "duplicate")
 }

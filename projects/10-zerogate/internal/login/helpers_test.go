@@ -12,6 +12,7 @@ import (
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/fakeidp"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/token"
 )
 
@@ -41,11 +42,12 @@ func start(t *testing.T, change func(*config.Login)) (*Login, *fakeidp.Provider)
 		Redirects: []string{wiki.Origin + CallbackPath, shop.Origin + CallbackPath}})
 	tokens := token.New(config.Tokens{
 		Issuer: issuer, Audience: "zerogate", KeysURL: config.URL{URL: parse(t, server.URL+"/keys")},
-		Algorithms: []string{"ES256"},
-		Refresh:    config.Duration{Duration: 5 * time.Minute},
-		StaleAfter: config.Duration{Duration: time.Hour},
+		Algorithms:  []string{"ES256"},
+		Refresh:     config.Duration{Duration: 5 * time.Minute},
+		StaleAfter:  config.Duration{Duration: time.Hour},
+		GroupsClaim: "groups",
 	}, slog.New(slog.DiscardHandler))
-	return New(cfg, tokens), provider
+	return New(cfg, tokens, []string{"staff", "admins"}), provider
 }
 
 func parse(t *testing.T, address string) *url.URL {
@@ -122,8 +124,13 @@ func (b *browser) finish(address string) (user, next string, err error) {
 	return user, w.Result().Header.Get("Location"), err
 }
 
+func (b *browser) who() (policy.Person, error) {
+	return b.login.Who(b.request(b.site.Origin+"/"), b.site.Host)
+}
+
 func (b *browser) user() (string, error) {
-	return b.login.User(b.request(b.site.Origin+"/"), b.site.Host)
+	who, err := b.who()
+	return who.User, err
 }
 
 // refused checks that an address from the provider gives an error, and no session.

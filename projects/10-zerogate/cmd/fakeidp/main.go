@@ -2,6 +2,7 @@
 // for every name. So it is only for tests, and it only listens on this computer.
 //
 //	curl -s http://127.0.0.1:9100/token -d user=alice                     a token
+//	curl -s http://127.0.0.1:9100/token -d user=alice -d groups="a b"     with groups
 //	curl -s http://127.0.0.1:9100/token -d user=alice -d audience=shop    for another program
 //	curl -s http://127.0.0.1:9100/token -d user=alice -d seconds=-60      a token that is over
 //	curl -s http://127.0.0.1:9100/rotate -X POST                          a new key

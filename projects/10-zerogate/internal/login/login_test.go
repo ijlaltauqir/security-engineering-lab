@@ -4,15 +4,18 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 )
 
 func TestLogin(t *testing.T) {
@@ -81,6 +84,60 @@ func TestTheAddressOfTheProvider(t *testing.T) {
 	if login.authorizeURL.RawQuery != "tenant=7&state=x" {
 		t.Errorf("the address from the settings has changed: %s", login.authorizeURL)
 	}
+}
+
+// The groups are for the rules. The session remembers only the ones that a rule names.
+func TestTheSessionKnowsTheGroups(t *testing.T) {
+	try := func(scopes []string, form string) policy.Person {
+		t.Helper()
+		login, _ := start(t, func(cfg *config.Login) { cfg.Scopes = scopes })
+		b := open(t, login, wiki)
+		address := b.begin("/")
+		if got, want := parse(t, address).Query().Get("scope"), strings.Join(append([]string{"openid"}, scopes...), " "); got != want {
+			t.Errorf("the scope is %q, and not %q", got, want)
+		}
+		if _, _, err := b.finish(b.logIn(address, form)); err != nil {
+			t.Fatal(err)
+		}
+		who, err := b.who()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return who
+	}
+	known := func(names ...string) policy.Person {
+		return policy.Person{User: "alice", Groups: append([]string{}, names...)}
+	}
+	many := strings.Repeat("another-group-with-a-long-name+", 130)
+	for name, test := range map[string]struct {
+		scopes []string
+		form   string
+		want   policy.Person
+	}{
+		"two":         {[]string{"groups"}, "user=alice&groups=staff+admins", known("staff", "admins")},
+		"very many":   {[]string{"groups"}, "user=alice&groups=" + many + "admins", known("admins")},
+		"none":        {[]string{"email", "groups"}, "user=alice&groups=", known()},
+		"no rule":     {[]string{"groups"}, "user=alice&groups=other", known()},
+		"not asked":   {nil, "user=alice&groups=staff", policy.Person{User: "alice", Groups: []string{}, GroupsUnknown: true}},
+		"only a mail": {[]string{"email"}, "user=alice&groups=staff", policy.Person{User: "alice", Groups: []string{}, GroupsUnknown: true}},
+	} {
+		if got := try(test.scopes, test.form); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("%s: %+v, and not %+v", name, got, test.want)
+		}
+	}
+}
+
+// If even these groups are too many, this must be an error, and not a login that the browser forgets.
+func TestTooManyGroupsForACookie(t *testing.T) {
+	login, _ := start(t, func(cfg *config.Login) { cfg.Scopes = []string{"groups"} })
+	names := []string{}
+	for i := range 130 {
+		names = append(names, fmt.Sprintf("a-group-with-a-long-name-%03d", i))
+	}
+	login.groups = names
+	b := open(t, login, wiki)
+	back := b.logIn(b.begin("/"), "user=alice&groups="+strings.Join(names, "+"))
+	b.refused("too many groups", back, "a browser takes only 4096")
 }
 
 // Login CSRF: the attacker logs in with his own name, but does not open the last address. He sends it
@@ -171,7 +228,7 @@ func TestEverythingEnds(t *testing.T) {
 
 		w := httptest.NewRecorder()
 		ends := time.Now().Add(time.Hour)
-		if err := login.cookies.put(w, sessionCookie, wiki.Host, session{"alice", ends}); err != nil {
+		if err := login.cookies.put(w, sessionCookie, wiki.Host, session{policy.Person{User: "alice"}, ends}); err != nil {
 			t.Fatal(err)
 		}
 		b.take(w.Result())

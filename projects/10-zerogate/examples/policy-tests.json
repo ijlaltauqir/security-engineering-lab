@@ -1,0 +1,35 @@
+{
+  "usual": {
+    "groups": [],
+    "host": "wiki.example.com",
+    "method": "GET",
+    "path": "/",
+    "from": "127.0.0.1",
+    "at": "2027-01-04T10:00:00+05:00"
+  },
+  "tests": [
+    {"want": "allow", "user": "alice", "groups": ["staff"]},
+    {"want": "allow", "user": "alice", "groups": ["staff"], "method": "POST", "path": "/save"},
+    {"want": "allow", "user": "alice", "groups": ["staff"], "path": "/administrator"},
+    {"want": "deny", "user": "alice", "groups": ["staff"], "path": "/admin"},
+    {"want": "deny", "user": "alice", "groups": ["staff"], "path": "/Admin/users"},
+    {"want": "deny", "user": "alice", "groups": ["staff"], "path": "/%61dmin/"},
+    {"want": "deny", "user": "alice", "groups": ["staff"], "path": "/help/../admin"},
+    {"want": "deny", "user": "alice", "groups": ["staff"], "path": "/help/..;/admin"},
+
+    {"want": "allow", "user": "root", "groups": ["admins"], "path": "/admin/users"},
+    {"want": "deny", "user": "root", "groups": ["admins"], "path": "/admin/users", "from": "192.0.2.7"},
+
+    {"want": "allow", "user": "carol", "groups": ["staff", "contractors"]},
+    {"want": "deny", "user": "carol", "groups": ["staff", "contractors"], "method": "POST", "path": "/save"},
+    {"want": "deny", "user": "carol", "groups": ["staff", "contractors"], "method": "post", "path": "/save"},
+
+    {"want": "allow", "user": "alice", "groups": ["staff"], "host": "shop.example.com"},
+    {"want": "deny", "user": "alice", "groups": ["staff"], "host": "shop.example.com", "at": "2027-01-04T18:00:00+05:00"},
+    {"want": "deny", "user": "alice", "groups": ["staff"], "host": "shop.example.com", "at": "2027-01-03T10:00:00+05:00"},
+
+    {"want": "allow", "user": "bob", "path": "/help/start"},
+    {"want": "deny", "user": "bob"},
+    {"want": "deny", "user": "bob", "groups": null}
+  ]
+}

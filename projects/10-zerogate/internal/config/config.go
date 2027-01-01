@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 )
 
 const (
@@ -31,14 +33,15 @@ var algorithms = []string{"RS256", "ES256", "EdDSA"}
 
 // Config is what the settings file says, after all checks.
 type Config struct {
-	Listen        string   `json:"listen"`
-	WithoutLogin  bool     `json:"without_login"`
-	Tokens        Tokens   `json:"tokens"`
-	Login         *Login   `json:"login"` // nil if there is no login for browsers
-	Routes        []Route  `json:"routes"`
-	RemoveHeaders []string `json:"remove_headers"`
-	Limits        Limits   `json:"limits"`
-	Timeouts      Timeouts `json:"timeouts"`
+	Listen        string        `json:"listen"`
+	WithoutLogin  bool          `json:"without_login"`
+	Tokens        Tokens        `json:"tokens"`
+	Login         *Login        `json:"login"` // nil if there is no login for browsers
+	Policy        policy.Policy `json:"policy"`
+	Routes        []Route       `json:"routes"`
+	RemoveHeaders []string      `json:"remove_headers"`
+	Limits        Limits        `json:"limits"`
+	Timeouts      Timeouts      `json:"timeouts"`
 }
 
 // Route sends all requests for one public name to one upstream, the program behind the gate.
@@ -55,7 +58,8 @@ type Tokens struct {
 	Algorithms []string `json:"algorithms"` // everything else is refused
 	Refresh    Duration `json:"refresh"`    // so often, we look if the keys are still the same
 	// If we cannot reach the provider for so long, the keys that we have are not good any more.
-	StaleAfter Duration `json:"stale_after"`
+	StaleAfter  Duration `json:"stale_after"`
+	GroupsClaim string   `json:"groups_claim"` // here, the provider writes the groups of the user
 }
 
 // Login is for people with a browser. All of it must be in the file, but not SecretFile.
@@ -64,11 +68,13 @@ type Login struct {
 	SecretFile   string `json:"secret_file"`   // our password at the provider, if it wants one
 	AuthorizeURL URL    `json:"authorize_url"` // here, people log in
 	TokenURL     URL    `json:"token_url"`     // here, the gate asks who it was
+	// What we want to know, and not only who it is. Many providers say the groups only if we ask.
+	Scopes []string `json:"scopes"`
 	// After this time, the browser must go to the provider again. Until then, the gate does not notice
 	// that somebody may not come in any more. So there is no default: somebody must decide this.
 	Session Duration `json:"session"`
 
-	Secret string `json:"-"` // from SecretFile, and never from the settings
+	Secret string `json:"-"` // from SecretFile by Load, and never from the settings
 }
 
 // Limits are about size.
@@ -114,9 +120,10 @@ func defaults() Config {
 	return Config{
 		Listen: "127.0.0.1:8600",
 		Tokens: Tokens{
-			Algorithms: slices.Clone(algorithms),
-			Refresh:    Duration{5 * time.Minute},
-			StaleAfter: Duration{time.Hour},
+			Algorithms:  slices.Clone(algorithms),
+			Refresh:     Duration{5 * time.Minute},
+			StaleAfter:  Duration{time.Hour},
+			GroupsClaim: "groups",
 		},
 		Limits: Limits{HeaderBytes: 16 << 10, HeaderCount: 100, BodyBytes: 10 << 20},
 		Timeouts: Timeouts{
@@ -129,8 +136,21 @@ func defaults() Config {
 	}
 }
 
-// Load reads and checks a settings file.
+// Load reads and checks a settings file, and the file with our password.
 func Load(path string) (Config, error) {
+	cfg, err := LoadWithoutSecret(path)
+	if err != nil || cfg.Login == nil || cfg.Login.SecretFile == "" {
+		return cfg, err
+	}
+	if cfg.Login.Secret, err = readSecret(cfg.Login.SecretFile); err != nil {
+		return Config{}, fmt.Errorf("%s: login: secret_file: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// LoadWithoutSecret is enough to test the rules. This also happens in places where the password should
+// never be, such as CI.
+func LoadWithoutSecret(path string) (Config, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return Config{}, err
@@ -143,7 +163,7 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Parse reads settings, and fills in the defaults for what is not there.
+// Parse reads settings, and fills in the defaults for what is not there. It opens no other file.
 func Parse(r io.Reader) (Config, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxFileBytes+1))
 	if err != nil {
@@ -184,6 +204,11 @@ func (c *Config) check() error {
 		}
 		seen[route.Host] = true
 	}
+	if !c.WithoutLogin {
+		if err := c.Policy.Check(c.Hosts()); err != nil {
+			return fmt.Errorf("policy: %w", err)
+		}
+	}
 	for i, name := range c.RemoveHeaders {
 		if !headerName.MatchString(name) {
 			return fmt.Errorf("remove_headers[%d]: %q: use small letters, digits and '-'", i, name)
@@ -198,12 +223,22 @@ func (c *Config) check() error {
 	return nil
 }
 
+// Hosts are the names of all services.
+func (c *Config) Hosts() []string {
+	hosts := make([]string, 0, len(c.Routes))
+	for _, route := range c.Routes {
+		hosts = append(hosts, route.Host)
+	}
+	return hosts
+}
+
 // checkLogin makes sure that a gate without a login is never an accident. Who forgets "tokens", or
 // deletes it by mistake, gets an error, and not an open door.
 func (c *Config) checkLogin() error {
 	if c.WithoutLogin {
-		if c.Tokens.Issuer != "" || c.Tokens.Audience != "" || c.Tokens.KeysURL.URL != nil || c.Login != nil {
-			return errors.New("without_login: there are also tokens or a login, so what is right?")
+		if c.Tokens.Issuer != "" || c.Tokens.Audience != "" || c.Tokens.KeysURL.URL != nil || c.Login != nil ||
+			c.Policy.Rules != nil {
+			return errors.New("without_login: there are also tokens, a login or rules, so what is right?")
 		}
 		return nil
 	}
@@ -236,6 +271,8 @@ var (
 	hostName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 	// With a '-' at the end, it stands for all names that begin like this.
 	headerName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	// From OAuth (RFC 6749): all visible letters of ASCII, but not '"' and '\'.
+	scopeName = regexp.MustCompile(`^[!#-\[\]-~]+$`)
 )
 
 func (r Route) check() error {
@@ -273,6 +310,9 @@ func (t Tokens) check() error {
 	if t.Refresh.Duration < time.Minute || t.Refresh.Duration > maxTimeout {
 		return fmt.Errorf("refresh: %s is not between 1m0s and %s", t.Refresh, maxTimeout)
 	}
+	if t.GroupsClaim == "" {
+		return errors.New("groups_claim: it is empty")
+	}
 	// If it was shorter, there would be a time without keys before each refresh.
 	if t.StaleAfter.Duration <= t.Refresh.Duration || t.StaleAfter.Duration > maxStale {
 		return fmt.Errorf("stale_after: %s is not between refresh and %s", t.StaleAfter, maxStale)
@@ -280,7 +320,7 @@ func (t Tokens) check() error {
 	return nil
 }
 
-func (l *Login) check() (err error) {
+func (l *Login) check() error {
 	if l.ClientID == "" {
 		return errors.New("client_id: it is missing")
 	}
@@ -295,9 +335,9 @@ func (l *Login) check() (err error) {
 	if l.Session.Duration < time.Minute || l.Session.Duration > maxSession {
 		return fmt.Errorf("session: %s is not between 1m0s and %s", l.Session, maxSession)
 	}
-	if l.SecretFile != "" {
-		if l.Secret, err = readSecret(l.SecretFile); err != nil {
-			return fmt.Errorf("secret_file: %w", err)
+	for i, scope := range l.Scopes {
+		if !scopeName.MatchString(scope) {
+			return fmt.Errorf("scopes[%d]: %q: this must be one word", i, scope)
 		}
 	}
 	return nil

@@ -17,6 +17,7 @@ import (
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/login"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/token"
 )
 
@@ -34,6 +35,7 @@ type Gate struct {
 	withoutLogin bool
 	tokens       *token.Verifier
 	login        *login.Login // nil if there is no login for browsers
+	policy       policy.Policy
 	crossOrigin  http.CrossOriginProtection
 	extra        []string // more headers to remove
 	bodyBytes    int64
@@ -51,6 +53,7 @@ func New(cfg config.Config, log *slog.Logger) *Gate {
 	gate := &Gate{
 		upstreams:    upstreams,
 		withoutLogin: cfg.WithoutLogin,
+		policy:       cfg.Policy,
 		extra:        cfg.RemoveHeaders,
 		bodyBytes:    cfg.Limits.BodyBytes,
 		total:        cfg.Timeouts.Total.Duration,
@@ -71,7 +74,7 @@ func New(cfg config.Config, log *slog.Logger) *Gate {
 		gate.tokens = token.New(cfg.Tokens, log)
 	}
 	if cfg.Login != nil {
-		gate.login = login.New(*cfg.Login, gate.tokens)
+		gate.login = login.New(*cfg.Login, gate.tokens, cfg.Policy.Groups())
 	}
 	return gate
 }
@@ -105,6 +108,7 @@ type exchange struct {
 	started  time.Time
 	host     string
 	user     string // from a valid token or session, and never what somebody only says
+	rule     string // the rule that has decided, if there was one
 	status   int
 	removed  []string // the headers that the client must not send
 	problem  string
@@ -143,8 +147,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !g.withoutLogin {
-		var err error
-		ex.user, err = g.identify(r, name)
+		who, err := g.identify(r, name)
 		if errors.Is(err, login.ErrNobody) && login.IsPage(r) {
 			if err != login.ErrNobody {
 				ex.problem = err.Error() // he can log in again, but a false cookie is worth a warning
@@ -154,6 +157,13 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			refuseUser(w, ex, err)
+			return
+		}
+		ex.user = who.User
+		decision := g.decide(r, name, who)
+		ex.rule = decision.Rule
+		if !decision.Allowed {
+			refuseDecision(w, ex, decision)
 			return
 		}
 	}
@@ -270,7 +280,7 @@ func (g *Gate) write(r *http.Request, ex *exchange) {
 	}
 	g.log.Log(context.Background(), level, "request",
 		"id", ex.id, "client", r.RemoteAddr, "method", r.Method, "host", ex.host, "path", r.URL.Path,
-		"user", ex.user, "status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
+		"user", ex.user, "rule", ex.rule, "status", ex.status, "ms", time.Since(ex.started).Milliseconds(),
 		"removed", ex.removed, "problem", ex.problem)
 }
 

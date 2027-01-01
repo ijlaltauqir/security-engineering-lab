@@ -21,13 +21,14 @@ import (
 
 const (
 	exitOK     = 0
-	exitFailed = 1 // it could not run, or could not stop properly
+	exitFailed = 1 // it could not run, or could not stop properly, or a test is wrong
 	exitUsage  = 2 // wrong command or wrong settings, so it did not start
 
 	// After Ctrl+C, open requests have this time to finish. Docker kills after 10 seconds.
 	stopTime = 8 * time.Second
 
-	usage = "usage: zerogate run --config FILE"
+	usage = "usage: zerogate run --config FILE\n" +
+		"       zerogate test-policy --config FILE --tests FILE"
 )
 
 func main() {
@@ -41,22 +42,69 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	say := func(format string, values ...any) {
 		fmt.Fprintf(stderr, "zerogate: "+format+"\n", values...)
 	}
-	if len(args) == 0 || args[0] != "run" {
+	command := ""
+	if len(args) > 0 {
+		command = args[0]
+	}
+	testing := command == "test-policy"
+	if command != "run" && !testing {
 		fmt.Fprintln(stderr, usage)
 		return exitUsage
 	}
-	flags := flag.NewFlagSet("run", flag.ContinueOnError)
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() { fmt.Fprintln(stderr, usage) }
 	path := flags.String("config", "", "the settings file")
+	tests := ""
+	if testing {
+		flags.StringVar(&tests, "tests", "", "the file with the tests")
+	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return exitUsage
 	}
-	if *path == "" || flags.NArg() > 0 {
+	if *path == "" || flags.NArg() > 0 || (testing && tests == "") {
 		flags.Usage()
 		return exitUsage
 	}
-	cfg, err := config.Load(*path)
+	if testing {
+		return testPolicy(*path, tests, stdout, say)
+	}
+	return runGate(ctx, *path, stdout, say)
+}
+
+// testPolicy asks the rules in the settings about the requests in another file. It starts no gate.
+func testPolicy(path, tests string, stdout io.Writer, say func(string, ...any)) int {
+	cfg, err := config.LoadWithoutSecret(path)
+	if err != nil {
+		say("%v", err)
+		return exitUsage
+	}
+	if cfg.WithoutLogin {
+		say("%s: there is no login, so there are no rules", path)
+		return exitUsage
+	}
+	file, err := os.Open(tests)
+	if err != nil {
+		say("%v", err)
+		return exitUsage
+	}
+	defer file.Close()
+	problems, err := cfg.Policy.Test(cfg.Hosts(), file, stdout)
+	if err != nil {
+		say("%s: %v", tests, err)
+		return exitUsage
+	}
+	if problems > 0 {
+		say("problems: %d", problems)
+		return exitFailed
+	}
+	say("the rules do what the tests want")
+	return exitOK
+}
+
+// runGate works until ctx is over.
+func runGate(ctx context.Context, path string, stdout io.Writer, say func(string, ...any)) int {
+	cfg, err := config.Load(path)
 	if err != nil {
 		say("%v", err)
 		return exitUsage
@@ -80,6 +128,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if cfg.Login != nil {
 			say("or with a browser and a login at %s, good for %s", cfg.Login.AuthorizeURL, cfg.Login.Session)
 		}
+		say("what none of the %d rules allows is forbidden", len(cfg.Policy.Rules))
 	}
 	return serve(ctx, server, listener, stopTime, say)
 }

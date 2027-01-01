@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -21,13 +22,15 @@ type Client struct {
 // grant is what the provider remembers about a code.
 type grant struct {
 	user, client, redirect, nonce, challenge string
+	groups                                   []string // nil if the program did not ask for them
 	ends                                     time.Time
 }
 
 const loginPage = `<!doctype html><meta charset="utf-8"><title>fakeidp</title>
 <h1>Fake login</h1><p>There is no password here. Who do you want to be?</p>
-<form method="post"><input name="user" value="alice" autofocus> <button>Log in</button>
-<button name="deny" value="yes">Refuse</button></form>
+<form method="post"><p>Name: <input name="user" value="alice" autofocus>
+Groups: <input name="groups" value="staff"></p>
+<button>Log in</button> <button name="deny" value="yes">Refuse</button></form>
 `
 
 // Register makes a client known. This is a part of the setup, before the first request.
@@ -57,7 +60,8 @@ func (p *Provider) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "fakeidp: I do not know this program, or not this redirect_uri", http.StatusBadRequest)
 		return
 	}
-	if query.Get("response_type") != "code" || query.Get("scope") != "openid" ||
+	scopes := strings.Fields(query.Get("scope"))
+	if query.Get("response_type") != "code" || !slices.Contains(scopes, "openid") ||
 		query.Get("code_challenge_method") != "S256" || query.Get("code_challenge") == "" {
 		http.Error(w, "fakeidp: this must be a login with a code and PKCE", http.StatusBadRequest)
 		return
@@ -71,12 +75,16 @@ func (p *Provider) authorize(w http.ResponseWriter, r *http.Request) {
 	if r.PostFormValue("deny") != "" {
 		answer.Set("error", "access_denied")
 	} else {
-		code := rand.Text()
-		p.codes[code] = grant{
+		given := grant{
 			user: r.PostFormValue("user"), client: client.ID, redirect: query.Get("redirect_uri"),
 			nonce: query.Get("nonce"), challenge: query.Get("code_challenge"),
 			ends: time.Now().Add(time.Minute),
 		}
+		if slices.Contains(scopes, "groups") {
+			given.groups = strings.Fields(r.PostFormValue("groups"))
+		}
+		code := rand.Text()
+		p.codes[code] = given
 		answer.Set("code", code)
 	}
 	w.Header().Set("Location", query.Get("redirect_uri")+"?"+answer.Encode())
@@ -108,11 +116,15 @@ func (p *Provider) redeem(w http.ResponseWriter, r *http.Request) {
 		given.challenge != encode(hash[:]):
 		reply(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant"})
 	default:
+		claims := map[string]any{"aud": id, "nonce": given.nonce}
+		if given.groups != nil {
+			claims["groups"] = given.groups
+		}
 		reply(w, http.StatusOK, map[string]any{
 			"token_type":   "Bearer",
 			"expires_in":   300,
 			"access_token": p.Token(given.user, nil),
-			"id_token":     p.Token(given.user, map[string]any{"aud": id, "nonce": given.nonce}),
+			"id_token":     p.Token(given.user, claims),
 		})
 	}
 }

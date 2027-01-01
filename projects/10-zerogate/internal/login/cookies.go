@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -18,6 +19,8 @@ const (
 	prefix        = "__Host-zerogate-"
 	sessionCookie = prefix + "session"
 	attemptCookie = prefix + "login"
+
+	maxCookieBytes = 4096 // a browser throws a larger one away, and says nothing
 )
 
 var errNoCookie = errors.New("the browser did not send the cookie")
@@ -52,8 +55,12 @@ func (j jar) put(w http.ResponseWriter, name, host string, value any) error {
 	if err != nil {
 		return err
 	}
-	sealed := j.aead.Seal(nil, nil, data, []byte(name+" "+host))
-	setCookie(w, name, base64.RawURLEncoding.EncodeToString(sealed), 0)
+	text := base64.RawURLEncoding.EncodeToString(j.aead.Seal(nil, nil, data, []byte(name+" "+host)))
+	// Without this error, the browser would come back without the cookie, and go in circles.
+	if size := len(name) + len(text); size > maxCookieBytes {
+		return fmt.Errorf("the cookie has %d bytes, and a browser takes only %d", size, maxCookieBytes)
+	}
+	setCookie(w, name, text, 0)
 	return nil
 }
 

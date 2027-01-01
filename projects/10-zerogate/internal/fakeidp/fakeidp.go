@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -97,6 +98,9 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if seconds, err := strconv.Atoi(r.PostFormValue("seconds")); err == nil {
 			claims["exp"] = time.Now().Unix() + int64(seconds)
+		}
+		if groups := r.PostForm["groups"]; groups != nil { // also if it is empty: then he is in no group
+			claims["groups"] = strings.Fields(groups[0])
 		}
 		io.WriteString(w, p.Token(r.PostFormValue("user"), claims))
 	default:

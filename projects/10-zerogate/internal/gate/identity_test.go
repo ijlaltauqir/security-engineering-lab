@@ -9,6 +9,7 @@ import (
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/fakeidp"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 )
 
 // startWithLogin runs a gate that only lets in who has a token of the fake provider.
@@ -25,6 +26,11 @@ func withTokens(cfg *config.Config, keysURL string) {
 	cfg.Tokens.Issuer = "https://login.example.com"
 	cfg.Tokens.Audience = "zerogate"
 	cfg.Tokens.KeysURL = config.URL{URL: mustParse(keysURL)}
+	cfg.Tokens.GroupsClaim = "groups"
+	// Most tests are not about the rules, so here everybody may do everything.
+	cfg.Policy = policy.Policy{Rules: []policy.Rule{
+		{Name: "all", Effect: "allow", Users: []string{"*"}, Hosts: []string{"*"}},
+	}}
 }
 
 func bearer(token string) string {
@@ -54,7 +60,7 @@ func TestTheUpstreamLearnsWhoItIs(t *testing.T) {
 		if values, ok := got.Header["Authorization"]; ok || strings.Contains(strings.Join(values, ""), token) {
 			t.Errorf("the upstream got the token: %q", values)
 		}
-		if line := gate.requests(1)[0]; line.User != "alice" || line.Problem != "" {
+		if line := gate.requests(1)[0]; line.User != "alice" || line.Rule != "all" || line.Problem != "" {
 			t.Errorf("the log says %+v", line)
 		}
 		if strings.Contains(gate.log.String(), token[len(token)-20:]) {

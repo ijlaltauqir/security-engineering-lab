@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 )
 
 const (
@@ -27,19 +28,21 @@ const (
 
 // Verifier checks the tokens of one provider that are made for us.
 type Verifier struct {
-	issuer     string
-	audience   string
-	algorithms []string
-	keys       *source
+	issuer      string
+	audience    string
+	algorithms  []string
+	groupsClaim string
+	keys        *source
 }
 
 // New makes a Verifier from checked settings. It has no keys before Run or the first token.
 func New(cfg config.Tokens, log *slog.Logger) *Verifier {
 	return &Verifier{
-		issuer:     cfg.Issuer,
-		audience:   cfg.Audience,
-		algorithms: cfg.Algorithms,
-		keys:       newSource(cfg, log),
+		issuer:      cfg.Issuer,
+		audience:    cfg.Audience,
+		algorithms:  cfg.Algorithms,
+		groupsClaim: cfg.GroupsClaim,
+		keys:        newSource(cfg, log),
 	}
 }
 
@@ -65,6 +68,8 @@ type claims struct {
 	Nonce     string   `json:"nonce"`
 	Expires   float64  `json:"exp"`
 	NotBefore float64  `json:"nbf"`
+
+	person policy.Person // the subject and his groups
 }
 
 // audience is a list, or only one text.
@@ -79,27 +84,27 @@ func (a *audience) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, (*[]string)(a))
 }
 
-// Verify gives the user if everything is right. The errors are for the log, and not for the client.
-func (v *Verifier) Verify(text string) (user string, err error) {
+// Verify says who it is if everything is right. The errors are for the log, and not for the client.
+func (v *Verifier) Verify(text string) (policy.Person, error) {
 	said, err := v.read(text, v.audience)
-	return said.Subject, err
+	return said.person, err
 }
 
 // VerifyLogin checks an ID token. This is the answer of the provider to one login that we have sent to
 // him with this nonce. So a token of another login is not good, also if everything else in it is right.
-func (v *Verifier) VerifyLogin(text, clientID, nonce string) (user string, err error) {
+func (v *Verifier) VerifyLogin(text, clientID, nonce string) (policy.Person, error) {
 	said, err := v.read(text, clientID)
 	if err != nil {
-		return "", err
+		return policy.Person{}, err
 	}
 	// Who else is in the list could have got this token too, and we do not know him.
 	if len(said.Audience) != 1 {
-		return "", fmt.Errorf("the token is also for others: %.100q", said.Audience)
+		return policy.Person{}, fmt.Errorf("the token is also for others: %.100q", said.Audience)
 	}
 	if nonce == "" || said.Nonce != nonce {
-		return "", errors.New("the token is from another login (nonce)")
+		return policy.Person{}, errors.New("the token is from another login (nonce)")
 	}
-	return said.Subject, nil
+	return said.person, nil
 }
 
 // read gives what the provider says to this audience. With an error, it gives nothing.
@@ -142,7 +147,23 @@ func (v *Verifier) read(text, audience string) (claims, error) {
 	if err := v.checkClaims(said, audience, time.Now()); err != nil {
 		return claims{}, err
 	}
+	// The name of this claim is different at each provider, so it cannot be in the struct.
+	var all map[string]jsontext.Value
+	if err := decode(parts[1], &all); err != nil {
+		return claims{}, fmt.Errorf("claims: %w", err)
+	}
+	said.person = readPerson(said.Subject, all[v.groupsClaim])
 	return said, nil
+}
+
+// readPerson gives no error if it cannot read the groups. Some providers leave them out if somebody is in
+// too many, and the rules know what to do with a person whose groups nobody knows.
+func readPerson(user string, groups jsontext.Value) policy.Person {
+	var names []string
+	if err := json.Unmarshal(groups, &names); err != nil || names == nil {
+		return policy.Person{User: user, GroupsUnknown: true}
+	}
+	return policy.Person{User: user, Groups: names}
 }
 
 func (v *Verifier) checkHeader(head header) error {

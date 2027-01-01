@@ -14,6 +14,8 @@ const (
 
 	// Most tests here are not about the login.
 	open = `"without_login": true, `
+
+	rules = `"policy": {"rules": [{"name": "all", "effect": "allow", "users": ["*"], "hosts": ["*"]}]}`
 )
 
 func TestTheExampleWorks(t *testing.T) {
@@ -35,6 +37,56 @@ func TestTheExampleWorks(t *testing.T) {
 	}
 	if cfg.Login == nil || cfg.Login.Session.Duration != time.Hour || cfg.Login.Secret != "" {
 		t.Errorf("login: %+v", cfg.Login)
+	}
+	if len(cfg.Policy.Rules) != 6 || cfg.Policy.TimeZone.String() != "Asia/Karachi" ||
+		cfg.Tokens.GroupsClaim != tokens.GroupsClaim || !slices.Equal(cfg.Login.Scopes, []string{"groups"}) {
+		t.Errorf("policy: %+v", cfg.Policy)
+	}
+}
+
+// The rules of the example do what its tests say. This is also a test for the command in CI.
+func TestTheRulesOfTheExample(t *testing.T) {
+	cfg, err := Load("../../examples/zerogate.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests, err := os.Open("../../examples/policy-tests.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tests.Close()
+	var out strings.Builder
+	if problems, err := cfg.Policy.Test(cfg.Hosts(), tests, &out); problems != 0 || err != nil {
+		t.Errorf("%d problems, error %v\n%s", problems, err, &out)
+	}
+}
+
+func TestPolicy(t *testing.T) {
+	parse := func(more string) error {
+		_, err := Parse(strings.NewReader(`{"routes": [` + route + `], ` + goodTokens + more + `}`))
+		return err
+	}
+	rule := func(text string) string { return `, "policy": {"rules": [{"name": "a", ` + text + `}]}` }
+	if err := parse(rule(`"effect": "deny", "groups": ["staff"], "hosts": ["wiki.example.com"]`)); err != nil {
+		t.Error(err)
+	}
+	for _, test := range []struct{ more, want string }{
+		// Who forgets the rules gets an error, and not an open gate.
+		{``, "policy: rules: there must be at least one"},
+		{`, "policy": null`, "policy: rules: there must be at least one"},
+		{`, "policy": {"rules": []}`, "policy: rules: there must be at least one"},
+		{`, "policy": {"rule": []}`, `unknown object member name "rule"`},
+		{rule(`"effect": "allow", "users": ["*"], "hosts": ["*"], "path": ["/x"]`), `unknown object member name "path"`},
+		{rule(`"effect": "allow", "users": ["*"], "hosts": ["shop.example.com"]`), "policy: rules[0]: hosts[0]"},
+		{rule(`"effect": "allow", "users": [], "hosts": ["*"]`), "an empty list"},
+	} {
+		if err := parse(test.more); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s:\n got %v\nwant %s", test.more, err, test.want)
+		}
+	}
+	_, err := Parse(strings.NewReader(`{` + open + `"routes": [` + route + `], ` + rules + `}`))
+	if err == nil || !strings.Contains(err.Error(), "what is right?") {
+		t.Errorf("without_login and rules: %v", err)
 	}
 }
 
@@ -221,9 +273,10 @@ func TestValidPort(t *testing.T) {
 }
 
 func TestTokens(t *testing.T) {
-	cfg, err := Parse(strings.NewReader(`{"routes": [` + route + `], "tokens": {
+	cfg, err := Parse(strings.NewReader(`{` + rules + `, "routes": [` + route + `], "tokens": {
 		"issuer": "https://login.example.com", "audience": "zerogate",
-		"keys_url": "https://login.example.com/keys?v=2", "algorithms": ["ES256"], "refresh": "1m"}}`))
+		"keys_url": "https://login.example.com/keys?v=2", "algorithms": ["ES256"], "refresh": "1m",
+		"groups_claim": "roles"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +287,7 @@ func TestTokens(t *testing.T) {
 	}
 	if got.Issuer != "https://login.example.com" || got.Audience != "zerogate" || cfg.WithoutLogin ||
 		got.KeysURL.String() != "https://login.example.com/keys?v=2" ||
-		got.Refresh.Duration != time.Minute || got.StaleAfter.Duration != time.Hour {
+		got.Refresh.Duration != time.Minute || got.StaleAfter.Duration != time.Hour || got.GroupsClaim != "roles" {
 		t.Errorf("tokens: %+v", got)
 	}
 }
@@ -260,9 +313,8 @@ func TestNobodyForgetsTheLogin(t *testing.T) {
 		tokens(all + `, "refresh": "1m", "stale_after": "61s"`),
 		tokens(issuer + ", " + audience + `, "keys_url": "http://127.0.0.1:9100/keys"`),
 		tokens(issuer + ", " + audience + `, "keys_url": "http://[::1]:9100/keys"`),
-		`, "without_login": true`,
 	} {
-		if err := parse(more); err != nil {
+		if err := parse(", " + rules + more); err != nil {
 			t.Errorf("%s: %v", more, err)
 		}
 	}
@@ -296,6 +348,8 @@ func TestNobodyForgetsTheLogin(t *testing.T) {
 		{tokens(all + `, "algorithms": []`), "at least one"},
 		{tokens(all + `, "algorithms": null`), "at least one"},
 
+		{tokens(all + `, "groups_claim": ""`), "groups_claim: it is empty"},
+		{tokens(all + `, "groups_claim": null`), "groups_claim: it is empty"},
 		{tokens(all + `, "refresh": "59s"`), "refresh: 59s"},
 		{tokens(all + `, "refresh": "61m"`), "refresh: 1h1m0s"},
 		{tokens(all + `, "stale_after": "5m"`), "stale_after: 5m0s is not between refresh"},
@@ -318,8 +372,11 @@ const (
 )
 
 func parseLogin(parts ...string) (Config, error) {
-	return Parse(strings.NewReader(`{"routes": [` + route + `], ` + goodTokens + `, "login": {` +
-		strings.Join(parts, ", ") + `}}`))
+	return Parse(strings.NewReader(withLogin(parts...)))
+}
+
+func withLogin(parts ...string) string {
+	return `{` + rules + `, "routes": [` + route + `], ` + goodTokens + `, "login": {` + strings.Join(parts, ", ") + `}}`
 }
 
 func TestLogin(t *testing.T) {
@@ -332,13 +389,14 @@ func TestLogin(t *testing.T) {
 		got.TokenURL.String() != "http://127.0.0.1:9100/token" {
 		t.Errorf("login: %+v", got)
 	}
-	for _, good := range []string{"1m", "24h"} {
-		if _, err := parseLogin(client, authorize, tokenURL, `"session": "`+good+`"`); err != nil {
+	for _, good := range []string{`"session": "1m"`, `"session": "24h"`, length + `, "scopes": []`,
+		length + `, "scopes": ["groups", "https://example.com/groups.read", "!#~"]`} {
+		if _, err := parseLogin(client, authorize, tokenURL, good); err != nil {
 			t.Errorf("%s: %v", good, err)
 		}
 	}
 	// Without it, only programs with a token can come in.
-	cfg, err = Parse(strings.NewReader(`{"routes": [` + route + `], ` + goodTokens + `, "login": null}`))
+	cfg, err = Parse(strings.NewReader(`{` + rules + `, "routes": [` + route + `], ` + goodTokens + `, "login": null}`))
 	if err != nil || cfg.Login != nil {
 		t.Errorf("login: %+v, error %v", cfg.Login, err)
 	}
@@ -355,6 +413,11 @@ func TestLogin(t *testing.T) {
 		{[]string{client, authorize, tokenURL, `"session": "59s"`}, "login: session: 59s"},
 		{[]string{client, authorize, tokenURL, `"session": "24h1s"`}, "login: session: 24h0m1s"},
 		{[]string{client, authorize, tokenURL, `"session": "-1h"`}, "login: session: -1h"},
+		{[]string{client, authorize, tokenURL, length, `"scopes": ["groups", "a b"]`}, `login: scopes[1]: "a b"`},
+		{[]string{client, authorize, tokenURL, length, `"scopes": [""]`}, `login: scopes[0]: ""`},
+		{[]string{client, authorize, tokenURL, length, `"scopes": ["a\"b"]`}, `login: scopes[0]: "a\"b"`},
+		{[]string{client, authorize, tokenURL, length, `"scopes": ["a\\b"]`}, "login: scopes[0]"},
+		{[]string{client, authorize, tokenURL, length, `"scopes": ["é"]`}, "login: scopes[0]"},
 		// A password in the settings would sooner or later be in Git.
 		{[]string{client, authorize, tokenURL, length, `"secret": "x"`}, `unknown object member name "secret"`},
 		{[]string{client, authorize, tokenURL, length, `"Secret": "x"`}, `unknown object member name "Secret"`},
@@ -388,8 +451,22 @@ func TestTheSecretFile(t *testing.T) {
 		return path
 	}
 	try := func(path string) (string, error) {
-		cfg, err := parseLogin(client, authorize, tokenURL, length, `"secret_file": "`+path+`"`)
+		settings := filepath.Join(dir, "zerogate.json")
+		text := withLogin(client, authorize, tokenURL, length, `"secret_file": "`+path+`"`)
+		if err := os.WriteFile(settings, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Who only tests the rules does not need the secret, and does not get it.
+		if cfg, err := LoadWithoutSecret(settings); err != nil {
+			t.Errorf("without the secret: %v", err)
+		} else if cfg.Login.Secret != "" {
+			t.Error("the secret was read, but nobody needs it")
+		}
+		cfg, err := Load(settings)
 		if err != nil {
+			if cfg.Login != nil || !strings.Contains(err.Error(), settings) {
+				t.Errorf("there is an error and a login: %v", err)
+			}
 			return "", err
 		}
 		return cfg.Login.Secret, nil

@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/fakeidp"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 )
 
 const (
@@ -124,9 +126,10 @@ func start() (*Verifier, *web, *safeLog) {
 	log := &safeLog{}
 	v := New(config.Tokens{
 		Issuer: issuer, Audience: "zerogate", KeysURL: config.URL{URL: address},
-		Algorithms: []string{"RS256", "ES256", "EdDSA"},
-		Refresh:    config.Duration{Duration: 5 * time.Minute},
-		StaleAfter: config.Duration{Duration: time.Hour},
+		Algorithms:  []string{"RS256", "ES256", "EdDSA"},
+		Refresh:     config.Duration{Duration: 5 * time.Minute},
+		StaleAfter:  config.Duration{Duration: time.Hour},
+		GroupsClaim: "groups",
 	}, slog.New(slog.NewJSONHandler(log, nil)))
 	provider := &web{}
 	all := []map[string]any{}
@@ -157,19 +160,19 @@ func with(values map[string]any, changes map[string]any) map[string]any {
 
 func refused(t *testing.T, v *Verifier, name, text, want string) {
 	t.Helper()
-	user, err := v.Verify(text)
+	who, err := v.Verify(text)
 	if err == nil {
-		t.Errorf("%s: this came through as %q", name, user)
+		t.Errorf("%s: this came through as %+v", name, who)
 		return
 	}
-	if user != "" || !strings.Contains(err.Error(), want) {
-		t.Errorf("%s: user %q, error %q, and not %q", name, user, err, want)
+	if !reflect.DeepEqual(who, policy.Person{}) || !strings.Contains(err.Error(), want) {
+		t.Errorf("%s: %+v, error %q, and not %q", name, who, err, want)
 	}
 }
 
 func accepted(t *testing.T, v *Verifier, name, text, want string) {
 	t.Helper()
-	if user, err := v.Verify(text); err != nil || user != want {
-		t.Errorf("%s: user %q, and not %q, error %v", name, user, want, err)
+	if who, err := v.Verify(text); err != nil || who.User != want {
+		t.Errorf("%s: user %q, and not %q, error %v", name, who.User, want, err)
 	}
 }

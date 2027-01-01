@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/token"
 )
 
@@ -24,7 +26,7 @@ const (
 	CallbackPath = "/.zerogate/callback"
 
 	loginTime    = 10 * time.Minute // for a password, and maybe a code from the phone
-	maxPathBytes = 2000             // a browser takes a cookie of up to 4096 bytes
+	maxPathBytes = 2000             // so that the cookie is not too large
 )
 
 // ErrNobody means that there is no session, or that it is over. This happens to everybody. If there is
@@ -36,18 +38,23 @@ type Login struct {
 	provider     *provider
 	clientID     string
 	authorizeURL *url.URL
+	scope        string
 	length       time.Duration
+	groups       []string // the ones that a session remembers
 	tokens       *token.Verifier
 	cookies      jar
 }
 
-// New makes a Login from checked settings. The Verifier has the keys of the provider.
-func New(cfg config.Login, tokens *token.Verifier) *Login {
+// New makes a Login from checked settings. The Verifier has the keys of the provider, and the groups are
+// all that a rule asks for.
+func New(cfg config.Login, tokens *token.Verifier, groups []string) *Login {
 	return &Login{
 		provider:     newProvider(cfg),
 		clientID:     cfg.ClientID,
 		authorizeURL: cfg.AuthorizeURL.URL,
+		scope:        strings.Join(append([]string{"openid"}, cfg.Scopes...), " "),
 		length:       cfg.Session.Duration,
+		groups:       groups,
 		tokens:       tokens,
 		cookies:      newJar(),
 	}
@@ -70,8 +77,8 @@ type attempt struct {
 
 // session is somebody who has logged in.
 type session struct {
-	User string
-	Ends time.Time
+	Person policy.Person
+	Ends   time.Time
 }
 
 // Begin sends the browser to the provider.
@@ -92,7 +99,7 @@ func (l *Login) Begin(w http.ResponseWriter, site Site, wanted *url.URL) error {
 		"response_type":         "code",
 		"client_id":             l.clientID,
 		"redirect_uri":          site.Origin + CallbackPath,
-		"scope":                 "openid", // only who it is, and not the mail address or the groups
+		"scope":                 l.scope, // "openid" alone is only who it is
 		"state":                 begun.State,
 		"nonce":                 begun.Nonce,
 		"code_challenge":        base64.RawURLEncoding.EncodeToString(challenge[:]),
@@ -139,29 +146,33 @@ func (l *Login) Finish(w http.ResponseWriter, r *http.Request, site Site) (user 
 	if err != nil {
 		return "", err
 	}
-	if user, err = l.tokens.VerifyLogin(idToken, l.clientID, begun.Nonce); err != nil {
+	who, err := l.tokens.VerifyLogin(idToken, l.clientID, begun.Nonce)
+	if err != nil {
 		return "", fmt.Errorf("the ID token: %w", err)
 	}
-	if err := l.cookies.put(w, sessionCookie, site.Host, session{user, time.Now().Add(l.length)}); err != nil {
+	// Some people are in a hundred groups, and a cookie has only a little space. So it has only the
+	// groups that make a difference.
+	who.Groups = slices.DeleteFunc(who.Groups, func(name string) bool { return !slices.Contains(l.groups, name) })
+	if err := l.cookies.put(w, sessionCookie, site.Host, session{who, time.Now().Add(l.length)}); err != nil {
 		return "", err
 	}
 	redirect(w, site.Origin+begun.Path)
-	return user, nil
+	return who.User, nil
 }
 
-// User says who sends a request with a session cookie.
-func (l *Login) User(r *http.Request, host string) (user string, err error) {
+// Who says who sends a request with a session cookie.
+func (l *Login) Who(r *http.Request, host string) (policy.Person, error) {
 	var s session
 	switch err := l.cookies.get(r, sessionCookie, host, &s); {
 	case errors.Is(err, errNoCookie):
-		return "", ErrNobody
+		return policy.Person{}, ErrNobody
 	case err != nil:
-		return "", fmt.Errorf("%w: %w", ErrNobody, err)
+		return policy.Person{}, fmt.Errorf("%w: %w", ErrNobody, err)
 	// The time is inside of the cookie. What the browser does with old cookies proves nothing.
 	case !time.Now().Before(s.Ends):
-		return "", ErrNobody
+		return policy.Person{}, ErrNobody
 	}
-	return s.User, nil
+	return s.Person, nil
 }
 
 // Logout deletes the session in this browser.

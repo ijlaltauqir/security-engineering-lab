@@ -65,6 +65,16 @@ func TestToken(t *testing.T) {
 		over < 60 || over > 70 {
 		t.Errorf("the claims are %+v", claims)
 	}
+	// Without "groups", the token says nothing about them. If it is empty, he is in none.
+	for form, want := range map[string]string{
+		"user=a": "<nil>", "user=a&groups=": "[]", "user=a&groups=staff+admins": "[staff admins]",
+	} {
+		data, err := base64.RawURLEncoding.DecodeString(strings.Split(ask(t, p, "POST", "/token", form), ".")[1])
+		var claims map[string]any
+		if err != nil || json.Unmarshal(data, &claims) != nil || fmt.Sprint(claims["groups"]) != want {
+			t.Errorf("%s: %s, and not %s", form, data, want)
+		}
+	}
 	// A GET would leave the name in the logs, and a link could do it.
 	if got := ask(t, p, "GET", "/token?user=alice", ""); got != "404" {
 		t.Errorf("GET: %s", got)

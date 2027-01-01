@@ -16,6 +16,11 @@ import (
 	"time"
 )
 
+const (
+	example      = "../../examples/zerogate.json"
+	exampleTests = "../../examples/policy-tests.json"
+)
+
 func settings(t *testing.T, listen, upstream string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "zerogate.json")
@@ -28,7 +33,7 @@ func settings(t *testing.T, listen, upstream string) string {
 }
 
 func TestWrongUse(t *testing.T) {
-	bad := settings(t, "0.0.0.0:0", "http://127.0.0.1:1")
+	bad, open := settings(t, "0.0.0.0:0", "http://127.0.0.1:1"), settings(t, "127.0.0.1:0", "http://127.0.0.1:1")
 	for _, test := range []struct {
 		args []string
 		want string
@@ -41,6 +46,14 @@ func TestWrongUse(t *testing.T) {
 		{[]string{"run", "--config", bad, "more"}, "usage:"},
 		{[]string{"run", "--config", bad + ".missing"}, "no such file"},
 		{[]string{"run", "--config", bad}, "no TLS yet"},
+		{[]string{"run", "--config", bad, "--tests", bad}, "usage:"},
+		{[]string{"test-policy", "--config", example}, "usage:"},
+		{[]string{"test-policy", "--tests", exampleTests}, "usage:"},
+		{[]string{"test-policy", "--config", example, "--tests", exampleTests, "more"}, "usage:"},
+		{[]string{"test-policy", "--config", bad, "--tests", exampleTests}, "no TLS yet"},
+		{[]string{"test-policy", "--config", example, "--tests", bad + ".missing"}, "no such file"},
+		{[]string{"test-policy", "--config", example, "--tests", example}, "zerogate.json: json: "},
+		{[]string{"test-policy", "--config", open, "--tests", exampleTests}, "there is no login, so there are no rules"},
 	} {
 		var stdout, stderr bytes.Buffer
 		if code := run(t.Context(), test.args, &stdout, &stderr); code != 2 {
@@ -49,6 +62,42 @@ func TestWrongUse(t *testing.T) {
 		if !strings.Contains(stderr.String(), test.want) || stdout.Len() != 0 {
 			t.Errorf("%q: stderr %q, stdout %q", test.args, &stderr, &stdout)
 		}
+	}
+}
+
+func TestPolicyCommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"test-policy", "--config", example, "--tests", exampleTests}, &stdout, &stderr); code != 0 {
+		t.Errorf("exit code %d: %s%s", code, &stdout, &stderr)
+	}
+	if strings.Count(stdout.String(), "\nok ") < 15 || stderr.String() != "zerogate: the rules do what the tests want\n" {
+		t.Errorf("stderr %q, stdout %q", &stderr, &stdout)
+	}
+
+	// Somebody opens a door in the settings, and CI says so. In CI, there is no password for the provider.
+	data, err := os.ReadFile(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(data), `"paths": ["/admin"]`, `"paths": ["/admins"]`, 1)
+	text = strings.Replace(text, `"login": {`, `"login": {"secret_file": "/not/here",`, 1)
+	path := filepath.Join(t.TempDir(), "zerogate.json")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"test-policy", "--config", path, "--tests", exampleTests}, &stdout, &stderr); code != 1 {
+		t.Errorf("exit code %d", code)
+	}
+	if !strings.Contains(stdout.String(), "WRONG  allow  alice GET wiki.example.com/admin: ") ||
+		!strings.Contains(stderr.String(), "zerogate: problems: ") {
+		t.Errorf("stderr %q, stdout %q", &stderr, &stdout)
+	}
+	// But the gate needs it.
+	if code := run(t.Context(), []string{"run", "--config", path}, io.Discard, &stderr); code != 2 ||
+		!strings.Contains(stderr.String(), "login: secret_file: open /not/here") {
+		t.Errorf("exit code %d, stderr %q", code, &stderr)
 	}
 }
 
@@ -142,7 +191,8 @@ func TestStopWaitsForOpenRequests(t *testing.T) {
 func TestItSaysWhoCanComeIn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "zerogate.json")
 	text := `{"listen": "127.0.0.1:0", "routes": [{"host": "a", "upstream": "http://127.0.0.1:1"}],
-		"tokens": {"issuer": "https://login.example.com", "audience": "us", "keys_url": "http://127.0.0.1:1/"}}`
+		"tokens": {"issuer": "https://login.example.com", "audience": "us", "keys_url": "http://127.0.0.1:1/"},
+		"policy": {"rules": [{"name": "all", "effect": "allow", "users": ["*"], "hosts": ["*"]}]}}`
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +204,7 @@ func TestItSaysWhoCanComeIn(t *testing.T) {
 	}
 	if text := stderr.String(); strings.Contains(text, "there is no login") ||
 		!strings.Contains(text, "only with a token from https://login.example.com for us") ||
-		strings.Contains(text, "browser") {
+		strings.Contains(text, "browser") || !strings.Contains(text, "what none of the 1 rules allows is forbidden") {
 		t.Errorf("the messages are %q", text)
 	}
 
