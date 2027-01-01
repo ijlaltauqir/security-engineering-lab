@@ -59,13 +59,24 @@ func start(t *testing.T, upstream http.Handler, change func(*config.Config)) tes
 	return startAt(t, behind.URL, change)
 }
 
-func startAt(t *testing.T, upstream string, change func(*config.Config)) testGate {
+// settings are the defaults for one upstream. Only the limits for one client are much higher, because most
+// tests are not about them, and all come from the same address.
+func settings(t *testing.T, upstream string) config.Config {
 	t.Helper()
 	cfg, err := config.Parse(strings.NewReader(fmt.Sprintf(
 		`{"without_login": true, "routes": [{"host": %q, "upstream": %q}]}`, host, upstream)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	many := config.Rate{PerMinute: 1_000_000, Burst: 1_000_000, AtOnce: 1_000_000}
+	cfg.RateLimits = config.RateLimits{User: many, Stranger: many}
+	cfg.Limits.Connections, cfg.Limits.ConnectionsPerAddress = 1_000_000, 1_000_000
+	return cfg
+}
+
+func startAt(t *testing.T, upstream string, change func(*config.Config)) testGate {
+	t.Helper()
+	cfg := settings(t, upstream)
 	if change != nil {
 		change(&cfg)
 	}
@@ -78,13 +89,15 @@ func startAt(t *testing.T, upstream string, change func(*config.Config)) testGat
 	if err != nil {
 		t.Fatal(err)
 	}
+	gate := server.Handler.(*Gate)
+	gate.penalty = 0 // otherwise, the tests with many requests would need minutes
 	if server.TLSConfig != nil {
 		go server.ServeTLS(listener, "", "")
 	} else {
 		go server.Serve(listener)
 	}
 	t.Cleanup(func() { server.Close() })
-	return testGate{t: t, addr: listener.Addr().String(), log: log, gate: server.Handler.(*Gate)}
+	return testGate{t: t, addr: listener.Addr().String(), log: log, gate: gate}
 }
 
 func (g testGate) dial() net.Conn {

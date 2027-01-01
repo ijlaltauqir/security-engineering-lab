@@ -154,6 +154,8 @@ func describe(cfg config.Config, address net.Addr, say func(string, ...any)) {
 		say("or with a browser and a login at %s, good for %s", cfg.Login.AuthorizeURL, cfg.Login.Session)
 	}
 	say("what none of the %d rules allows is forbidden", len(cfg.Policy.Rules))
+	say("a user can send %d requests in a minute, and all strangers at one address %d",
+		cfg.RateLimits.User.PerMinute, cfg.RateLimits.Stranger.PerMinute)
 }
 
 // serve works until ctx is over. Then open requests have the time wait to finish.

@@ -212,7 +212,8 @@ func TestItSaysWhoCanComeIn(t *testing.T) {
 	}
 	if text := stderr.String(); strings.Contains(text, "there is no login") ||
 		!strings.Contains(text, "only with a token from https://login.example.com for us") ||
-		strings.Contains(text, "browser") || !strings.Contains(text, "what none of the 1 rules allows is forbidden") {
+		strings.Contains(text, "browser") || !strings.Contains(text, "what none of the 1 rules allows is forbidden") ||
+		!strings.Contains(text, "a user can send 3000 requests in a minute, and all strangers at one address 300\n") {
 		t.Errorf("the messages are %q", text)
 	}
 

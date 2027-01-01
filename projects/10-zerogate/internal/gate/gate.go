@@ -18,6 +18,7 @@ import (
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/certs"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
+	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/limit"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/login"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/policy"
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/token"
@@ -33,7 +34,7 @@ const (
 
 // Gate is the handler for all requests.
 type Gate struct {
-	upstreams    map[string]*url.URL // by the public name
+	upstreams    map[string]*upstream // by the public name
 	withoutLogin bool
 	tokens       *token.Verifier
 	login        *login.Login // nil if there is no login for browsers
@@ -45,22 +46,28 @@ type Gate struct {
 	forClients   *certs.Watched                 // nil if the clients come with http://
 	forUpstreams *certs.Watched                 // nil if there is nothing special for the upstreams
 	transport    atomic.Pointer[http.Transport] // a new one comes with each new certificate for the upstreams
+	users        share
+	strangers    share
+	connections  *limit.Places
+	warnings     *limit.Rates
+	penalty      time.Duration
 	log          *slog.Logger
 }
 
 // New makes a Gate from checked settings. It reads the files with the certificates.
 func New(cfg config.Config, log *slog.Logger) (*Gate, error) {
-	upstreams := map[string]*url.URL{}
-	for _, route := range cfg.Routes {
-		upstreams[route.Host] = route.Upstream.URL
-	}
 	gate := &Gate{
-		upstreams:    upstreams,
+		upstreams:    newUpstreams(cfg),
 		withoutLogin: cfg.WithoutLogin,
 		policy:       cfg.Policy,
 		extra:        cfg.RemoveHeaders,
 		bodyBytes:    cfg.Limits.BodyBytes,
 		timeouts:     cfg.Timeouts,
+		users:        newShare(cfg.RateLimits.User),
+		strangers:    newShare(cfg.RateLimits.Stranger),
+		connections:  limit.NewPlaces(cfg.Limits.ConnectionsPerAddress, cfg.Limits.Connections),
+		warnings:     limit.NewRates(warningsPerMinute, 1),
+		penalty:      penalty,
 		log:          log,
 	}
 	if err := gate.openCertificates(cfg, log); err != nil {
@@ -94,6 +101,7 @@ func NewServer(ctx context.Context, cfg config.Config, log *slog.Logger) (*http.
 		MaxHeaderBytes:      cfg.Limits.HeaderBytes,
 		MaxHeaderValueCount: cfg.Limits.HeaderCount,
 		IdleTimeout:         cfg.Timeouts.Idle.Duration,
+		ConnState:           gate.countConnection,
 		// The context in ServeHTTP is the clock for a request, because only this one can also stop an
 		// upstream. But it cannot stop a read or a write that waits for the client. These two can.
 		// Reading ends at the same time. Writing has a moment more, to say "this needs too long".
@@ -112,6 +120,7 @@ type exchange struct {
 	id       string
 	started  time.Time
 	host     string
+	caller   string // for whom it counts, see limits.go
 	user     string // from a valid token or session, and never what somebody only says
 	device   string // from a valid certificate of the client, if he has shown one
 	rule     string // the rule that has decided, if there was one
@@ -119,6 +128,7 @@ type exchange struct {
 	removed  []string // the headers that the client must not send
 	problem  string
 	finished bool
+	quiet    bool // then there is no line, because there is one about the same a moment ago
 }
 
 // done is for an answer of our own that is not an error.
@@ -135,9 +145,26 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	name, public, ok := splitHost(r.Host)
 	ex.host = name
-	upstream := g.upstreams[name]
+	// First, who is it? Then the request counts for him, also if it is refused for another reason.
+	device, deviceErr := g.device(r.TLS)
+	ex.device = device
+	var who policy.Person
+	var userErr error
+	if !g.withoutLogin {
+		if who, userErr = g.identify(r, name); userErr == nil {
+			ex.user = who.User
+		}
+	}
+	caller, limits := g.caller(r, ex)
+	ex.caller = caller
+	if problem, wait := limits.enter(caller); problem != "" {
+		g.refuseTooMany(w, r, ex, problem, wait)
+		return
+	}
+	defer limits.open.Leave(caller)
+	service := g.upstreams[name]
 	switch {
-	case !ok || upstream == nil:
+	case !ok || service == nil:
 		refuse(w, ex, http.StatusMisdirectedRequest, "there is no service with this name")
 		return
 	case r.Method == http.MethodConnect || r.Method == http.MethodTrace:
@@ -146,12 +173,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, ex, http.StatusNotImplemented, "this method is not possible")
 		return
 	}
-	device, err := g.device(r.TLS)
-	if err != nil {
-		refuseDevice(w, ex, err)
+	if deviceErr != nil {
+		refuseDevice(w, ex, deviceErr)
 		return
 	}
-	ex.device = device
 	site := login.Site{Host: name, Origin: "http://" + public}
 	if r.TLS != nil {
 		site.Origin = "https://" + public
@@ -161,19 +186,17 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !g.withoutLogin {
-		who, err := g.identify(r, name)
-		if errors.Is(err, login.ErrNobody) && login.IsPage(r) {
-			if err != login.ErrNobody {
-				ex.problem = err.Error() // he can log in again, but a false cookie is worth a warning
+		if errors.Is(userErr, login.ErrNobody) && login.IsPage(r) {
+			if userErr != login.ErrNobody {
+				ex.problem = userErr.Error() // he can log in again, but a false cookie is worth a warning
 			}
 			g.beginLogin(w, r, ex, site)
 			return
 		}
-		if err != nil {
-			refuseUser(w, ex, err)
+		if userErr != nil {
+			refuseUser(w, ex, userErr)
 			return
 		}
-		ex.user = who.User
 		decision := g.decide(r, name, device, who)
 		ex.rule = decision.Rule
 		if !decision.Allowed {
@@ -183,6 +206,11 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ContentLength > g.bodyBytes {
 		refuse(w, ex, http.StatusRequestEntityTooLarge, "the body is too large")
+		return
+	}
+	// Only here, after the rules. Who may not use a service does not learn if it works.
+	if wait := service.breaker.Try(caller); wait > 0 {
+		refuseService(w, ex, wait)
 		return
 	}
 
@@ -205,7 +233,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// client names in "Connection". So he could delete the ones that we have just set.
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			ex.removed = removeSpoofed(pr.In.Header, pr.Out.Header, g.extra)
-			prepare(pr, upstream, public, ex.id)
+			prepare(pr, service.url, public, ex.id)
 			if !g.withoutLogin {
 				pr.Out.Header.Set(userHeader, ex.user)
 				// The token was for us. If the upstream got it, it could come to the gate with it, and
@@ -217,6 +245,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(answer *http.Response) error {
 			ex.status = answer.StatusCode
+			g.learn(service, ex, true)
 			answer.Header.Set(requestIDHeader, ex.id)
 			// It tells the browser to use another server for this name, and not the gate.
 			answer.Header.Del("Alt-Svc")
@@ -224,6 +253,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			fail(w, ex, body, err)
+			// With the other errors, it was the client.
+			if ex.status == http.StatusBadGateway || ex.status == http.StatusGatewayTimeout {
+				g.learn(service, ex, false)
+			}
 		},
 	}
 	proxy.ServeHTTP(w, r)
@@ -285,6 +318,9 @@ func refuse(w http.ResponseWriter, ex *exchange, status int, text string) {
 // write makes the line for the log. It has no query and no values of headers, because there are
 // often tokens in them.
 func (g *Gate) write(r *http.Request, ex *exchange) {
+	if ex.quiet {
+		return
+	}
 	if !ex.finished && ex.problem == "" {
 		ex.problem = "the answer broke off"
 	}

@@ -26,6 +26,7 @@ const (
 	maxStale     = 24 * time.Hour
 	maxSession   = 24 * time.Hour
 	maxSecret    = 4 << 10
+	maxFill      = time.Hour
 )
 
 // algorithms are the ones that zerogate can check. All of them have a private and a public key. There
@@ -44,6 +45,8 @@ type Config struct {
 	UpstreamTLS   *UpstreamTLS  `json:"upstream_tls"` // nil if nothing is special about https:// to upstreams
 	RemoveHeaders []string      `json:"remove_headers"`
 	Limits        Limits        `json:"limits"`
+	RateLimits    RateLimits    `json:"rate_limits"`
+	Breaker       Breaker       `json:"breaker"`
 	Timeouts      Timeouts      `json:"timeouts"`
 }
 
@@ -100,9 +103,31 @@ type Login struct {
 
 // Limits are about size.
 type Limits struct {
-	HeaderBytes int   `json:"header_bytes"`
-	HeaderCount int   `json:"header_count"`
-	BodyBytes   int64 `json:"body_bytes"`
+	HeaderBytes           int   `json:"header_bytes"`
+	HeaderCount           int   `json:"header_count"`
+	BodyBytes             int64 `json:"body_bytes"`
+	Connections           int   `json:"connections"`
+	ConnectionsPerAddress int   `json:"connections_per_address"`
+}
+
+// RateLimits say how much one client can take. A user has the same limit on all of his computers. For
+// somebody whom we do not know, the address counts, and there can be a whole office behind it.
+type RateLimits struct {
+	User     Rate `json:"user"`
+	Stranger Rate `json:"stranger"`
+}
+
+// Rate is the limit for one client.
+type Rate struct {
+	PerMinute int `json:"per_minute"`
+	Burst     int `json:"burst"`   // so many can come at once, after a quiet time
+	AtOnce    int `json:"at_once"` // so many can wait for an answer at the same time
+}
+
+// Breaker says when the gate stops to ask an upstream that does not answer.
+type Breaker struct {
+	Clients int      `json:"clients"` // so many different ones got no answer
+	Pause   Duration `json:"pause"`   // then nobody gets one for this time, and then some can try again
 }
 
 // Timeouts are about time.
@@ -146,7 +171,15 @@ func defaults() Config {
 			StaleAfter:  Duration{time.Hour},
 			GroupsClaim: "groups",
 		},
-		Limits: Limits{HeaderBytes: 16 << 10, HeaderCount: 100, BodyBytes: 10 << 20},
+		Limits: Limits{
+			HeaderBytes: 16 << 10, HeaderCount: 100, BodyBytes: 10 << 20,
+			Connections: 5000, ConnectionsPerAddress: 500,
+		},
+		RateLimits: RateLimits{
+			User:     Rate{PerMinute: 3000, Burst: 500, AtOnce: 50},
+			Stranger: Rate{PerMinute: 300, Burst: 100, AtOnce: 50},
+		},
+		Breaker: Breaker{Clients: 3, Pause: Duration{10 * time.Second}},
 		Timeouts: Timeouts{
 			Header:  Duration{5 * time.Second},
 			Connect: Duration{5 * time.Second},
@@ -250,6 +283,15 @@ func (c *Config) check() error {
 	}
 	if err := c.Limits.check(); err != nil {
 		return fmt.Errorf("limits: %w", err)
+	}
+	if err := c.RateLimits.User.check(); err != nil {
+		return fmt.Errorf("rate_limits: user: %w", err)
+	}
+	if err := c.RateLimits.Stranger.check(); err != nil {
+		return fmt.Errorf("rate_limits: stranger: %w", err)
+	}
+	if err := c.Breaker.check(); err != nil {
+		return fmt.Errorf("breaker: %w", err)
 	}
 	if err := c.Timeouts.check(); err != nil {
 		return fmt.Errorf("timeouts: %w", err)
@@ -496,6 +538,42 @@ func (l Limits) check() error {
 	}
 	if l.BodyBytes < 1 {
 		return fmt.Errorf("body_bytes: %d is not larger than 0", l.BodyBytes)
+	}
+	if l.Connections < 1 || l.Connections > 1_000_000 {
+		return fmt.Errorf("connections: %d is not between 1 and 1000000", l.Connections)
+	}
+	if l.ConnectionsPerAddress < 1 || l.ConnectionsPerAddress > l.Connections {
+		return fmt.Errorf("connections_per_address: %d is not between 1 and connections (%d)",
+			l.ConnectionsPerAddress, l.Connections)
+	}
+	return nil
+}
+
+func (r Rate) check() error {
+	// Here too, somebody could believe that 0 means "no limit", and somebody else "nothing".
+	for _, limit := range []struct {
+		name  string
+		value int
+	}{{"per_minute", r.PerMinute}, {"burst", r.Burst}, {"at_once", r.AtOnce}} {
+		if limit.value < 1 || limit.value > 1_000_000 {
+			return fmt.Errorf("%s: %d is not between 1 and 1000000", limit.name, limit.value)
+		}
+	}
+	// The gate remembers a client until he can send a whole burst again. So this cannot be a month.
+	if fill := time.Minute / time.Duration(r.PerMinute) * time.Duration(r.Burst); fill > maxFill {
+		return fmt.Errorf("burst: with %d in a minute, %d need %s, and this is longer than %s",
+			r.PerMinute, r.Burst, fill, maxFill)
+	}
+	return nil
+}
+
+func (b Breaker) check() error {
+	// With 1, a single user with a page that is too slow could close a service for everybody.
+	if b.Clients < 2 || b.Clients > 1000 {
+		return fmt.Errorf("clients: %d is not between 2 and 1000", b.Clients)
+	}
+	if b.Pause.Duration < time.Second || b.Pause.Duration > maxTimeout {
+		return fmt.Errorf("pause: %s is not between 1s and %s", b.Pause, maxTimeout)
 	}
 	return nil
 }

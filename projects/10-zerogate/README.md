@@ -8,8 +8,8 @@ attacker. *Zero trust* means that the network is no proof of anything: each requ
 if he may do this. zerogate is this somebody, for programs that have no login of their own.
 
 **It is not finished.** Today, it is a proxy that is hard to trick. A program must send a token with each request, and a person logs in with the browser. So the gate knows *who* somebody
-is, and it has rules about who may do what. What no rule allows is forbidden. It speaks TLS, and both the computers of the clients and the programs behind it can show a certificate (*mTLS*). But one client can still
-take all of it for himself, because nobody counts the requests. This is the [next step](../../ROADMAP.md).
+is, and it has rules about who may do what. What no rule allows is forbidden. It speaks TLS, and both the computers of the clients and the programs behind it can show a certificate (*mTLS*). One client cannot take
+everything for himself, and one broken service does not stop the others. But the log is a normal file, so who can write to it can also delete what he has done. This is the [next step](../../ROADMAP.md).
 
 ## Try it
 
@@ -36,6 +36,7 @@ zerogate: shop.localhost goes to http://127.0.0.1:9002
 zerogate: only with a token from http://127.0.0.1:9100 for zerogate
 zerogate: or with a browser and a login at http://127.0.0.1:9100/authorize, good for 1h0m0s
 zerogate: what none of the 6 rules allows is forbidden
+zerogate: a user can send 3000 requests in a minute, and all strangers at one address 300
 ```
 
 Now open <http://wiki.localhost:8600/page> in a browser. You land at the provider. Say that you are `alice` from the group `staff`, and you are back at the page that you wanted to see. The last line of it is `X-Zerogate-User: alice`.
@@ -227,6 +228,7 @@ zerogate: a device can show a certificate from demo-certs/device-ca.pem, and som
 zerogate: only with a token from http://127.0.0.1:9100 for zerogate
 zerogate: or with a browser and a login at http://127.0.0.1:9100/authorize, good for 1h0m0s
 zerogate: what none of the 4 rules allows is forbidden
+zerogate: a user can send 3000 requests in a minute, and all strangers at one address 300
 ```
 
 In this example, the staff can read `/help` from everywhere, but needs a computer of the company for the rest. `/admin` is only for an admin with `laptop-7`. The last certificate also says `laptop-7`, but somebody else has signed it:
@@ -296,6 +298,97 @@ $ jq -c 'select(.msg == "certificates") | [.level, .certificate, .until, .proble
 ```
 
 If the certificate of the gate is over and nobody has made a new one, this is also in the log.
+
+## Nobody can take everything
+
+Alice may use the wiki. But what if her program has a mistake, and asks a thousand times in a second? Or somebody has stolen her token, and copies all pages with it? So the gate counts:
+
+| What | For a user | For a stranger | Stops |
+|---|---|---|---|
+| Requests in a minute | 3000 | 300 | A flood. Copying everything or trying out many things is still possible, but slower |
+| ...at once, after a quiet time | 500 | 100 | The same. But a page with many pictures must work |
+| Waiting for an answer at the same time | 50 | 50 | A few requests that never end. They also take everything, and no number per minute finds them |
+| Open connections of one address | 500 | 500 | Clients that connect and say nothing. They never become a request |
+
+Here, Alice asks 2000 times, always 200 requests together. In between, Bob asks once, and does not notice anything. `get` and `ask` are from [above](#who-may-do-what):
+
+```console
+$ get alice staff
+$ ask -Z --parallel-max 200 -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8600/[1-2000]' > codes.txt &
+$ sleep 2; get bob staff; ask http://127.0.0.1:8600/ -w '%{time_total} s\n' | sed -n '1p;$p'
+GET /
+0.000663 s
+$ wait; sort codes.txt | uniq -c
+    800 200
+   1200 429
+$ jq -c 'select(.status == 429) | [.user, .problem]' gate.log
+["alice","this client has too many open at the same time"]
+```
+
+**For whom does a request count?** This question is more important than the numbers:
+
+- **A user is his name**, from a good token or session. So Alice gets no more with a second computer or a new token. A limit for each address would be worth nothing against somebody with a thousand computers, and it would stop a whole office behind one address.
+- **For a stranger, there is only his address.** Everything that he says could be a lie: a token that is not good, `X-Forwarded-For`, or another `Host`. With IPv6, the first half of the address counts (`/64`), because everybody has 2<sup>64</sup> addresses in it.
+- **Strangers have their own limit.** If one of them sends too much, nobody from this address can log in for a moment. But Bob has a good token already, so he does not notice it:
+
+  ```console
+  $ curl -si -H 'Host: wiki.example.com' 'http://127.0.0.1:8600/[1-101]' | grep -E '^HTTP|^Retry' | uniq -c
+      100 HTTP/1.1 401 Unauthorized
+        1 HTTP/1.1 429 Too Many Requests
+        1 Retry-After: 1
+  $ ask http://127.0.0.1:8600/ | head -1
+  GET /
+  ```
+- **Everything counts**, also what is forbidden. Otherwise, a user could try all addresses as fast as he likes. And for each false code of a login, the gate asks the provider. Without a limit, an attacker could flood the provider through the gate.
+
+It is a *token bucket*: a bucket with 500 tokens, each request takes one, and 50 new ones come in each second. I wrote it in another way, which does the same (*GCRA*): each request costs 20 ms of time, and nobody can owe more than 10 s. So there is only one number for
+each client, and after 10 s without a request, the gate can forget him, because he owes nothing. This is important, because an attacker with many addresses could fill the memory.
+
+**The answer 429 comes one second late**, on purpose. With HTTP/1.1, a connection cannot ask again before it has the answer. I measured why this is important, for 15 seconds on a computer with 2 CPUs. Mallory sends as much as he can with 200 connections, and Bob sends a normal request every 25 ms:
+
+| | Mallory gets | Refused in a second | Bob waits (half of his requests / the slowest 1%) |
+|---|---|---|---|
+| Nobody floods | | | 0.7 ms / 1 ms |
+| No limits | 89,149 | 0 | 30 ms / 73 ms |
+| Limits, and a fast "no" | 1,250 | 14,400 | 32 ms / 72 ms |
+| Limits, and a slow "no" | 1,207 | 200 | 0.7 ms / 5.5 ms |
+
+With a fast "no", the wiki is safe, but Bob does not notice any difference: the gate now works all the time to say no.
+
+Also the log has a limit. In the flood above, there is one line about Alice, and not 1200. Otherwise, a flood would fill the disk.
+
+### A service that does not answer
+
+If the wiki hangs, each request to it waits for 30 seconds. All of them together can take all connections of the gate, and then the shop is gone too, although it is fine. So there is a *circuit breaker* for each service:
+
+```
+              3 different users got no answer
+     closed ------------------------------------>  open: 503 at once, for 10 s
+   (all can ask) <------------------------------  then 3 users can try, each one time
+                   one of them got an answer
+```
+
+Most breakers count *requests* without an answer, and this is a gift for an attacker. Somewhere, there is a page that is always too slow. Mallory opens it five times, and the wiki is closed for everybody. So this breaker counts *different users*. I stop the wiki with
+`kill -STOP`, so it still takes connections, but never answers. To be faster, `answer` is 2 seconds here:
+
+```console
+$ visit() { get $1 staff; ask -o /dev/null -w "$1: %{http_code} after %{time_total} s\n" http://127.0.0.1:8600/; }
+$ pkill -STOP echo
+$ for user in mallory mallory mallory alice bob carol; do visit $user; done
+mallory: 504 after 2.001239 s
+mallory: 504 after 2.002103 s
+mallory: 504 after 2.001121 s
+alice: 504 after 2.001148 s
+bob: 504 after 2.001145 s
+carol: 503 after 0.000423 s
+$ pkill -CONT echo; visit carol; sleep 10; visit carol
+carol: 503 after 0.000435 s
+carol: 200 after 0.001222 s
+```
+
+Mallory has tried three times, and this counts only once. And when the breaker is open, he has only one chance in each pause, like everybody else. If he could take all of them with his slow page, he could keep it open.
+
+Any answer is good for the breaker, also a `500`. It shows that the program works, and one broken page is no reason to close all others. If there is only one user, the breaker never opens. But then he can only hurt himself: he has his 50 requests, and not more.
 
 ## How a login in the browser works
 
@@ -454,6 +547,12 @@ Everything has a default, but not `routes`, `policy`, the first three of `tokens
 | `limits.header_bytes` | `16384` | Size of all headers and the first line. `net/http` adds 4096 to this |
 | `limits.header_count` | `100` | Number of headers |
 | `limits.body_bytes` | `10485760` | Size of the body |
+| `limits.connections` | `5000` | Open connections of all clients together. For each of them, the gate can need two open files, so look at `ulimit -Hn` |
+| `limits.connections_per_address` | `500` | The same for one address. A browser opens up to 6 for each service, and a whole office can have one address |
+| `rate_limits.user` | `{"per_minute": 3000, "burst": 500, "at_once": 50}` | What one user can send, see [above](#nobody-can-take-everything). With `without_login`, this is for one device, or for one address if there is no certificate |
+| `rate_limits.stranger` | `{"per_minute": 300, "burst": 100, "at_once": 50}` | The same for one address, without a good token or session. If there is a login, this must be enough for the first two requests of everybody who logs in from there |
+| `breaker.clients` | `3` | So many different users must get no answer. At least 2 |
+| `breaker.pause` | `10s` | Then nobody can ask the service for this time. After it, as many can try if it works again |
 | `timeouts.header` | `5s` | The client must have sent all headers |
 | `timeouts.connect` | `5s` | The upstream must have taken the connection, and also finished the handshake of TLS |
 | `timeouts.answer` | `30s` | The upstream must have started with the answer |
@@ -528,9 +627,10 @@ With Ctrl+C, the gate takes no new requests, and gives the open ones 8 seconds t
 | 408 | The body came too slowly |
 | 413, 431 | The body is too large, or the headers are |
 | 421 | There is no service with this name |
+| 429 | This client sends too much. `Retry-After` says how many seconds he should wait |
 | 501 | `CONNECT` and `TRACE` are not possible |
 | 502 | The upstream does not work, or the provider gives no answer to a login |
-| 503 | The gate has no keys, so it can check nobody |
+| 503 | The gate has no keys, so it can check nobody. Or the service does not answer, and the breaker is open |
 | 504 | The upstream needs too long |
 
 The client gets only this and a number. The details are in the log, because there are addresses of our network in them, and because who tries false tokens should not learn what is still wrong. The upstream gets the same number, so
@@ -561,6 +661,14 @@ there is the code in it.
 
 If a client shows a false certificate, TLS ends before there is a request. Then the line begins with `http: TLS handshake error`, and it has the address and the reason.
 
+About a client who sends too much, there is only one line in 10 seconds. So most of his requests are not in the log, and also not the numbers from the answers. And when a breaker opens or closes:
+
+```console
+$ jq -c 'select(.msg == "breaker") | [.level, .upstream, .open, .problem]' gate.log
+["WARN","http://127.0.0.1:9001",true,"several clients got no answer, the last one because: net/http: timeout awaiting response headers"]
+["INFO","http://127.0.0.1:9001",false,null]
+```
+
 Each time that the gate gets the keys, there is also a line. Here, the provider has made a new key, and a token with it came before the 5 minutes were over:
 
 ```console
@@ -583,6 +691,10 @@ $ jq -c 'select(.msg == "keys") | [.level, .known, .problem]' gate.log
 | [`internal/gate/identity.go`](internal/gate/identity.go) | Takes the token or the session from the request, and answers who has no good one |
 | [`internal/gate/permission.go`](internal/gate/permission.go) | Gives the request to the rules, and answers who may not do it |
 | [`internal/gate/tls.go`](internal/gate/tls.go) | TLS to the clients and to the upstreams, and which device it is |
+| [`internal/gate/limits.go`](internal/gate/limits.go) | For whom a request counts, and the answers if it is one too many |
+| [`internal/limit/rates.go`](internal/limit/rates.go) | Requests in a minute |
+| [`internal/limit/places.go`](internal/limit/places.go) | What is open at the same time: requests and connections |
+| [`internal/limit/breaker.go`](internal/limit/breaker.go) | The circuit breaker |
 | [`internal/gate/pages.go`](internal/gate/pages.go) | The pages of the gate itself: the way back from the provider, and the logout |
 | [`internal/gate/headers.go`](internal/gate/headers.go) | The headers that a client must not send |
 | [`internal/gate/body.go`](internal/gate/body.go) | Remembers if a problem is the fault of the client or of the upstream |
@@ -648,7 +760,17 @@ sees that something is missing. A short answer that looks complete is worse than
 - **The list of headers is a list of what I know.** If your program believes another name, write it into `remove_headers`.
 - **WebSocket does not work**, because it needs `Upgrade`. A tunnel would also have no timeout, and nobody would check what goes through it.
 - **A download that needs longer than `total` breaks off.** One clock for everything is simple, but it is not right for large files.
-- **The number of connections has no limit**, and one client can use all of them. This comes with the task about rate limits.
+- **Against many computers, the limits do not help much.** With 10 addresses, somebody can take all 5000 connections. And who sends more bytes than the line can carry does not even need the gate. This is a job for the provider of the network.
+- **Who steals the token of Alice can also use up her limit**, and then she gets a 429. With a limit for each user *and* address, this would not happen, but then the thief would get a new share with each address.
+- **All strangers behind one address have one limit.** One of them can use it up, and then nobody from there can log in. Who has a session does not notice it. It is the same for the 500 connections, but there, he notices it.
+- **If there is another proxy in front of the gate, all strangers have its address.** The gate does not believe `X-Forwarded-For`, and there is no setting for it.
+- **Checking a token is work, and it comes before counting**, because only then we know for whom it counts. So a flood still costs something: one address can cause about 500 checks in a second, one for each of its connections.
+- **With `tls`, each refused connection is one more line in the log.** `net/http` writes it, and there is no limit for it. Damaged requests are also not counted, because the gate never sees them.
+- **With more than 100,000 new strangers in the same 20 seconds, the next ones share one limit**, so that the memory has an end.
+- **The counters are only in the memory.** After a restart, everybody begins with nothing, and two gates count alone.
+- **The breaker does not see half a problem.** If one page works and all others hang, each good answer closes it again. Then only the limits for each user help. It also does not count users who leave before the timeout, so `answer` should not be longer than people wait.
+- **Three accounts can open the breaker**, if they belong to the same attacker and nobody else uses the service at this moment.
+- **Two requests to the provider have no breaker**: the one for the keys, and the one at the end of a login. They have a timeout of a few seconds.
 - **With `without_login`, there are no rules**, and the path goes on as it is, also with `..` and `%2F`.
 - **A part of the query can disappear.** `ReverseProxy` deletes parameters that are not correct, such as `a=%zz` or `a=1;b=2`, because two programs could understand them differently.
 - **Some attacks are not in the log.** `net/http` refuses a damaged request (400) or too many headers (431) before the gate sees it.
@@ -665,6 +787,9 @@ need one hour, but on a clock that jumps (`testing/synctest`).
 
 The rules have tests for each condition, always with `allow` and with `deny`. One test sends about 7000 strange paths through a real gate, and looks if the upstream gets the same path that the rules have seen. The rules of the example are
 tested with `policy-tests.json`, in CI too.
+
+The tests for the limits compare them with a simple bucket that forgets nobody, in 200,000 random steps. Others try to get more than their share, to take all places, or to close a service for everybody. Not in the tests, but tried by hand: a page with 150 pictures in Chromium,
+and the floods in the tables above.
 
 The tests for the certificates make new ones for each test, good and bad ones, and change the files of a gate that works. Not in the tests, but tried by hand: all commands here with `curl` and OpenSSL, and Chromium with the certificate of a laptop.
 

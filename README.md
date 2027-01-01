@@ -16,7 +16,7 @@ and small enough to read in one sitting.
 | 07 | [honeytrap](projects/07-honeytrap) | SSH and HTTP honeypot in a closed container, with an attack dashboard | Hard | Done |
 | 08 | [peek](projects/08-peek) | Static malware triage: finds disguised files, packed programs and hidden addresses, searches with YARA rules, says what a Windows or Linux program can do, and explains a risk score, without running the file | Hard | Done |
 | 09 | [minisiem](projects/09-minisiem) | Small SIEM: collects logs, finds attacks with Sigma rules that are tested like code, makes one alert of 200 attempts, and has a dashboard with login and roles. loghunter, netsentry and honeytrap feed it, and a demo starts all of it with one command | Hard | Done |
-| 10 | [zerogate](projects/10-zerogate) | Zero-trust reverse proxy in Go. Today, a core that is hard to trick, a login with signed tokens or in the browser (OpenID Connect with PKCE), rules about who may do what, which have a test command, and TLS with certificates on both sides (mTLS). Limits for each user come next | Advanced | In progress |
+| 10 | [zerogate](projects/10-zerogate) | Zero-trust reverse proxy in Go. Today, a core that is hard to trick, a login with signed tokens or in the browser (OpenID Connect with PKCE), rules about who may do what, which have a test command, TLS with certificates on both sides (mTLS), limits for each user, and a circuit breaker that one user cannot open alone. A log that nobody can change comes next | Advanced | In progress |
 
 - [ROADMAP.md](ROADMAP.md) splits each project into small tasks.
 - [JOURNAL.md](JOURNAL.md) explains what each task added and the idea behind it.

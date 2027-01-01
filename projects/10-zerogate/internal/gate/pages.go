@@ -24,11 +24,12 @@ func (g *Gate) ownPage(w http.ResponseWriter, r *http.Request, ex *exchange, sit
 	w.Header().Set(requestIDHeader, ex.id)
 	switch r.Method + " " + r.URL.Path {
 	case "GET " + login.CallbackPath:
-		var err error
-		if ex.user, err = g.login.Finish(w, r, site); err != nil {
+		user, err := g.login.Finish(w, r, site)
+		if err != nil {
 			refuseLogin(w, ex, err)
 			return
 		}
+		ex.user = user
 		ex.done(http.StatusFound)
 	case "GET " + logoutPath:
 		header := w.Header()
@@ -41,8 +42,6 @@ func (g *Gate) ownPage(w http.ResponseWriter, r *http.Request, ex *exchange, sit
 			refuseUser(w, ex, errOtherSite)
 			return
 		}
-		who, _ := g.login.Who(r, site.Host) // for the log, and nobody is also fine
-		ex.user = who.User
 		g.login.Logout(w)
 		io.WriteString(w, "zerogate: you are logged out of "+site.Host+"\n")
 		ex.done(http.StatusOK)

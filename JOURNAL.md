@@ -3,6 +3,43 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-01: 10 zerogate, nobody can take everything
+
+**Built:** zerogate counts now. Each user can only send so many requests in a minute, and only have so many open at the same time. Strangers have their own limit for each address, and there is one for connections too. If a service does not answer, a
+*circuit breaker* says so at once, and nobody waits for it. There are 220 tests in Go, before there were 190.
+
+**Main idea:** the number is not the hard part of a limit. The hard part is the question *for whom* a request counts. With a limit for each address, an attacker takes a thousand addresses, and a whole office behind one address shares one limit. So the gate first finds
+out who it is, and then counts for the name. Only for strangers, it takes the address, because everything else that they say could be a lie.
+
+**How it works:** in `limits.go`, `caller` says for whom a request counts, and `enter` asks the two counters. `rates.go` is a *token bucket*, but written as time: each request costs 20 ms, and nobody can owe more than 10 seconds. `places.go` counts what is open now.
+`breaker.go` remembers which users got no answer. After three different ones, it opens for 10 seconds, and then three users can try again.
+
+**Security point:** most breakers count requests without an answer. But somewhere there is a page that is always too slow. Mallory opens it five times, and the wiki is closed for everybody. So a thing that should protect the service becomes a weapon against it. This is why my breaker
+counts different *users*. It is the same when it is open: each user has only one chance in each pause. Otherwise, Mallory would always be the first one, and keep it open with his slow page.
+
+**Mistakes and surprises, found by trying it:**
+
+- My first limits were good for the wiki, but not for the other users. Mallory sent as much as he could, and the gate said no 14,400 times in a second. The wiki was safe, but Bob waited 32 ms, and without any limits it was 30 ms. The gate only worked to say no. Now this "no" comes one second
+  late. A connection can only ask again after the answer, so there are only 200 in a second, and Bob waits 0.7 ms, as if nobody was there.
+- The first limit for a user was 200 requests at once. In Chromium, I opened a page with 150 pictures and loaded it again quickly. Half of the pictures were missing. Now it is 500.
+- If the wiki hangs for a moment, all requests from this moment fail much later, and together. They would open the breaker when the wiki works again. So a failure does not count if somebody got an answer after this request began.
+- A user who sends too much would fill the disk with lines in the log. Now there is one line in 10 seconds about him.
+- One old test failed on `main`, but not always: 6 of 40 times. The JSON package of Go changes its messages on purpose. Sometimes it says "cannot", and sometimes "unable to", so that nobody depends on them. My test did. It is repaired.
+
+I also stopped the small upstream with `kill -STOP`, opened 800 connections that say nothing, and did it again with TLS. I broke the new code in 296 small ways, and the tests noticed 282. I looked at the other 14, and they make no real difference, for example 7 lines in the log in a minute, and not 6.
+
+**What does not work:** with 10 addresses, somebody can still take all connections. Who steals the token of Alice can also use up her limit. If there is another proxy in front of the gate, all strangers have the same address. The breaker does not notice it if one page works and all others hang.
+And with TLS, each refused connection still writes one line into the log.
+
+**Can you explain it?**
+1. An office has one address, and somebody there tries false tokens as fast as he can. Who can still work, who cannot, and why?
+2. Why does the breaker count users, and not requests? What could Mallory do with a slow page if it counted requests?
+3. The gate forgets a user after 10 seconds without a request. Why can nobody get more requests because of this? And why must the gate forget at all?
+
+**Try it yourself:** in `projects/10-zerogate`, start the three programs from "Try it" in the README, with `> gate.log` behind the last one, and make the functions `get`, `ask` and `visit` from there. Stop the wiki with `pkill -STOP echo`, and call `visit alice` two times. This needs a minute, because
+`answer` is 30 seconds. Is the breaker open now? First say it, and then ask as Bob and Carol, and then as Dave. Bring the wiki back with `pkill -CONT echo`. How long must Dave wait, and who closes the breaker? Then break it: at the end of `limits.go`, in `learn`, write `ex.id` and not
+`ex.caller`. Each request has another id, so now the breaker counts requests. Which tests fail, and which attack does one of them describe?
+
 ## 2027-01-01: 10 zerogate, both sides show a certificate
 
 **Built:** zerogate speaks TLS now, so other computers can use it too. It can ask a client for a certificate, and a rule can say "only with `laptop-7`". It also shows its own certificate to the programs behind it, so they can refuse everybody

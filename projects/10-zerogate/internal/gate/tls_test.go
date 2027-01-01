@@ -289,7 +289,7 @@ func TestEachRequestChecksTheCertificateAgain(t *testing.T) {
 // The same check as in the handshake, and it does not trust that the handshake has done it.
 func TestTheCheckForEachRequest(t *testing.T) {
 	c := newCompany(t)
-	cfg := config.Config{WithoutLogin: true}
+	cfg := settings(t, "https://127.0.0.1:1")
 	c.tls(&cfg)
 	gate, err := New(cfg, slog.New(slog.DiscardHandler))
 	if err != nil {
@@ -325,7 +325,7 @@ func TestTheCheckForEachRequest(t *testing.T) {
 func TestACertificateEndsWhileTheConnectionIsOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newCompany(t)
-		cfg := config.Config{WithoutLogin: true}
+		cfg := settings(t, "https://127.0.0.1:1")
 		c.tls(&cfg)
 		gate, err := New(cfg, slog.New(slog.DiscardHandler))
 		if err != nil {
@@ -450,7 +450,7 @@ func TestNewCertificatesForTheUpstream(t *testing.T) {
 func TestTheGateLooksForNewCertificates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newCompany(t)
-		cfg := config.Config{WithoutLogin: true}
+		cfg := settings(t, "https://127.0.0.1:1")
 		c.tls(&cfg)
 		c.upstreamTLS(&cfg)
 		ctx, stop := context.WithCancel(t.Context())
@@ -490,7 +490,7 @@ func TestBadFilesStopTheStart(t *testing.T) {
 		// A browser would refuse the shop.
 		{func(cfg *config.Config) { c.tls(cfg); cfg.Routes[0].Host = "shop.example.com" }, "not shop.example.com"},
 	} {
-		cfg := config.Config{WithoutLogin: true, Routes: []config.Route{{Host: host, Upstream: config.URL{URL: mustParse("https://127.0.0.1:1")}}}}
+		cfg := settings(t, "https://127.0.0.1:1")
 		test.change(&cfg)
 		server, err := NewServer(t.Context(), cfg, slog.New(slog.DiscardHandler))
 		if server != nil || err == nil || !strings.Contains(err.Error(), test.want) {

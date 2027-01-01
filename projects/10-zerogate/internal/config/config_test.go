@@ -27,8 +27,9 @@ func TestTheExampleWorks(t *testing.T) {
 		t.Errorf("routes: %v", cfg.Routes)
 	}
 	// The README says that these are the defaults.
-	if cfg.Limits != defaults().Limits || cfg.Timeouts != defaults().Timeouts {
-		t.Errorf("not the defaults: %+v, %+v", cfg.Limits, cfg.Timeouts)
+	if cfg.Limits != defaults().Limits || cfg.Timeouts != defaults().Timeouts ||
+		cfg.RateLimits != defaults().RateLimits || cfg.Breaker != defaults().Breaker {
+		t.Errorf("not the defaults: %+v, %+v, %+v, %+v", cfg.Limits, cfg.Timeouts, cfg.RateLimits, cfg.Breaker)
 	}
 	tokens := defaults().Tokens
 	if !slices.Equal(cfg.Tokens.Algorithms, tokens.Algorithms) || cfg.Tokens.Refresh != tokens.Refresh ||
@@ -98,8 +99,13 @@ func TestDefaults(t *testing.T) {
 	if cfg.Listen != "127.0.0.1:8600" {
 		t.Errorf("listen: %s", cfg.Listen)
 	}
-	if cfg.Limits != (Limits{HeaderBytes: 16384, HeaderCount: 100, BodyBytes: 10485760}) {
+	if cfg.Limits != (Limits{HeaderBytes: 16384, HeaderCount: 100, BodyBytes: 10485760,
+		Connections: 5000, ConnectionsPerAddress: 500}) {
 		t.Errorf("limits: %+v", cfg.Limits)
+	}
+	if cfg.RateLimits != (RateLimits{User: Rate{3000, 500, 50}, Stranger: Rate{300, 100, 50}}) ||
+		cfg.Breaker != (Breaker{Clients: 3, Pause: Duration{10 * time.Second}}) {
+		t.Errorf("rate_limits: %+v, breaker: %+v", cfg.RateLimits, cfg.Breaker)
 	}
 	// One timeout in the file does not switch off the others.
 	want := Timeouts{
@@ -130,6 +136,13 @@ func TestGoodSettings(t *testing.T) {
 		`{` + open + `"routes": [` + route + `], "timeouts": {"total": "1h"}}`,
 		`{` + open + `"routes": [` + route + `], "limits": {"header_bytes": 1024, "header_count": 10, "body_bytes": 1}}`,
 		`{` + open + `"routes": [` + route + `], "limits": {"header_bytes": 1048576, "header_count": 1000}}`,
+		`{` + open + `"routes": [` + route + `], "limits": {"connections": 1, "connections_per_address": 1}}`,
+		`{` + open + `"routes": [` + route + `], "limits": {"connections": 1000000, "connections_per_address": 1000000}}`,
+		`{` + open + `"routes": [` + route + `], "rate_limits": {"user": {"per_minute": 1, "burst": 60, "at_once": 1}}}`,
+		`{` + open + `"routes": [` + route + `], "rate_limits": {"user": {"per_minute": 1000000, "burst": 1, "at_once": 1000000}}}`,
+		`{` + open + `"routes": [` + route + `], "rate_limits": {"stranger": {"per_minute": 1000000, "burst": 1000000}}}`,
+		`{` + open + `"routes": [` + route + `], "breaker": {"clients": 2, "pause": "1s"}}`,
+		`{` + open + `"routes": [` + route + `], "breaker": {"clients": 1000, "pause": "1h"}}`,
 	} {
 		if _, err := Parse(strings.NewReader(text)); err != nil {
 			t.Errorf("%.300s: %v", text, err)
@@ -209,7 +222,26 @@ func TestEveryMistakeIsAnError(t *testing.T) {
 		{with(`"limits": {"header_count": 9}`), "limits: header_count: 9"},
 		{with(`"limits": {"header_count": 1001}`), "limits: header_count: 1001"},
 		{with(`"limits": {"body_bytes": 0}`), "limits: body_bytes: 0"},
+		{with(`"limits": {"connections": 0}`), "limits: connections: 0"},
+		{with(`"limits": {"connections": 1000001}`), "limits: connections: 1000001"},
+		{with(`"limits": {"connections_per_address": 0}`), "limits: connections_per_address: 0"},
+		{with(`"limits": {"connections_per_address": 5001}`), "limits: connections_per_address: 5001 is not between 1 and connections (5000)"},
 		{with(`"limits": null`), "limits: header_bytes: 0"},
+		{with(`"rate_limits": null`), "rate_limits: user: per_minute: 0"},
+		{with(`"rate_limits": {"users": {}}`), `unknown object member name "users"`},
+		{with(`"rate_limits": {"user": null}`), "rate_limits: user: per_minute: 0"},
+		{with(`"rate_limits": {"user": {"per_minute": 0}}`), "rate_limits: user: per_minute: 0"},
+		{with(`"rate_limits": {"user": {"per_minute": 1000001}}`), "rate_limits: user: per_minute: 1000001"},
+		{with(`"rate_limits": {"stranger": {"per_minute": 0.5}}`), "/rate_limits/stranger/per_minute"},
+		{with(`"rate_limits": {"stranger": {"burst": -1}}`), "rate_limits: stranger: burst: -1"},
+		{with(`"rate_limits": {"stranger": {"at_once": 0}}`), "rate_limits: stranger: at_once: 0"},
+		{with(`"rate_limits": {"stranger": {"per_minute": 1, "burst": 61}}`), "burst: with 1 in a minute, 61 need 1h1m0s"},
+		{with(`"breaker": null`), "breaker: clients: 0"},
+		// With 1, one user with a slow page could close a service for everybody.
+		{with(`"breaker": {"clients": 1}`), "breaker: clients: 1 is not between 2 and 1000"},
+		{with(`"breaker": {"clients": 1001}`), "breaker: clients: 1001"},
+		{with(`"breaker": {"pause": "999ms"}`), "breaker: pause: 999ms"},
+		{with(`"breaker": {"pause": "1h1s"}`), "breaker: pause: 1h0m1s"},
 		{with(`"timeouts": null`), "timeouts: header: 0s"},
 		{with(`"timeouts": {"header": "0s"}`), "timeouts: header: 0s"},
 		{with(`"timeouts": {"connect": "0s"}`), "timeouts: connect: 0s"},

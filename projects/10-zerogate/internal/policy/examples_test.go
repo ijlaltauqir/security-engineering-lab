@@ -110,8 +110,10 @@ func TestEveryMistakeInTheExamplesIsAnError(t *testing.T) {
 		{strings.Repeat(" ", 1<<20) + `{}`, "larger than 1048576 bytes"},
 	} {
 		var out strings.Builder
+		// In each run, the JSON package of Go takes "cannot" or "unable to" at random, so that no program
+		// depends on its messages.
 		_, err := parse(t, allowAll).Test(hosts, strings.NewReader(test.text), &out)
-		if err == nil || !strings.Contains(err.Error(), test.want) {
+		if err == nil || !strings.Contains(strings.Replace(err.Error(), "unable to", "cannot", 1), test.want) {
 			t.Errorf("%.300s:\n got %v\nwant %s", test.text, err, test.want)
 		}
 	}
