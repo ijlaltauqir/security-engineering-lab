@@ -3,6 +3,43 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-02: 11 rolecall, read the whole account or nothing
+
+**Built:** the first part of rolecall. `rolecall show account.json` reads the saved permissions of an AWS account, and prints all users, groups and roles with their policies. If something is missing in the file, or not clear, it stops and says where. There are 241 tests. They also
+pass with Python 3.11 and 3.12.
+
+**Main idea:** the next parts will say "nobody here can become an admin". This sentence is only true if the tool has seen everything. If half of the file is missing, the admin is in the other half, and the answer looks good. So before the first clever question, there is a boring one: is this
+really the whole account, and did I understand each word?
+
+**How it works:** `reader.py` reads JSON strictly and knows nothing about AWS. `policy.py` makes typed statements out of a policy. `account.py` reads users, groups, roles and policies, and looks if everything that is named is also there. `show.py` prints it. In `tests/accounts.py`, a small
+company is made in code, so there are no real accounts in this repository.
+
+**Security point:** `NotAction` means "everything except this". If a tool does not know this word and skips it, or puts it into the same list as `Action`, it says the opposite of AWS. So a word that rolecall does not know is an error and never skipped. And `NotAction` has no list
+of its own. It is the same type as `Action`, with `inverted=True`, so that the next parts cannot forget it.
+
+**Mistakes and surprises, found by trying it:**
+
+- The plan said: look for `IsTruncated`, and then you know if a part is missing. This is not enough. I used the real command line of AWS with a copy of AWS on my own computer (`moto`). With `--max-items`, it removes `IsTruncated`, and only writes a `NextToken`. With the plan alone, rolecall would
+  have read half an account and said nothing.
+- With `--filter`, somebody can save everything but the roles. No name is missing then. But AWS writes next to each policy how many have it. So rolecall counts too, and if the numbers are not the same, there is a warning and exit code 3.
+- I saved a policy with `"Action": "iam:*", "Action": "s3:GetObject"`. In the export there was only `s3:GetObject`, without a warning, because the command line also reads JSON with Python. AWS says that it still follows such old policies, and that both count. So somebody is nearly an admin, and the
+  file shows a harmless user. rolecall cannot see this. It is in the Limits, with a way to see the original text (`--debug`).
+- My own mistake: I had written `if identity.boundary`. In Python, an empty text is false. So a limit with an empty name was the same as no limit. I did not see it. A test that puts wrong values into each place of the example found it.
+- `moto` has 1,644 real policies from Amazon in it. All of them can be read. This was important, because a strict tool that refuses good policies is useless.
+
+I broke the code in 618 small ways. First, the tests noticed 559, and now 568. One gap was real: no test had a role with a limit. The other 50 are mostly words in messages.
+
+**What does not work:** I have no AWS account, so I never compared it with the real AWS. I could not find out what AWS does with each kind of empty list, so all of them are errors. And if the limit of a user is missing in the file, nobody notices it. `moto` does exactly this: it forgets the
+limits of users.
+
+**Can you explain it?**
+1. Why is a field that rolecall does not know only a warning, but a word in a policy that it does not know is an error?
+2. Somebody saves the account with `--filter` and without the roles. Every name in the file is there. How can rolecall still see that something is missing, and which role would it not notice?
+3. Why does rolecall keep `v1` of a policy, if only `v2` is in force?
+
+**Try it yourself:** in `projects/11-rolecall`, call `python tests/accounts.py account.json`. Then take the limit of Bob away: `jq 'del(.UserDetailList[1].PermissionsBoundary)' account.json | rolecall show -`. There is no warning, and the exit code is 0. Now look at the policy `no-iam` in
+`account.json`. Which number there shows that a limit is missing? Write a check for it. `_compare_counts` in `account.py` is almost the same. Then run `rolecall` again, and the tests too.
+
 ## 2027-01-02: 11 rolecall, the plan for a new project
 
 **Built:** no code yet, only the plan. All boxes of projects 01 to 10 are ticked, so the roadmap gets a new project: rolecall, with 8 boxes. It will read the saved permissions of an AWS account, and say who can do what.

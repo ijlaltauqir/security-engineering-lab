@@ -40,3 +40,5 @@ projects/10-zerogate/audit.*
 projects/10-zerogate/gate.log
 # private keys from cmd/fakeca
 projects/10-zerogate/demo-certs/
+# the saved account of rolecall is a map for an attacker
+projects/11-rolecall/*.json

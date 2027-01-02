@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/ijlaltauqir/security-engineering-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/ijlaltauqir/security-engineering-lab/actions/workflows/ci.yml)
 
-Ten finished security tools, built from easy to advanced, and an eleventh is next. All of them are
+Ten finished security tools, built from easy to advanced, and an eleventh is in progress. All of them are
 defensive, tested, and small enough to read in one sitting.
 
 | # | Project | What it does | Level | Status |
@@ -17,7 +17,7 @@ defensive, tested, and small enough to read in one sitting.
 | 08 | [peek](projects/08-peek) | Static malware triage: finds disguised files, packed programs and hidden addresses, searches with YARA rules, says what a Windows or Linux program can do, and explains a risk score, without running the file | Hard | Done |
 | 09 | [minisiem](projects/09-minisiem) | Small SIEM: collects logs, finds attacks with Sigma rules that are tested like code, makes one alert of 200 attempts, and has a dashboard with login and roles. loghunter, netsentry and honeytrap feed it, and a demo starts all of it with one command | Hard | Done |
 | 10 | [zerogate](projects/10-zerogate) | Zero-trust reverse proxy in Go, without any package of others. Checks who somebody is (signed tokens, OpenID Connect with PKCE, mTLS) and what he may do (rules with a test command), has limits for each user and a circuit breaker, and an audit log in which every later change is visible. With fuzz tests, a container without a shell, an SBOM and a threat model | Advanced | Done |
-| 11 | rolecall | Reads the saved permissions of an AWS account and says who can do what, and who can make himself an admin. Never contacts AWS | Advanced | Next |
+| 11 | [rolecall](projects/11-rolecall) | Reads the saved permissions of an AWS account and will say who can do what, and who can make himself an admin. Never contacts AWS. Today it reads the whole account, and refuses a file in which something is missing | Advanced | In progress |
 
 - [ROADMAP.md](ROADMAP.md) splits each project into small tasks.
 - [JOURNAL.md](JOURNAL.md) explains what each task added and the idea behind it.
