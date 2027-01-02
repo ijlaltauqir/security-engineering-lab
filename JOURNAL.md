@@ -3,6 +3,34 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-02: 11 rolecall, the plan for a new project
+
+**Built:** no code yet, only the plan. All boxes of projects 01 to 10 are ticked, so the roadmap gets a new project: rolecall, with 8 boxes. It will read the saved permissions of an AWS account, and say who can do what.
+
+**Main idea:** the ten projects look at passwords, files, logs, networks, programs and one gate. Nothing looks at the cloud. There, often nobody has to break in. Somebody has a permission that looks small, and with it he can give himself all others. In a list of 200 policies, no person sees this. A program can, because it is a graph:
+who can become whom?
+
+**How it works:** `ROADMAP.md` has the boxes, and each one needs the one before. First read the account, then match patterns, then decide about one question (`can`). Only after this come the big questions: what is dangerous, which path goes to admin, and which permissions does nobody use.
+
+**Security point:** the tool never asks for an AWS key. The owner saves a file with one command, and rolecall reads the file. So a hole in rolecall cannot change anything in the account. But the file is also a map for an attacker, so it does not belong in Git.
+
+**Mistakes and surprises, found by trying it:** I tested the plan with small scripts, before writing it down. I used `botocore`, the library below the AWS command line, and without any AWS account.
+
+- A policy in which `Effect` is written two times, first `Deny` and then `Allow`, comes out of `botocore` as `Allow`, without a warning. JSON in Python keeps only the last one. So the first box says that a doubled key is an error. But if the AWS command line has already removed it, rolecall cannot see it any more.
+- The easy way to match `*` is a regular expression, with `.*` for each star. With 5 stars and 100 letters it needed 0.09 seconds, and with 6 stars 1.5 seconds. With 8 stars and 120 letters it was not finished after 100 seconds, and I stopped it. So one strange policy could stop the whole tool.
+- `fnmatch` from Python is also wrong here. For it, `[x]` means "the letter x", and in a policy it is only a name with brackets.
+- The export has a field `IsTruncated`. If it is true, a part is missing, and the tool would say "nobody is admin" about an account that it has only half seen.
+- There is nothing in the export about organization policies, the policies of buckets, or MFA. So "yes" will often mean "yes, if nothing else forbids it", and the tool has to say this.
+
+**What does not work:** there is nothing to run. I have no AWS account here, so later I cannot compare the answers with the real AWS. The tests will use cases from the rules that AWS has written down, and the README must say this.
+
+**Can you explain it?**
+1. A user has only one permission: he can write a new version of a policy. Why can this be the same as admin?
+2. Why does the tool read a file, and not ask AWS with a key? What is worse with the file?
+3. `can` does not know from which network somebody comes, but the policy asks for it. Why is "no" a bad answer here, and "yes" too?
+
+**Try it yourself:** call `python3 -c 'import json; print(json.loads("{\"Effect\": \"Deny\", \"Effect\": \"Allow\"}"))'`. Which one is left? minisiem already has an answer to this: look for `_no_repeats` in `projects/09-minisiem/src/minisiem/reader.py`, and say what it does with the same text. The first box needs the same idea.
+
 ## 2027-01-02: 10 zerogate, random input, a closed container, and a list of all threats
 
 **Built:** zerogate is finished, and so is the last box of the roadmap. There are 8 *fuzz tests*, which give random input to the gate. It runs in a container with nothing in it but the gate, and there is a list of what is in it (an *SBOM*). `THREATS.md` says what can go wrong. There are 276 normal tests in Go,
