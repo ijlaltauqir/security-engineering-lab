@@ -3,6 +3,43 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-02: 10 zerogate, random input, a closed container, and a list of all threats
+
+**Built:** zerogate is finished, and so is the last box of the roadmap. There are 8 *fuzz tests*, which give random input to the gate. It runs in a container with nothing in it but the gate, and there is a list of what is in it (an *SBOM*). `THREATS.md` says what can go wrong. There are 276 normal tests in Go,
+before there were 262.
+
+**Main idea:** all my tests only try what I have thought of. This time, I wanted to find what I have *not* thought of. There are two ways. A machine changes an input a million times, and looks if something strange comes out. Or I take the picture of the whole system, and ask the same six questions about each part. They are called
+*STRIDE*. I did both, and the questions found more than the machine.
+
+**How it works:** each `fuzz_test.go` has a question that is always the same, such as "did the rules allow everything that the upstream gets?". `fuzz.sh` runs all of them. In the `Dockerfile`, one image builds the gate, and only the finished program goes into the other one, which has no shell. `cmd/sbom` reads from this
+program what it was built from. `threats_test.go` looks if each test in `THREATS.md` really exists.
+
+**Security point:** there was a real hole, and 262 tests did not see it. I had always asked what a hacked wiki can *read*. It gets no token and no cookie. But what can it *write*? It answers with `Set-Cookie`, and gives Alice the session of Mallory. From then on, the log says "mallory" for everything that Alice does. I tried it, and
+it worked. It also worked in a `103 Early Hints`, an answer before the answer, and there nobody looked at the headers at all. Now the gate takes its own cookies out of each answer, and writes a warning.
+
+**Mistakes and surprises, found by trying it:**
+
+- The second hole: a key of 32 zeros. For RSA, the gate refused keys for which everybody can sign. But for Ed25519, there are also some, and with 32 zeros, one fixed signature was right for a quarter of all texts. My first fuzz test had this key in it and said that all was fine, because it tried only one text. I found it because I did not
+  believe the test.
+- The fuzzer found a small one alone, after one second. If there was a strange space in front of the name of a cookie, the gate took it away, and so a broken cookie became a good one. Nobody can steal something with this, but a gate must not invent cookies.
+- Most of the time, the fuzzer did nothing. Go needs up to a minute to make one interesting input shorter. With a limit for this, it tried seven times as many inputs in the same 20 seconds.
+- I broke the code in 47 small ways, and the container in 9. In the first round, the tests did not notice 6 of them, and in the last round still 2. Two times, I thought that they had noticed it, but the program could not even be built. Now all 56 are noticed.
+- In the container, the gate sees all clients of this computer as `172.19.0.1`. A rule with `networks` is worth nothing there.
+
+The program in the image and the one that I built next to it have the same bytes, and there is a test for this. I checked the SBOM with the Python library of CycloneDX, and logged in with Chromium through the containers.
+
+I could not get the real images here, because the servers were not reachable. So I tested with images that I made myself. `govulncheck`, which knows the known holes in Go, also needs the internet. Both run in CI, and so for the first time after this commit.
+
+**What does not work:** a fuzzer that finds nothing is no proof. It only says that it found nothing in this time. The container does not help against a hole in Linux. And the biggest risks are still there: who steals a cookie is this user until it is over, and who owns the provider can be everybody.
+
+**Can you explain it?**
+1. The wiki is hacked, and gives Alice the session of Mallory. Why can the encryption of the cookie not stop this? And what does Mallory win, if she can already change every page of the wiki?
+2. Random input finds a crash easily. Why does it not find a gate that lets the wrong person in? What must a fuzz test have for this?
+3. An intruder can run his own code in the gate. What does he not find in this container, and what can he still do?
+
+**Try it yourself:** in `projects/10-zerogate`, make a small mistake. In `internal/policy/path.go`, in the line with `encoded`, write `%[0-9]{2}`, so that the letters are forgotten. First call `go test -run Fuzz ./internal/policy`. This only tries the inputs that are written down, and it says `ok`. Now call
+`go test -run '^$' -fuzz FuzzPath -fuzzminimizetime 100x ./internal/policy`. I needed between 5 and 37 seconds. What did it find, and how would you use this to open `/admin`? At the end, take your mistake back, and delete the new folder `internal/policy/testdata`.
+
 ## 2027-01-02: 10 zerogate, a log that nobody can change in secret
 
 **Built:** zerogate writes down who did what, and `zerogate verify-log` finds each change that somebody makes later. There is also `new-log`, which makes the key, and a page with numbers for Prometheus. There are 262 tests in Go, before there were 220.

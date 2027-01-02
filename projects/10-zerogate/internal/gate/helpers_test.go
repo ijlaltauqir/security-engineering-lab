@@ -61,7 +61,7 @@ func start(t *testing.T, upstream http.Handler, change func(*config.Config)) tes
 
 // settings are the defaults for one upstream. Only the limits for one client are much higher, because most
 // tests are not about them, and all come from the same address.
-func settings(t *testing.T, upstream string) config.Config {
+func settings(t testing.TB, upstream string) config.Config {
 	t.Helper()
 	cfg, err := config.Parse(strings.NewReader(fmt.Sprintf(
 		`{"without_login": true, "routes": [{"host": %q, "upstream": %q}]}`, host, upstream)))

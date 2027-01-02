@@ -1,10 +1,13 @@
 package gate
 
 import (
+	"bufio"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ijlaltauqir/security-engineering-lab/projects/10-zerogate/internal/config"
 )
@@ -236,5 +239,36 @@ func TestTheAnswerIsCleaned(t *testing.T) {
 	id := gate.requests(1)[0].ID
 	if got := answer.Header["X-Zerogate-Request-Id"]; len(got) != 1 || got[0] != id {
 		t.Errorf("the id is %q, and not %q", got, id)
+	}
+}
+
+// Some pages send a part of the answer now, and the next one later, such as a chat. The client must get each part
+// at once, and not everything at the end.
+func TestEachPartOfAnAnswerComesAtOnce(t *testing.T) {
+	seen := make(chan bool)
+	gate := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "first")
+		w.(http.Flusher).Flush()
+		select {
+		case <-seen:
+		case <-time.After(5 * time.Second):
+			t.Error("the client did not get the first part")
+		}
+		io.WriteString(w, "second")
+	}), nil)
+	conn := gate.dial()
+	io.WriteString(conn, get())
+	answer, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make([]byte, len("first"))
+	if _, err := io.ReadFull(answer.Body, first); err != nil || string(first) != "first" {
+		t.Errorf("the first part is %q, error %v", first, err)
+	}
+	close(seen)
+	if rest, err := io.ReadAll(answer.Body); err != nil || string(rest) != "second" {
+		t.Errorf("the rest is %q, error %v", rest, err)
 	}
 }

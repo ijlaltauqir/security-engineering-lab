@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 )
 
-// WriteDemo makes the files for examples/zerogate-tls.json. There are three CAs, because each one answers
-// another question. If one CA did all of it, the certificate of a laptop would also be good for the
-// upstream, and somebody could go around the gate.
+// WriteDemo makes the files for examples/zerogate-tls.json and examples/zerogate-container.json. There are
+// three CAs, because each one answers another question. If one CA did all of it, the certificate of a laptop
+// would also be good for the upstream, and somebody could go around the gate.
 func WriteDemo(folder string) error {
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		return err
@@ -26,6 +26,6 @@ func WriteDemo(folder string) error {
 		devices.Save(folder, "laptop-8", ForClient("laptop-8")),
 		strangers.Save(folder, "false-laptop-7", ForClient("laptop-7")),
 		internal.Save(folder, "gate-to-upstream", ForClient("zerogate")),
-		internal.Save(folder, "wiki", ForServer("127.0.0.1")),
+		internal.Save(folder, "wiki", ForServer("127.0.0.1", "wiki")), // in a container, its address is "wiki"
 	)
 }

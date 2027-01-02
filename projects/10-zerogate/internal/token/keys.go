@@ -141,7 +141,24 @@ func (j jwk) ed25519() (ed25519.PublicKey, error) {
 	if len(x) != ed25519.PublicKeySize {
 		return nil, errors.New("x must have 32 bytes")
 	}
+	if isForgeable(x) {
+		return nil, errors.New("everybody can write a signature for it")
+	}
 	return x, nil
+}
+
+// isForgeable finds a few special keys, such as 32 zeros (points of small order). A provider could publish them by
+// mistake. For them, a signature that everybody can write down is right for many texts, or for all of them. So
+// we try it. For a normal key, this signature is never right.
+func isForgeable(public ed25519.PublicKey) bool {
+	signature := make([]byte, ed25519.SignatureSize)
+	signature[0] = 1 // the first half is the neutral point, and the second half is the number 0
+	for i := range 64 {
+		if ed25519.Verify(public, []byte{byte(i)}, signature) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasSigned checks a signature. It looks only at the type of our key. Many libraries looked at the

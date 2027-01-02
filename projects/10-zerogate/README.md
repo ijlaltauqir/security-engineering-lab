@@ -7,10 +7,11 @@ In many companies, who is inside of the network can open everything there. So on
 attacker. *Zero trust* means that the network is no proof of anything: each request must show who it is from, and somebody checks
 if he may do this. zerogate is this somebody, for programs that have no login of their own.
 
-**It is not finished.** Today, it is a proxy that is hard to trick. A program must send a token with each request, and a person logs in with the browser. So the gate knows *who* somebody
+It is a proxy that is hard to trick. A program must send a token with each request, and a person logs in with the browser. So the gate knows *who* somebody
 is, and it has rules about who may do what. What no rule allows is forbidden. It speaks TLS, and both the computers of the clients and the programs behind it can show a certificate (*mTLS*). One client cannot take
-everything for himself, and one broken service does not stop the others. It writes down who did what, and nobody can change this later without being noticed. What is missing are tests with random input, a container, and a list of all threats. This is
-the [next step](../../ROADMAP.md).
+everything for himself, and one broken service does not stop the others. It writes down who did what, and nobody can change this later without being noticed. It also runs in a [container](#in-a-container) that has nothing in it but the gate.
+
+[THREATS.md](THREATS.md) is the list of all attacks that I have thought about: what stops each of them, which test shows this, and what is left.
 
 ## Try it
 
@@ -545,6 +546,86 @@ zerogate_audit_errors_total 0
 
 There are no users in it, because this would be a list of who works when. And the names of services are only the ones from the settings. If a client could bring a new name into it with each request, he would fill the memory. All wrong names count together, with `service=""`. The status 0 means that the client left before the answer.
 
+## In a container
+
+The demo has four containers: the gate, a wiki, the fake provider, and one that makes the certificates and then ends. You need only Docker, and no Go:
+
+```console
+$ docker compose up --build --detach
+$ docker compose cp zerogate:/certs demo-certs
+$ get() { token=$(curl -s http://127.0.0.1:9100/token -d user=$1 -d "groups=$2"); }
+$ ask() { curl -sS --cacert demo-certs/public-ca.pem --connect-to ::127.0.0.1: -H "Authorization: Bearer $token" "$@"; }
+$ get alice staff
+$ ask https://wiki.example.com:8443/help | head -1
+GET /help
+$ ask https://wiki.example.com:8443/
+zerogate: you may not do this (request LDBFSUSFZSOTFXL3GFLP35UTLN)
+$ ask https://wiki.example.com:8443/ --cert demo-certs/laptop-8.pem --key demo-certs/laptop-8.key | head -1
+GET /
+```
+
+In the first 10 seconds, the answer can be 503, because the gate starts before the provider, and then asks again for the keys. <https://wiki.localhost:8443/help> also works in a browser. It warns you, because it does not know the CA of the demo.
+`docker compose down --volumes` deletes everything.
+
+**What does an intruder find?** Let us say that somebody has found a hole in the gate, and can run his own code there. The next step is normally a shell. But the image is *distroless*: there is no shell, no `curl` and no package manager, only one program:
+
+```console
+$ docker compose exec zerogate sh
+OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH
+```
+
+| Wall | Without it |
+|---|---|
+| One program, and no shell | He uses the tools that are already there |
+| Not root (user 65532), no capabilities, and `no-new-privileges` | A mistake in Linux is much easier to use as root |
+| Everything is read-only, but not `/log` | He changes the gate, and is still there after a restart |
+| Limits for memory and processes | He takes the whole computer |
+| The wiki is in another network, which has no way out | He goes from the wiki to the internet, and brings the pages there |
+
+The wiki has no port, so only the gate finds it. From this computer, somebody can still try its address directly. But then it wants the certificate of the gate:
+
+```console
+$ address=$(docker inspect zerogate-wiki-1 --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+$ curl -sSk https://$address:9443/
+curl: (56) OpenSSL SSL_read: OpenSSL/3.5.10: error:0A00045C:SSL routines::tlsv13 alert certificate required, errno 0
+```
+
+For your own services, take the part `zerogate` from [`compose.yaml`](compose.yaml), with your own settings and certificates. The files must be readable for the user 65532. With `audit`, put the log and its state into `/log` and give it a volume. First, `new-log` makes the key there:
+
+```console
+$ docker run --rm -v zerogate-log:/log zerogate new-log --key /log/audit.key --state /log/audit.state
+zerogate: /log/audit.state is for the gate
+zerogate: /log/audit.key is for you. Bring it to another computer, because who has it can write a false log
+```
+
+### What is in it?
+
+When there is news about a hole in some package, everybody asks: do we have this? The answer should not need a day. So there is a list in the image, an *SBOM* (software bill of materials), in the format [CycloneDX](https://cyclonedx.org/):
+
+```console
+$ docker compose cp zerogate:/zerogate.cdx.json .
+$ jq -r '.components[] | .purl' zerogate.cdx.json
+pkg:golang/std@1.27.5
+pkg:deb/debian/base-files@13ubuntu10.5?arch=amd64
+pkg:deb/debian/netbase@6.4?arch=all
+pkg:deb/debian/tzdata@2026f-0ubuntu0.24.04.1?arch=all
+```
+
+The gate itself is only Go. The other three are from the image around it. (Here they are from Ubuntu, because I could not download the real image on this computer, see the [limits](#limits).) The list comes from
+[`cmd/sbom`](cmd/sbom/main.go), which has about 200 lines. It reads the finished program and not `go.mod`, so it cannot be about another version than the one that runs.
+
+It also has the SHA-256 of the program. Everybody who builds the same code with the same Go gets the same bytes. So you do not need to believe me that the program in the image is this source code:
+
+```console
+$ jq -r '.metadata.component.hashes[0].content' zerogate.cdx.json
+14b9cdb542904d00acd454db04c9c3a7cd3e7af8115e531c94ba8109c38a0de8
+$ CGO_ENABLED=0 go build -trimpath -buildvcs=false ./cmd/zerogate && sha256sum zerogate
+14b9cdb542904d00acd454db04c9c3a7cd3e7af8115e531c94ba8109c38a0de8  zerogate
+```
+
+In CI, [`govulncheck`](https://go.dev/blog/govulncheck) from the Go team compares this with a list of known holes, for the code and also for the program in the image. It only complains if our code really calls the function with the hole. It also runs each Monday without a
+change here, because the news does not wait for my next commit.
+
 ## How a login in the browser works
 
 This is *OpenID Connect*. The gate never sees a password. It only asks the provider who it was:
@@ -592,6 +673,7 @@ The gate remembers nothing about sessions. All of it is in the cookie, encrypted
 | **He uses a cookie for something else**: the session of the wiki in the shop, or a login that has just begun as a session | The name of the cookie and the name of the service are part of the encryption (*associated data*), so it does not open |
 | **He uses an old cookie.** Browsers delete them, but he has a copy | The end is inside of the cookie |
 | **The upstream is hacked**, and wants to be Alice | It never gets our cookies, and a script in a page cannot read them (`HttpOnly`) |
+| **The upstream is hacked, and writes our cookie.** It answers with `Set-Cookie: __Host-zerogate-session=...` and the session of Mallory. Then the log says "mallory" for everything that Alice does | The gate takes such a cookie out of the answer, and there is a warning in the log |
 | **A hacked `shop.example.com` gives Alice a cookie for the wiki**, with the session of the attacker | The browser does not allow this for a name with `__Host-` |
 | **His page sends a form to the wiki**, and the browser of Alice adds the cookie (*CSRF*) | `SameSite=Lax` stops this for other websites. But another port, or another host of the same domain, is the same "site". So the gate also asks the browser where a request is from (`Sec-Fetch-Site`, `Origin`) |
 | **He chooses where Alice lands after the login**, with a link to `//evil.example/` | The way back always begins with our own address |
@@ -625,6 +707,7 @@ check tokens, but it can never make one.
 | **He uses another paper with a good signature**, such as a `logout+jwt` | Only the types for a login are good |
 | **His name is `admin` with a space at the end.** HTTP deletes the space, so the upstream sees `admin` | A name that changes in a header is refused. Also letters that only look like an `a` |
 | **He writes `sub` twice**, so two programs see two names | This is an error, as in the settings |
+| **The provider publishes a broken key**, such as 32 zeros for Ed25519. For a few such keys, there is one signature that everybody can write down, and it is right for many texts | The gate tries this signature with each key. If it is right, it does not take the key |
 | **He invents names of keys**, so that the gate asks the provider again and again | The gate asks only once in 10 seconds |
 
 This is the first one. `part` makes base64 as it is in a token:
@@ -651,6 +734,7 @@ nobody comes in (503). Without this end, who has the stolen key would only need 
 | **He deletes what the gate says**, with `Connection: X-Zerogate-User`. This tells a proxy: this header is only for you, do not give it on | It deletes first, and sets its own headers after this |
 | **He says it after the body.** A *trailer* is a header that comes last | It gives no trailers of a request to the upstream |
 | **He opens a tunnel**, with `Upgrade: h2c`. After this, the proxy only copies bytes, and does not see the requests in them | It ignores `Upgrade`, so this stays a normal request. If the upstream wants to change the protocol, this is an error |
+| **The upstream sends headers before its answer**, in a `103 Early Hints`. `ReverseProxy` gives all of them on, and no check sees them | The client gets only the real answer |
 | **He hides a second request in the first one** (*request smuggling*), with two different lengths | `net/http` reads the request, and writes a new one with only one length |
 | **He uses another name** in `Host`, to reach a service that is only for the inside, or to get false links into the mails of the upstream | Only names from the settings work. The upstream gets the name from the settings, and not the text of the client |
 | **He is slow.** Many clients that never finish keep all places of a server (*Slowloris*) | Everything has a timeout: headers, body, answer, and also a client who does not read |
@@ -861,7 +945,7 @@ $ jq -c 'select(.msg == "keys") | [.level, .known, .problem]' gate.log
 | [`internal/limit/places.go`](internal/limit/places.go) | What is open at the same time: requests and connections |
 | [`internal/limit/breaker.go`](internal/limit/breaker.go) | The circuit breaker |
 | [`internal/gate/pages.go`](internal/gate/pages.go) | The pages of the gate itself: the way back from the provider, and the logout |
-| [`internal/gate/headers.go`](internal/gate/headers.go) | The headers that a client must not send |
+| [`internal/gate/headers.go`](internal/gate/headers.go) | The headers that a client must not send, and what comes before an answer |
 | [`internal/gate/body.go`](internal/gate/body.go) | Remembers if a problem is the fault of the client or of the upstream |
 | [`internal/login/login.go`](internal/login/login.go) | The login: the beginning, the end, and who has a session |
 | [`internal/login/cookies.go`](internal/login/cookies.go) | Encrypts the cookies, and keeps them away from the upstream |
@@ -872,6 +956,9 @@ $ jq -c 'select(.msg == "keys") | [.level, .known, .problem]' gate.log
 | [`internal/certs/certs.go`](internal/certs/certs.go) | Reads certificates and keys, and finds the mistakes in them |
 | [`internal/certs/watch.go`](internal/certs/watch.go) | Notices new files |
 | [`internal/files/files.go`](internal/files/files.go) | Reads a file, and refuses a secret one that others can read |
+| [`cmd/sbom/main.go`](cmd/sbom/main.go) | Writes the list of what is in a program |
+| [`Dockerfile`](Dockerfile), [`compose.yaml`](compose.yaml) | The image, and the demo with its walls |
+| [`fuzz.sh`](fuzz.sh) | Gives random input to the gate, see [Tests](#tests) |
 | [`cmd/fakeca/main.go`](cmd/fakeca/main.go), [`internal/fakeca`](internal/fakeca/fakeca.go) | Makes certificates for tests |
 | [`cmd/echo/main.go`](cmd/echo/main.go) | The small upstream for tests |
 | [`cmd/fakeidp/main.go`](cmd/fakeidp/main.go), [`internal/fakeidp`](internal/fakeidp/fakeidp.go) | The fake provider for tests |
@@ -943,7 +1030,14 @@ sees that something is missing. A short answer that looks complete is worse than
 - **`allowed` means that the rules have allowed it**, and not what the upstream did. What is in a form or after the `?` is not in the log.
 - **Who fills the disk closes the gate for everybody**, and lines about strangers fill it too, up to 300 in a minute for each address. This is the price if nothing may happen without a line. So give the log its own disk, and watch how full it is.
 - **In the audit log, there are names and addresses of people.** Who may read it, and when it is deleted, can be a question for the law.
-- **Everybody on the computer of the gate can read the metrics**, because this page has no login.
+- **Everybody on the computer of the gate can read the metrics**, because this page has no login. In a container, nobody else can reach it. Prometheus must share the network of the gate, as the fake provider does in the demo.
+- **In a container, the gate does not always see who it is.** Docker gives all clients from the same computer one address, such as `172.19.0.1`. With Docker Desktop, this is often so for all clients. Then they share one limit for strangers, and a rule with `networks` is worth nothing. Look at `client` in the log before you write one.
+- **The base images have no fixed hash**, only a version. So each build gets the newest security updates, but also a bad image if somebody breaks into the place where they are from. For the actions in CI, I decided the other way.
+- **The container was tested here with images that I made myself**, with the same names and the same kind of content, because the real ones were not reachable from my computer. CI builds and tests it with the real ones.
+- **The SBOM does not say everything.** The list of CAs in the image is there without a version, if the image does not name it as a package. And Go has some packages of its own inside, for example for HTTP/2. They count as `std`.
+- **`govulncheck` only knows holes that are known.** And for a new one, somebody must build the image again.
+- **A hacked upstream can still delete our cookie**, for example with `Clear-Site-Data`. Then people must log in again.
+- **`103 Early Hints` does not reach the browser.** Some pages are a little slower because of this.
 - **With `without_login`, there are no rules**, and the path goes on as it is, also with `..` and `%2F`.
 - **A part of the query can disappear.** `ReverseProxy` deletes parameters that are not correct, such as `a=%zz` or `a=1;b=2`, because two programs could understand them differently.
 - **Some attacks are not in the log.** `net/http` refuses a damaged request (400) or too many headers (431) before the gate sees it.
@@ -953,6 +1047,34 @@ sees that something is missing. A short answer that looks complete is worse than
 ```bash
 ../../scripts/check.sh 10-zerogate      # gofmt, go vet, and go test -race
 ```
+
+### Random input
+
+My tests only try what I have thought of. A *fuzzer* tries everything else: it changes an input again and again, and looks if this opens a new way through the code. If yes, it goes on from there.
+
+```console
+$ ./fuzz.sh            # 30 seconds for each test
+$ ./fuzz.sh 10m
+```
+
+But random input only finds a crash, and a gate that lets somebody in does not crash. So each test has a question with a clear answer:
+
+| Test | The question |
+|---|---|
+| [`FuzzRequest`](internal/gate/fuzz_test.go) | Random bytes go to a real gate. Is each request at the upstream one that the rules have allowed, and is everything about the user from the gate? The upstream here reads very strictly, and not with `net/http`, because the gate also uses this |
+| [`FuzzPath`](internal/policy/fuzz_test.go) | Eight ways to read a path, as in Java, on Windows, or two times. Do all of them open the page that the rules have seen? |
+| [`FuzzToken`](internal/token/fuzz_test.go) | It has one good token. Can it make another one? |
+| [`FuzzClaims`](internal/token/fuzz_test.go) | The provider signs everything, also nonsense. Does another JSON package read the same in it? |
+| [`FuzzKeys`](internal/token/fuzz_test.go) | Is there a key for which everybody can sign? |
+| [`FuzzCookies`](internal/login/fuzz_test.go) | Can a hacked upstream be Alice with what it gets? And are all other cookies still there? |
+| [`FuzzVerify`](internal/audit/fuzz_test.go) | The attacker writes the log and the state. Is there another log that is good? |
+| [`FuzzSettings`](internal/config/fuzz_test.go) | Is each file that the gate takes safe? |
+
+To see if they are good for something, I broke the gate on purpose. Without the check of `aud`, it needed 7 seconds to find a token for `zeroFate` that came in, and nobody had told it to look there. When I did not compare the first two digits of a MAC in the log, it needed 0.3 seconds.
+
+`check.sh` also runs these tests, but only with the inputs that are written down in them. What the fuzzer has found is in `testdata/fuzz`, and is tried each time.
+
+### All other tests
 
 The tests speak to a real gate on a port of this computer, with bytes and not with the HTTP client of Go, because this one refuses to send what an attacker sends. They need no internet.
 The tests for the tokens make false ones on purpose. They also check the examples in the standards (RFC 7515 and RFC 8037), because a test with only my own signatures would have my own misunderstandings. Some of them
@@ -969,6 +1091,8 @@ The tests for the certificates make new ones for each test, good and bad ones, a
 The tests for the audit log are the attacker: one changes each byte of a log, one has all files of the gate and tries to change the past, and one is an upstream that looks if its request is already in the log. For a full disk, they ask the system to refuse larger files. One
 log is from a program in Python, so the format cannot change by mistake. Not in the tests, but tried by hand: `kill -9` under load, a small disk, and the metrics with the parser of
 [`prometheus_client`](https://github.com/prometheus/client_python) 0.27.0.
+
+The tests for the container need Docker, and only run with `ZEROGATE_CONTAINER=1`, as in CI. They do not look at the settings of Docker, but at what Linux says about the process: its user, its rights, and its ways out. And they try to go around the gate.
 
 The tests for the login speak to the fake provider. This one is strict: it takes a code only once, and only with the right verifier, secret and address. Not in the tests, but tried by hand: a login in Chromium, also with
 [`oidc-provider`](https://github.com/panva/node-oidc-provider) 9.16.4, which other people have written, and with all three algorithms.

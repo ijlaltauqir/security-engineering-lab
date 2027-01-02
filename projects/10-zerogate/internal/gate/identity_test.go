@@ -25,7 +25,7 @@ type idpWithKeys struct {
 	url string
 }
 
-func fakeidpWithKeys(t *testing.T) idpWithKeys {
+func fakeidpWithKeys(t testing.TB) idpWithKeys {
 	t.Helper()
 	provider := fakeidp.New("https://login.example.com")
 	server := httptest.NewServer(provider)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -158,6 +159,9 @@ func TestRemoveCookies(t *testing.T) {
 		{[]string{"a=1", "__Host-zerogate-session=x; b=2"}, "a=1; b=2"},
 		{[]string{"__Host-other=1; x__Host-zerogate-session=2; c"}, "__Host-other=1; x__Host-zerogate-session=2; c"},
 		{[]string{`q="1 2"; z=a=b`}, `q="1 2"; z=a=b`},
+		{[]string{"\ta=1\t;\t__Host-zerogate-session=x"}, "a=1"},
+		// A damaged name stays damaged, but ours goes away in every form.
+		{[]string{"\u00a0admin=1; \u00a0__Host-zerogate-session=x"}, "\u00a0admin=1"},
 	} {
 		header := http.Header{}
 		for _, line := range test.lines {
@@ -169,6 +173,30 @@ func TestRemoveCookies(t *testing.T) {
 		}
 		if values, ok := header["Cookie"]; ok != (test.want != "") {
 			t.Errorf("%q: the header is %q", test.lines, values)
+		}
+	}
+}
+
+func TestRemoveSetCookies(t *testing.T) {
+	for _, test := range []struct {
+		lines, want []string
+	}{
+		{nil, nil},
+		{[]string{"a=1; Path=/", "b=2"}, []string{"a=1; Path=/", "b=2"}},
+		{[]string{"a=1", "__Host-zerogate-session=x; Path=/; Secure", "b=2"}, []string{"a=1", "b=2"}},
+		{[]string{"__Host-zerogate-login=; Max-Age=0"}, []string{}},
+		{[]string{" \t__Host-zerogate-session=x"}, []string{}},
+		{[]string{"=__Host-zerogate-session=x"}, []string{}},
+		{[]string{" = __Host-zerogate-session=x"}, []string{}},
+		{[]string{"__Host-other=1", "a=__Host-zerogate-session=x"}, []string{"__Host-other=1", "a=__Host-zerogate-session=x"}},
+	} {
+		header := http.Header{}
+		for _, line := range test.lines {
+			header.Add("Set-Cookie", line)
+		}
+		found := RemoveSetCookies(header)
+		if !slices.Equal(header["Set-Cookie"], test.want) || found != (len(test.want) < len(test.lines)) {
+			t.Errorf("%q: %q, and not %q. Found: %v", test.lines, header["Set-Cookie"], test.want, found)
 		}
 	}
 }

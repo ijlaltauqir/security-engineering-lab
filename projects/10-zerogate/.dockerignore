@@ -1,0 +1,5 @@
+# Only the source code goes to Docker. In this folder, there can also be keys and logs from a test.
+*
+!go.mod
+!cmd
+!internal

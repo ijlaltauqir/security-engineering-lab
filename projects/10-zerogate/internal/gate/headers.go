@@ -63,6 +63,19 @@ func removeSpoofed(in, out http.Header, extra []string) (removed []string) {
 	return removed
 }
 
+// finalAnswer does not give on what an upstream sends before its answer, such as "103 Early Hints". ReverseProxy
+// gives on all headers in it, and does not ask ModifyResponse. So nobody has checked them.
+type finalAnswer struct{ http.ResponseWriter }
+
+func (f finalAnswer) WriteHeader(status int) {
+	if status >= 200 {
+		f.ResponseWriter.WriteHeader(status)
+	}
+}
+
+// Unwrap is for ReverseProxy. It wants to send each part of an answer at once, and looks here for a way to do it.
+func (f finalAnswer) Unwrap() http.ResponseWriter { return f.ResponseWriter }
+
 func matches(name string, list []string) bool {
 	name = strings.ToLower(name)
 	return slices.ContainsFunc(list, func(entry string) bool {

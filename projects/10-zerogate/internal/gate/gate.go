@@ -278,6 +278,9 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			answer.Header.Set(requestIDHeader, ex.id)
 			// It tells the browser to use another server for this name, and not the gate.
 			answer.Header.Del("Alt-Svc")
+			if login.RemoveSetCookies(answer.Header) {
+				ex.problem = "the upstream wanted to write a cookie of the gate"
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -289,7 +292,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	ex.asked = true
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(finalAnswer{w}, r)
 	ex.finished = true
 }
 

@@ -117,7 +117,7 @@ Teaches: zero trust, token validation, policy engines, secure Go.
 - [x] mTLS to upstreams and optional client certificates, with certificate reload.
 - [x] Per-identity rate limiting and a circuit breaker.
 - [x] Tamper-evident audit log (hash chain) with a verify command, plus metrics.
-- [ ] Fuzz tests, `govulncheck`, SBOM, distroless container, STRIDE threat model, README.
+- [x] Fuzz tests, `govulncheck`, SBOM, distroless container, STRIDE threat model, README.
 
 ## After project 10
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -373,6 +374,25 @@ func TestTheExampleWithTLS(t *testing.T) {
 	var out strings.Builder
 	if problems, err := cfg.Policy.Test(cfg.Hosts(), tests, &out); problems != 0 || err != nil {
 		t.Errorf("%d problems, error %v\n%s", problems, err, &out)
+	}
+}
+
+// The settings for the container are a second copy, with other addresses and files. The rules must not drift apart.
+func TestTheExampleForTheContainer(t *testing.T) {
+	cfg, err := Load("../../examples/zerogate-container.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := Load("../../examples/zerogate-tls.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Policy, other.Policy) || !reflect.DeepEqual(cfg.Tokens, other.Tokens) ||
+		!reflect.DeepEqual(cfg.Login, other.Login) || !slices.Equal(cfg.Hosts(), other.Hosts()) {
+		t.Errorf("%+v\nis not the same as\n%+v", cfg, other)
+	}
+	if cfg.Listen != "0.0.0.0:8443" || cfg.TLS == nil || cfg.UpstreamTLS == nil {
+		t.Errorf("listen: %q, tls: %+v, upstream_tls: %+v", cfg.Listen, cfg.TLS, cfg.UpstreamTLS)
 	}
 }
 

@@ -2,6 +2,7 @@ package gate
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -367,5 +368,37 @@ func TestTheAddressForTheWayBack(t *testing.T) {
 		if got := mustParse(answer.Header.Get("Location")).Query().Get("redirect_uri"); got != want {
 			t.Errorf("%s: %q, status %d, %s", header, got, answer.StatusCode, body)
 		}
+	}
+}
+
+// A hacked wiki logs in as Mallory, and gives this session to everybody who visits it. Then the log would say that
+// it was Mallory, whatever Alice does.
+func TestAnUpstreamCannotChangeWhoSomebodyIs(t *testing.T) {
+	var stolen string
+	gate, provider := startWithPages(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "</style.css>; rel=preload")
+		w.Header().Add("Set-Cookie", "theme=dark")
+		w.Header().Add("Set-Cookie", stolen+"; Path=/; Secure; HttpOnly")
+		w.WriteHeader(http.StatusEarlyHints) // all headers go out now, and then again with the answer
+		io.WriteString(w, "hello")
+	}), nil)
+	stolen, _ = gate.logIn(provider, "mallory", "/")
+	alice, _ := gate.logIn(provider, "alice", "/")
+	before := len(gate.requests(1))
+
+	conn := gate.dial()
+	io.WriteString(conn, get(page, "Cookie: "+alice, "Connection: close"))
+	data, err := io.ReadAll(conn)
+	text := string(data)
+	if err != nil || !strings.HasPrefix(text, "HTTP/1.1 200 OK\r\n") || !strings.HasSuffix(text, "\r\n\r\nhello") {
+		t.Errorf("the client gets %q, error %v", text, err)
+	}
+	if strings.Contains(text, "zerogate-session") || strings.Count(text, "Set-Cookie: theme=dark\r\n") != 1 {
+		t.Errorf("the client gets %q", text)
+	}
+	// It is a sign that somebody has hacked the wiki.
+	line := gate.requests(before + 1)[before]
+	if line.Level != "WARN" || line.User != "alice" || line.Status != 200 || line.Problem != "the upstream wanted to write a cookie of the gate" {
+		t.Errorf("the log says %+v", line)
 	}
 }

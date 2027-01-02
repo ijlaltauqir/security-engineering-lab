@@ -96,14 +96,35 @@ func setCookie(w http.ResponseWriter, name, value string, maxAge int) {
 	})
 }
 
+// RemoveSetCookies deletes our cookies from an answer of an upstream, and says if there was one. A hacked upstream
+// could log in with its own name, and give this session to everybody who visits it. Then the audit log has the wrong
+// name for everything that they do.
+func RemoveSetCookies(header http.Header) (found bool) {
+	kept := []string{}
+	for _, line := range header["Set-Cookie"] {
+		// A browser can read "=name=value" as a cookie without a name, and then sends back "name=value".
+		if strings.HasPrefix(strings.TrimLeft(line, " \t="), prefix) {
+			found = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if found {
+		header["Set-Cookie"] = kept
+	}
+	return found
+}
+
 // RemoveCookies deletes our cookies from a request and leaves the others. If a hacked upstream got
 // them, it could be this user until the session is over.
 func RemoveCookies(header http.Header) {
 	kept := []string{}
 	for _, line := range header["Cookie"] {
 		for part := range strings.SplitSeq(line, ";") {
-			part = strings.TrimSpace(part)
-			if part != "" && !strings.HasPrefix(part, prefix) {
+			// Only these two are allowed around a cookie. TrimSpace would also take away others, and then a
+			// damaged name such as "\u00a0admin" would become "admin" here.
+			part = strings.Trim(part, " \t")
+			if part != "" && !strings.HasPrefix(strings.TrimSpace(part), prefix) {
 				kept = append(kept, part)
 			}
 		}

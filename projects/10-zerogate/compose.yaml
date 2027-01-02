@@ -1,0 +1,72 @@
+# docker compose up --build --detach
+#
+# A demo with everything: the gate, a wiki behind it that nobody can reach directly, and a fake provider. For your
+# own services, take "zerogate" with its walls, and your own settings and certificates.
+name: zerogate
+
+# Each container has the same walls.
+x-walls: &walls
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  # Without this, everybody can write in /dev/shm, also if the filesystem is read-only.
+  ipc: none
+  mem_limit: 512m
+  pids_limit: 64
+  restart: unless-stopped
+
+# The fake programs are all in one image.
+x-demo: &demo
+  <<: *walls
+  image: zerogate-demo
+  build: {context: ., target: demo}
+
+services:
+  zerogate:
+    <<: *walls
+    image: zerogate
+    build: {context: ., target: zerogate}
+    # Only this computer. The second one is for the provider, see below.
+    ports: ["127.0.0.1:8443:8443", "127.0.0.1:9100:9100"]
+    networks: [outside, inside]
+    volumes:
+      - ./examples/zerogate-container.json:/settings/zerogate.json:ro
+      - certs:/certs:ro
+    depends_on:
+      certificates:
+        condition: service_completed_successfully
+
+  # It has no port, and its network has no way out. And if somebody reaches it, it asks for the certificate of the gate.
+  wiki:
+    <<: *demo
+    command: [/echo, --listen, "0.0.0.0:9443", --cert, /certs/wiki.pem, --key, /certs/wiki.key,
+              --client-ca, /certs/internal-ca.pem]
+    networks: [inside]
+    volumes: ["certs:/certs:ro"]
+    depends_on:
+      certificates:
+        condition: service_completed_successfully
+
+  # The gate only believes a provider with http:// if it is on the same computer. So this one shares the network of the
+  # gate, and is 127.0.0.1:9100 for the gate and also for your browser. A real provider has https://, and needs no trick.
+  provider:
+    <<: *demo
+    command: [/fakeidp, --listen, "0.0.0.0:9100"]
+    network_mode: "service:zerogate"
+    depends_on: [zerogate]
+
+  # Makes new certificates at each start, and ends.
+  certificates:
+    <<: *demo
+    command: [/fakeca, --folder, /certs]
+    network_mode: none
+    restart: "no"
+    volumes: ["certs:/certs"]
+
+networks:
+  outside:
+  inside:
+    internal: true
+
+volumes:
+  certs:

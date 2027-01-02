@@ -2,9 +2,12 @@ package token
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json/v2"
+	"fmt"
 	"math/big"
 	"slices"
 	"strings"
@@ -121,6 +124,42 @@ func TestKeysThatWeDoNotUse(t *testing.T) {
 		}
 		if len(ignored) != 1 || !strings.Contains(ignored[0], test.want) {
 			t.Errorf("%s: ignored is %q, and not %q", name, ignored, test.want)
+		}
+	}
+}
+
+// These are all keys of this kind, from the list in libsodium. For each of them, Mallory needs no private key.
+func TestKeysForWhichEverybodyCanSign(t *testing.T) {
+	signature := make([]byte, 64)
+	signature[0] = 1
+	for _, text := range []string{
+		"0000000000000000000000000000000000000000000000000000000000000000",
+		"0100000000000000000000000000000000000000000000000000000000000000",
+		"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+		"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	} {
+		public := must(hex.DecodeString(text))
+		for _, sign := range []byte{0, 0x80} { // the last bit says left or right
+			public[31] = public[31]&0x7f | sign
+			// She only changes something in the text until it fits. This shows that the attack is real.
+			forged := 0
+			for i := range 200 {
+				if ed25519.Verify(public, fmt.Append(nil, "admin ", i), signature) {
+					forged++
+				}
+			}
+			_, err := jwk{Type: "OKP", Curve: "Ed25519", ID: "a", X: encode(public)}.parse()
+			if forged == 0 || err == nil || !strings.Contains(err.Error(), "everybody can write a signature") {
+				t.Errorf("%x: false signatures: %d, error %v", public, forged, err)
+			}
+		}
+	}
+	for range 200 {
+		if public, _, err := ed25519.GenerateKey(nil); err != nil || isForgeable(public) {
+			t.Errorf("%x is a normal key", public)
 		}
 	}
 }
