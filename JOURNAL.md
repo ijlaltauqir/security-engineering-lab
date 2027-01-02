@@ -3,6 +3,56 @@
 What each work session added, newest first. Read the entry, open the files it names, then try
 to answer the questions without looking.
 
+## 2027-01-02: 11 rolecall, which statements are about this?
+
+**Built:** the second part of rolecall. `rolecall statements account.json user/bob s3:PutObject arn:aws:s3:::shop/logo.png` prints all statements that are about
+this request, from the policies of Bob, his groups, his limit, and the role that he wants to take. It does not say yet if he may do it. There are 422 tests, before
+there were 241. They also pass with Python 3.11 and 3.12.
+
+**Main idea:** `s3:Get*` fits to `s3:GetObject`. This looks like one line of code, and there are two problems. First, a person in the account writes the pattern, and with
+enough stars he can stop a simple matcher for a very long time. Second, sometimes the right answer is not yes and not no. In the policy is `${aws:PrincipalTag/team}`, and nobody
+can read the team in the file. So there are three answers: yes, no, and "it depends on ...".
+
+**How it works:** `wildcards.py` compares a pattern with a text. It goes through the text once, and remembers all places in the pattern where it could be. This set of places is one
+number, and each bit in it is one place. `variables.py` puts in the values. `match.py` has the three answers in the class `Fit`, and the rules for actions, resources and
+principals. `find.py` collects the policies.
+
+**Security point:** if somebody writes `if fit:`, then Python makes a yes or a no out of "it depends", and nobody notices it. So a `Fit` does not allow this, and there is an
+error. And "it depends" is only there if it matters. If nothing in the world could make it fit, the answer is no. If everything depends on something, nobody reads it any more.
+
+**Mistakes and surprises, found by trying it:**
+
+- The tool found a hole in my own example. There is a folder for each team, `shop-files/${aws:PrincipalTag/team}/*`, and next to it `shop-files/home/` with the folders of all
+  people. I asked about the folder of Bob, and the answer was "it depends on the team". I had not expected this. But it is right: a team with the name `home` could write into
+  all of them.
+- My plan for the speed was wrong too. The work is (letters in the text) x (letters in the pattern), so I thought that nothing can go wrong. But to prepare the pattern, the time grows with the *square* of its
+  length. 10,000 letters needed 5 milliseconds, and 400,000 needed 3 seconds. AWS does not allow a policy with more than 10,240 letters, so now a longer text is an error.
+- Many matchers remember only the last star, and go back to it. Here this is wrong, because a star in the middle of a field stops at a colon. `*:a*b` fits to `x:ac:ab`, but
+  only if the first star takes more.
+- A tag can have a space in its name, such as `Cost Center`. My code did not know this, and a test found it.
+- `arn:aws:sqs` looks broken, and means every queue. And `NotPrincipal` always hits somebody who has a limit, even if he is in the list of exceptions.
+- Amazon does not follow its own documentation. It says that a variable cannot be in the field of the account, and that there is no star in the type of a resource. Policies of
+  Amazon do both. So rolecall does not refuse this.
+
+I asked rolecall and another tool, `iam-simulate`, the same 165,194 questions about actions and resources. 92.5 % of the answers were the same, and I looked for the reason of all others. For principals,
+I only read its code. I had written that `NotPrincipal` hits a user if only his account is in the list, and there it was the opposite, with a note that nobody has tested it. So I looked again. AWS does not say it at
+all. Now it is "it depends".
+
+I also broke the new code in 638 small ways, and the tests noticed 615. The rest is mostly words in messages. In the first round, nobody had tested `"NotPrincipal": "*"`, and an ARN in which only the last field is missing.
+
+**What does not work:** conditions are not checked yet, so a statement with a condition always "depends" on it. rolecall does not know which actions exist. If you write
+`s3:PutObjct`, it finds less and does not warn you. And I still have no AWS account. All rules come from the documentation, and where it is not clear, I could not try it.
+
+**Can you explain it?**
+1. A regular expression with 8 stars was not finished after 100 seconds, and rolecall needs 5 milliseconds for 5,000 stars. What does it do in another way?
+2. Alice has no tag `floor`. In the policy is `NotResource` with `${aws:PrincipalTag/floor}`. Why is the answer not simply yes or no? And why is it no with `Resource`?
+3. The limit of Bob allows everything except `iam:*`. Why does rolecall print a line for the limit if no statement in it fits?
+
+**Try it yourself:** in `projects/11-rolecall`, call `python tests/accounts.py account.json`, and then
+`rolecall statements account.json role/github-deploy s3:PutObject arn:aws:s3:::shop-files/home/bob/x`. There are two lines with the team. Now repair the hole: in `tests/accounts.py`, look for `folders`, and
+write `{bucket}/teams/` in front of the team. Make the file again, and ask again. Which statement is not there any more, and what does the other one still depend on? At the end, take your change back, because the README shows
+the old output and a test compares them.
+
 ## 2027-01-02: 11 rolecall, read the whole account or nothing
 
 **Built:** the first part of rolecall. `rolecall show account.json` reads the saved permissions of an AWS account, and prints all users, groups and roles with their policies. If something is missing in the file, or not clear, it stops and says where. There are 241 tests. They also

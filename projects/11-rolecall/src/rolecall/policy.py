@@ -29,6 +29,11 @@ STATEMENT_ELEMENTS = (
     "NotResource",
     "Condition",
 )
+# The longest policy that AWS allows, so one text in it cannot be longer. Matching needs much more
+# time for a long text, and with this limit it is always a few milliseconds.
+# https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html
+LONGEST_TEXT = 10_240
+
 PRINCIPAL_KINDS = ("AWS", "Service", "Federated", "CanonicalUser")
 
 
@@ -179,6 +184,8 @@ def _texts(value: object, where: str) -> tuple[str, ...]:
     values = value if type(value) is list else [value]
     if not values or any(type(entry) is not str for entry in values):
         raise ExportError(f"{where} is not a text, and not a list with texts in it")
+    if any(len(entry) > LONGEST_TEXT for entry in values):
+        raise ExportError(f"{where} is longer than any policy can be")
     return tuple(values)
 
 

@@ -142,6 +142,18 @@ def example() -> dict[str, Any]:
         "StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
         "StringLike": {"token.actions.githubusercontent.com:sub": "repo:example-org/shop:*"},
     }
+    # Everybody has an own folder, and there is one for each team. Nobody writes outside of them.
+    bucket = "arn:aws:s3:::shop-files"
+    folders = [f"{bucket}/home/${{aws:username}}/*", f"{bucket}/${{aws:PrincipalTag/team}}/*"]
+    files = document(
+        statement("s3:*Object", folders, Sid="OwnFolders"),
+        {
+            "Sid": "NothingElse",
+            "Effect": "Deny",
+            "Action": "s3:Put*",
+            "NotResource": [*folders, "arn:aws:s3:::shop/*"],
+        },
+    )
     return export(
         users=[
             user("alice", ["admins"]),
@@ -155,7 +167,7 @@ def example() -> dict[str, Any]:
         ],
         groups=[
             group("admins", attached=[ADMIN]),
-            group("developers", attached=[local("deploy")]),
+            group("developers", attached=[local("deploy")], inline={"files": files}),
         ],
         roles=[
             role("web-server", trust({"Service": "ec2.amazonaws.com"}), attached=[local("read")]),
@@ -163,6 +175,7 @@ def example() -> dict[str, Any]:
                 "github-deploy",
                 trust({"Federated": GITHUB}, "sts:AssumeRoleWithWebIdentity", Condition=github),
                 attached=[local("deploy")],
+                inline={"files": files},
             ),
             role("auditor", trust({"AWS": OTHER_ACCOUNT}), attached=[local("read")]),
         ],

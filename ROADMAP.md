@@ -127,7 +127,7 @@ It reads files that the owner of the account has saved, mostly the output of
 Teaches: cloud identity, how permissions are decided, least privilege, attack paths as a graph.
 
 - [x] Read the saved account into typed users, groups, roles and policies. An export that is cut off, a policy that is named but missing, an unknown element and a doubled JSON key are errors. Test accounts are made in code, with account numbers from documentation such as `123456789012`.
-- [ ] Match actions, resources and principals: `*` and `?` in a time that a hostile pattern cannot blow up, `NotAction`, `NotResource`, `NotPrincipal` and policy variables.
+- [x] Match actions, resources and principals: `*` and `?` in a time that a hostile pattern cannot blow up, `NotAction`, `NotResource`, `NotPrincipal` and policy variables.
 - [ ] `can` command: may this user do this to that? Default deny, an explicit deny wins, groups count, and a permissions boundary is a limit. Each answer names the statement that decided it.
 - [ ] Conditions for a documented subset of operators, and optional files with organization policies (SCPs) and resource policies, also between two accounts. If a value is not known, the answer is "it depends on ..." and never a guess.
 - [ ] Findings with evidence and a fix: admin through wildcards, `Allow` with `NotAction`, roles that everybody can take, other accounts without `sts:ExternalId`, GitHub Actions trust that is not limited to one repository. Old keys and missing MFA from the credential report.

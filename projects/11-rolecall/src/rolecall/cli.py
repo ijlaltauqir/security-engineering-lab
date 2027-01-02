@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from rolecall import __version__
 from rolecall.account import Account, parse_account
+from rolecall.find import find_identity, find_statements
+from rolecall.match import FIELDS_OF_AN_ARN, Request
 from rolecall.reader import ExportError, parse_json
-from rolecall.show import describe, printable
+from rolecall.show import describe, describe_statements, printable
 
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_INCOMPLETE = 3
 
 LARGEST_FILE = 200_000_000
+LONGEST_ARN = 2048
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -36,8 +40,42 @@ def build_parser() -> argparse.ArgumentParser:
         description="Check the file, and print all users, groups and roles with their policies.",
         allow_abbrev=False,
     )
-    show.add_argument("file", metavar="FILE", help="the saved account, or - for standard input")
+    statements = commands.add_parser(
+        "statements",
+        help="print all statements that are about one request",
+        description="Print all statements that are about one request: WHO does ACTION to RESOURCE. "
+        "This is not yet an answer to 'may he do this?'.",
+        allow_abbrev=False,
+    )
+    for command in (show, statements):
+        command.add_argument(
+            "file", metavar="FILE", help="the saved account, or - for standard input"
+        )
+    statements.add_argument("who", metavar="WHO", help="user/NAME, role/NAME, or the ARN of one")
+    statements.add_argument("action", metavar="ACTION", type=action, help="such as s3:GetObject")
+    statements.add_argument(
+        "resource",
+        metavar="RESOURCE",
+        type=resource,
+        help="an ARN, or '*' for an action that has no resource, such as s3:ListAllMyBuckets",
+    )
     return parser
+
+
+def action(text: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9-]+:[A-Za-z0-9]+", text):
+        raise argparse.ArgumentTypeError(f"'{text}' is not one action, such as s3:GetObject")
+    return text
+
+
+def resource(text: str) -> str:
+    # With a star, it would be a question about many resources, and they can have many answers.
+    complete = text.startswith("arn:") and text.count(":") >= FIELDS_OF_AN_ARN - 1
+    if text != "*" and (not complete or "*" in text or "?" in text or len(text) > LONGEST_ARN):
+        raise argparse.ArgumentTypeError(
+            f"'{text}' is not the ARN of one resource, such as arn:aws:s3:::shop/logo.png"
+        )
+    return text
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -52,8 +90,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return fail(f"cannot read '{args.file}': {error.strerror}")
     except ExportError as error:
         return fail(f"cannot use '{args.file}': {error}")
+    lines: Iterable[str] = describe(account)
+    if args.command == "statements":
+        who = find_identity(account, args.who)
+        if who is None:
+            # Not "nothing fits". This would look like an answer about somebody.
+            say(f"'{args.who}' is not a user or role in '{args.file}'")
+            return EXIT_USAGE
+        request = Request(who, args.action, args.resource)
+        lines = describe_statements(request, find_statements(account, request))
     try:
-        for line in describe(account):
+        for line in lines:
             print(line)
         sys.stdout.flush()  # now, while an error can still be reported
     except OSError as error:

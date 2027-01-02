@@ -1,7 +1,9 @@
 from accounts import ADMIN, document, example, export, group, managed, role, statement, trust, user
 
 from rolecall.account import parse_account
-from rolecall.show import describe, printable
+from rolecall.find import find_statements
+from rolecall.match import Request
+from rolecall.show import describe, describe_statements, printable
 
 
 def show(raw):
@@ -91,3 +93,80 @@ def test_printable():
     assert printable("Zoë 東京 a b") == "Zoë 東京 a b"
     assert printable("it's a\\b") == "it's a\\b"
     assert printable("a\nb\x1b[2J\u202e\ud800\x00") == r"a\nb\x1b[2J\u202e\ud800\x00"
+
+
+def ask(raw, who, action="s3:GetObject", resource="*"):
+    account = parse_account(raw)
+    request = Request({**account.users, **account.roles}[who], action, resource)
+    return list(describe_statements(request, find_statements(account, request)))[3:]
+
+
+def test_what_it_depends_on_is_below_the_statement():
+    test = {"Bool": {"aws:SecureTransport": "true"}, "IpAddress": {"aws:SourceIp": "192.0.2.1"}}
+    raw = export(users=[user("x", inline={"p": document(statement(Condition=test))})])
+    assert ask(raw, "x") == [
+        "depends  Allow  user x, own policy p, statement 1",
+        "                on the condition Bool aws:SecureTransport",
+        "                on the condition IpAddress aws:SourceIp",
+        "",
+        "1 of 1 statement can be about this",
+    ]
+
+
+def test_a_limit_that_says_nothing_is_shown():
+    # Without a limit, this line would mean yes. With the limit, it means no.
+    role_arn = "arn:aws:iam::123456789012:role/web-server"
+    assert ask(example(), "bob", "iam:PassRole", role_arn) == [
+        "fits     Allow  group developers, policy arn:aws:iam::123456789012:policy/deploy v2, "
+        "statement 2",
+        "nothing         limit arn:aws:iam::123456789012:policy/no-iam v1",
+        "",
+        "1 of 6 statements can be about this",
+    ]
+
+
+def test_a_limit_is_shown_even_if_nothing_fits():
+    assert ask(example(), "bob", "iam:CreateUser") == [
+        "nothing         limit arn:aws:iam::123456789012:policy/no-iam v1",
+        "",
+        "0 of 5 statements can be about this",
+    ]
+
+
+def test_a_limit_that_fits_is_not_nothing():
+    lines = ask(example(), "bob", "s3:GetObject")
+    assert lines == [
+        "fits     Allow  limit arn:aws:iam::123456789012:policy/no-iam v1, statement 1",
+        "",
+        "1 of 5 statements can be about this",
+    ]
+
+
+def test_a_role_has_no_team_that_is_sure():
+    # Who takes the role can bring another tag.
+    lines = ask(example(), "github-deploy", "s3:PutObject", "arn:aws:s3:::shop-files/shop/a.zip")
+    assert lines[:2] == [
+        "depends  Allow  role github-deploy, own policy files, statement 1 (OwnFolders)",
+        "                on the value of aws:PrincipalTag/team",
+    ]
+
+
+def test_nothing_is_about_this():
+    assert ask(example(), "old-intern") == ["0 of 0 statements can be about this"]
+
+
+def test_a_deny_is_a_hit_too():
+    file = "arn:aws:s3:::shop-files/home/alice/a.txt"
+    [line] = [line for line in ask(example(), "bob", "s3:PutObject", file) if "Deny" in line]
+    assert line == "fits     Deny   group developers, own policy files, statement 2 (NothingElse)"
+
+
+def test_names_of_others_cannot_fake_a_line():
+    evil = "x\nfits     Allow  user x\x1b[2J"
+    test = {evil: {evil: "true"}}
+    raw = export(
+        users=[user("x", inline={evil: document(statement(Sid=evil, Condition=test))})],
+    )
+    lines = ask(raw, "x")
+    assert len(lines) == 4
+    assert all(line.isprintable() for line in lines)

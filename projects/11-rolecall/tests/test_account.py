@@ -256,6 +256,9 @@ class TestTwice:
         raw = export(users=[user("x", tags={"team": "shop"})])
         raw["UserDetailList"][0]["Tags"].append({"Key": "team", "Value": "admins"})
         assert refused(raw) == "user 'x', tag 'team' is there twice"
+        # For users and roles, AWS does not see a difference between these two.
+        raw = export(users=[user("x", tags={"team": "shop", "Team": "admin"})])
+        assert refused(raw) == "user 'x': the same tag is there twice"
 
     def test_a_user_and_a_role_can_have_the_same_name(self):
         raw = export(users=[user("x")], groups=[group("x")], roles=[role("x", EC2)])

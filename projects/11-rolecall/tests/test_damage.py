@@ -7,8 +7,10 @@ import pytest
 from accounts import example
 
 from rolecall.account import parse_account
+from rolecall.find import find_statements
+from rolecall.match import Request
 from rolecall.reader import ExportError
-from rolecall.show import describe
+from rolecall.show import describe, describe_statements
 
 
 def places(value, path=()):
@@ -33,6 +35,7 @@ def test_no_field_disappears_in_secret():
     Only these fields can be missing in a real account, and then it is really another account.
     """
     optional = {"Condition", "StringEquals", "StringLike", "PermissionsBoundary", "Tags", "Version"}
+    optional |= {"Sid"}  # only a name for people
     original = parse_account(example())
     silent = set()
     tried = 0
@@ -83,3 +86,7 @@ def read_or_refuse(raw):
     except ExportError:
         return
     assert all(line.isprintable() for line in describe(account))
+    for who in [*account.users.values(), *account.roles.values()]:
+        request = Request(who, "sts:AssumeRole", who.arn)
+        lines = describe_statements(request, find_statements(account, request))
+        assert all(line.isprintable() for line in lines)

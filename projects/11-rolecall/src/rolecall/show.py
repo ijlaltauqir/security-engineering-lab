@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from rolecall.account import Account, Group, Role, User
+from rolecall.find import Found, Kind
+from rolecall.match import Request
 from rolecall.policy import Document, Statement
 
 
@@ -29,6 +31,32 @@ def describe(account: Account) -> Iterator[str]:
         yield from _describe("group", group, account)
     for role in account.roles.values():
         yield from _describe("role", role, account)
+
+
+def describe_statements(request: Request, statements: list[Found]) -> Iterator[str]:
+    who = request.who
+    yield printable(f"{type(who).__name__.lower()} {who.name}, {request.action}")
+    yield printable(f"on {request.resource}")
+    yield ""
+    about = 0
+    for found in statements:
+        if found.fit.sure is False:
+            continue
+        about += 1
+        word = "fits" if found.fit.sure else "depends"
+        sid = f" ({found.statement.sid})" if found.statement.sid else ""
+        name = f"{found.source.name}, statement {found.statement.number}{sid}"
+        yield printable(f"{word:<8} {found.statement.effect:<5}  {name}")
+        for reason in sorted(found.fit.depends_on):
+            yield printable(f"{'':<15} on {reason}")
+
+    # A limit without a statement for this is important, and a list of hits would not show it.
+    limits = [found for found in statements if found.source.kind is Kind.LIMIT]
+    if limits and all(found.fit.sure is False for found in limits):
+        yield printable(f"nothing         {limits[0].source.name}")
+    if about or limits:
+        yield ""
+    yield f"{about} of {_count(len(statements), 'statement')} can be about this"
 
 
 def _describe(kind: str, identity: User | Group | Role, account: Account) -> Iterator[str]:

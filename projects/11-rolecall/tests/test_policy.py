@@ -2,6 +2,7 @@ import pytest
 from accounts import document, statement, trust
 
 from rolecall.policy import (
+    LONGEST_TEXT,
     Condition,
     Patterns,
     Principal,
@@ -249,3 +250,13 @@ class TestTrust:
         assert refused(document(statement(Principal="*"))) == message
         assert refused(document(statement(NotPrincipal={"AWS": "x"}))) == message
         assert refused(trust("*")) == message
+
+
+@pytest.mark.parametrize("name", ["Action", "Resource"])
+def test_a_text_that_no_policy_can_have(name):
+    # Matching needs more time for a long text, and AWS has a limit for a whole policy.
+    longest = "a" * LONGEST_TEXT
+    assert only(document(statement() | {name: ["s3:*", longest]}))
+    assert refused(document(statement() | {name: ["s3:*", longest + "a"]})) == (
+        f"policy, statement 1, '{name}' is longer than any policy can be"
+    )

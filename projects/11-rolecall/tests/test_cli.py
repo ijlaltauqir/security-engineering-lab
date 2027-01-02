@@ -2,12 +2,13 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from accounts import example
+from accounts import document, example, export, statement, user
 
 from rolecall import __version__, cli
 
@@ -199,9 +200,99 @@ def test_a_very_deep_file_is_an_error_and_not_a_crash():
 
 def test_the_readme_shows_the_real_output(run):
     readme = (PROJECT / "README.md").read_text()
-    _, out, _ = run("show", "account.json")
-    shown = re.search(
-        r"^\$ rolecall show account\.json\n(.*?)^```", readme, re.DOTALL | re.MULTILINE
+    shown = re.findall(
+        r"^\$ rolecall (\w+ account\.json.*?)\n(.*?)(?=^```|^\$ )", readme, re.DOTALL | re.MULTILINE
     )
-    assert shown is not None
-    assert shown[1] == out
+    assert {command.split()[0] for command, _ in shown} == {"show", "statements"}
+    for command, output in shown:
+        assert run(*shlex.split(command))[1].strip() == output.strip(), command
+
+
+SHOP = "arn:aws:s3:::shop/logo.png"
+
+
+def test_statements(run):
+    code, out, err = run("statements", "account.json", "user/bob", "s3:PutObject", SHOP)
+    assert (code, err) == (0, "")
+    assert out.startswith(
+        f"user bob, s3:PutObject\non {SHOP}\n\nfits     Allow  group developers, "
+    )
+    assert out.endswith("\n\n2 of 5 statements can be about this\n")
+
+
+def test_an_action_without_a_resource(run):
+    code, out, _ = run("statements", "account.json", "user/alice", "s3:ListAllMyBuckets", "*")
+    assert code == 0
+    assert "fits     Allow  group admins" in out
+
+
+def test_a_wrong_name_does_not_look_like_an_answer(run):
+    for name in ("user/bobb", "bob", "role/bob"):
+        code, out, err = run("statements", "account.json", name, "s3:PutObject", SHOP)
+        assert (code, out) == (2, "")
+        assert err == f"rolecall: '{name}' is not a user or role in 'account.json'\n"
+
+
+def test_statements_also_give_the_warnings(run):
+    # A part of the account could be missing, so the list could be too short.
+    Path("no-roles.json").write_text(json.dumps(example() | {"RoleDetailList": []}))
+    code, out, err = run("statements", "no-roles.json", "user/bob", "s3:PutObject", SHOP)
+    assert code == 3
+    assert "fits" in out
+    assert "warning" in err
+
+
+@pytest.mark.parametrize(
+    "action",
+    ["s3", "s3:", ":GetObject", "s3:*", "s3:Get?bject", "*", "", "s3:Get Object", "s3:a\n"],
+)
+def test_an_action_must_be_one_action(run, capsys, action):
+    with pytest.raises(SystemExit) as caught:
+        run("statements", "account.json", "user/bob", action, SHOP)
+    assert caught.value.code == cli.EXIT_USAGE
+    assert "is not one action" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "",
+        "shop",
+        "arn:aws:s3:::shop/*",
+        "arn:aws:s3:::sho?",
+        "arn:aws:sqs",
+        "arn:aws:s3::",
+        "**",
+        "x:aws:s3:::shop",
+        "arn:aws:s3:::".ljust(2049, "a"),
+    ],
+)
+def test_a_resource_must_be_one_resource(run, capsys, resource):
+    with pytest.raises(SystemExit) as caught:
+        run("statements", "account.json", "user/bob", "s3:GetObject", resource)
+    assert caught.value.code == cli.EXIT_USAGE
+    assert "is not the ARN of one resource" in capsys.readouterr().err
+
+
+def test_the_longest_arn_is_allowed(run):
+    longest = "arn:aws:s3:::".ljust(2048, "a")
+    assert run("statements", "account.json", "user/bob", "s3:GetObject", longest)[0] == 0
+
+
+def test_many_hostile_patterns_do_not_stop_it():
+    # With a regular expression and ".*" for each star, one of them would be enough.
+    hostile = statement("*", ["arn:aws:s3:::" + "a*" * 5000 + "!"] * 300)
+    raw = export(users=[user("x", inline={"slow": document(hostile)})])
+    Path("slow.json").write_text(json.dumps(raw))
+    longest = "arn:aws:s3:::".ljust(2048, "a")
+    done = start(
+        "statements",
+        "slow.json",
+        "user/x",
+        "s3:GetObject",
+        longest,
+        stdout=subprocess.PIPE,
+        timeout=30,
+    )
+    assert (done.returncode, done.stderr) == (0, b"")
+    assert done.stdout.endswith(b"\n0 of 1 statement can be about this\n")

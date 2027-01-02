@@ -260,6 +260,9 @@ def _parse_tags(entry: dict[str, Any], where: str) -> dict[str, str]:
     for tag in objects(entry, "Tags", where) if "Tags" in entry else []:
         key = field(tag, "Key", str, f"{where}, a tag")
         _add(tags, key, field(tag, "Value", str, f"{where}, tag '{key}'"), f"{where}, tag '{key}'")
+    # For users and roles, Team and team are the same tag. Only one of them can be right.
+    if len({key.lower() for key in tags}) != len(tags):
+        raise ExportError(f"{where}: the same tag is there twice")
     return tags
 
 
